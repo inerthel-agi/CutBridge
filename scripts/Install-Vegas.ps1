@@ -1,0 +1,131 @@
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    # Empty = detect (CUTBRIDGE_VEGAS_APP, retail path, Steam libraries).
+    [string]$VegasAppPath = '',
+    # Remove this clone's CutBridge files from the extension folder instead of installing.
+    # Combine with -WhatIf for a dry run.
+    [switch]$Uninstall,
+    # Install the existing bin\ output without rebuilding (it must come from Build-Vegas.ps1).
+    [switch]$SkipBuild,
+    # Empty = <Documents>\Vegas Application Extensions. Mostly useful for tests.
+    [string]$ExtensionDirectory = ''
+)
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+# Official extension search path, resolved through the Windows known-folder API.
+# https://help.magix-hub.com/video/vegas/22/en/content/topics/external/vegasscriptfaq.html
+if (-not $ExtensionDirectory) {
+    $ExtensionDirectory = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Vegas Application Extensions'
+}
+$destinationPath = Join-Path $ExtensionDirectory 'CutBridge.Vegas.dll'
+$installedDigestPath = Join-Path $ExtensionDirectory 'CutBridge.Vegas.sources.sha256'
+$mailboxPath = Join-Path $projectRoot 'work\bridge'
+$mailboxSettingPath = Join-Path $ExtensionDirectory 'CutBridge.home'
+
+function Assert-FileNotInUse([string]$Path) {
+    # VEGAS keeps the loaded connector open; opening it exclusively proves it can be replaced.
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $stream.Dispose()
+    }
+    catch [System.IO.IOException] {
+        throw ((Split-Path -Leaf $Path) + ' is in use. Close VEGAS and retry. Nothing was changed.')
+    }
+}
+function Write-AtomicText([string]$Path, [string]$Text) {
+    $temporaryPath = $Path + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [System.IO.File]::WriteAllText($temporaryPath, $Text, $utf8)
+        if (Test-Path -LiteralPath $Path) { [System.IO.File]::Replace($temporaryPath, $Path, [NullString]::Value) }
+        else { [System.IO.File]::Move($temporaryPath, $Path) }
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath }
+    }
+}
+function Read-Text([string]$Path) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { return [System.IO.File]::ReadAllText($Path, $utf8).Trim() }
+    return $null
+}
+
+if ($Uninstall) {
+    $installedHome = Read-Text $mailboxSettingPath
+    if ($null -ne $installedHome -and $installedHome -ne $mailboxPath) {
+        throw "The installed extension points to another CutBridge clone ($installedHome). Nothing was removed."
+    }
+    $targets = @($destinationPath, $installedDigestPath, $mailboxSettingPath) | Where-Object { Test-Path -LiteralPath $_ }
+    if ($targets.Count -eq 0) { Write-Output "Nothing to remove in $ExtensionDirectory"; return }
+    if ((Test-Path -LiteralPath $destinationPath) -and $PSCmdlet.ShouldProcess($destinationPath, 'Check that VEGAS is closed')) {
+        Assert-FileNotInUse $destinationPath
+    }
+    foreach ($target in $targets) {
+        if ($PSCmdlet.ShouldProcess($target, 'Remove')) { Remove-Item -LiteralPath $target; Write-Output "Removed $target" }
+    }
+    Write-Output 'Kept: work\ (mailbox, connector backups), bin\ and the MCP client registrations.'
+    Write-Output 'Client entries: codex mcp remove cutbridge; claude mcp remove cutbridge -s project; gemini mcp remove cutbridge -s project.'
+    return
+}
+
+if (-not $SkipBuild) {
+    . (Join-Path $PSScriptRoot 'VegasPath.ps1')
+    & (Join-Path $PSScriptRoot 'Build-Vegas.ps1') -VegasAppPath (Resolve-VegasAppPath -Requested $VegasAppPath)
+}
+$assemblyPath = Join-Path $projectRoot 'bin\CutBridge.Vegas.dll'
+$newDigest = Read-Text (Join-Path $projectRoot 'bin\CutBridge.Vegas.sources.sha256')
+if (-not (Test-Path -LiteralPath $assemblyPath) -or -not $newDigest) {
+    throw 'bin\CutBridge.Vegas.dll or its .sources.sha256 is missing. Run scripts\Build-Vegas.ps1 first.'
+}
+New-Item -ItemType Directory -Path $ExtensionDirectory -Force | Out-Null
+$backupPath = $null
+if (Test-Path -LiteralPath $destinationPath) {
+    # The compiler output differs from build to build, so compare the digest of the build inputs.
+    if ((Read-Text $installedDigestPath) -eq $newDigest -and (Read-Text $mailboxSettingPath) -eq $mailboxPath) {
+        Write-Output "Already installed: $destinationPath"
+        return
+    }
+    Assert-FileNotInUse $destinationPath
+    $backupDirectory = Join-Path $projectRoot 'work'
+    New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
+    $backupPath = Join-Path $backupDirectory ('connector-backup-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfff') + 'Z.dll')
+    Copy-Item -LiteralPath $destinationPath -Destination $backupPath
+    # Keep the five most recent backups; older ones only accumulate.
+    Get-ChildItem -LiteralPath $backupDirectory -Filter 'connector-backup-*.dll' -File |
+        Sort-Object Name -Descending | Select-Object -Skip 5 | Remove-Item
+}
+$temporaryPath = $destinationPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+try {
+    Copy-Item -LiteralPath $assemblyPath -Destination $temporaryPath
+    if ((Get-FileHash -LiteralPath $assemblyPath).Hash -ne (Get-FileHash -LiteralPath $temporaryPath).Hash) {
+        throw 'Copied connector hash does not match the build.'
+    }
+    if (Test-Path -LiteralPath $destinationPath) { [System.IO.File]::Replace($temporaryPath, $destinationPath, [NullString]::Value) }
+    else { [System.IO.File]::Move($temporaryPath, $destinationPath) }
+}
+catch {
+    $hint = if ($backupPath) { " The previous connector is saved at $backupPath." } else { '' }
+    throw ("Installing the connector failed: $($_.Exception.Message)$hint")
+}
+finally {
+    if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath }
+}
+New-Item -ItemType Directory -Path $mailboxPath -Force | Out-Null
+# Requests are not authenticated: whoever can write here drives VEGAS. Warn (never change ACLs) when a broad group can write.
+try {
+    $aclLines = @(& icacls.exe $mailboxPath 2>$null)
+    $broad = @($aclLines | Where-Object { $_ -match '(Users|Everyone):.*\((?:[A-Z,]*[MWF][A-Z,]*|[A-Z,]*(?:WD|AD|WA)[A-Z,]*)\)' })
+    if ($broad.Count -gt 0) {
+        Write-Warning "Other local accounts can write to the mailbox $mailboxPath. Anyone who can write a request there can drive VEGAS with your rights. Use a folder private to your account (see SECURITY.md)."
+    }
+}
+catch { Write-Verbose "Mailbox permission check skipped: $($_.Exception.Message)" }
+Write-AtomicText $installedDigestPath $newDigest
+Write-AtomicText $mailboxSettingPath $mailboxPath
+Write-Output "Installed $destinationPath"
+if ($backupPath) { Write-Output "Previous connector saved at $backupPath" }
+Write-Output "Shared mailbox: $mailboxPath"
+Write-Output 'Next: start or restart VEGAS, then open Tools > Extensions > CutBridge (in a VEGAS in another language the menu is translated; the entry is named CutBridge).'
+Write-Output 'If the menu entry is missing, run scripts\Start-Vegas.ps1 instead.'
+Write-Output "The window footer shows the mailbox path; it must match: $mailboxPath"
+Write-Output 'Then run: python -m cutbridge --status   (it should report the same home).'
+Write-Output 'Reinstall after every VEGAS update. Built and tested against VEGAS 23.0.0.302.'

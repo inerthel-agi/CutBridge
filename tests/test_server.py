@@ -1,0 +1,436 @@
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from datetime import timedelta
+from unittest.mock import patch
+
+from cutbridge.bridge import EXPECTED_CONNECTOR, Bridge, default_home, read_json, strict_json, timestamp, utc_now, write_json
+from cutbridge.schemas import TOOL_MAP, ToolError, validate_tool
+from cutbridge.server import MCPServer
+
+
+REV = "0123456789abcdef"
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name) / "bridge"
+        self.bridge = Bridge(self.home)
+        self.server = MCPServer(self.bridge)
+        self.addCleanup(self.server.close)
+
+    def initialize(self):
+        return self.server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                   "params": {"protocolVersion": "2025-11-25",
+                                              "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}})
+
+    def online(self, age=0, busy=False, version=EXPECTED_CONNECTOR):
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": version,
+                   "updated_utc": timestamp(utc_now() - timedelta(seconds=age)), "busy": busy,
+                   "process_id": 123})
+
+    def test_default_home_is_project_local_without_localappdata(self):
+        import cutbridge.bridge as module
+        expected = Path(module.__file__).resolve().parent.parent / "work" / "bridge"
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(default_home(), expected)
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(Path(self.temp.name) / "virtualized")}, clear=True):
+            self.assertEqual(default_home(), expected)
+
+    def test_home_precedence_and_absolute_environment_override(self):
+        override = Path(self.temp.name) / "caf\u00e9 override"
+        explicit = Path(self.temp.name) / "explicit"
+        with patch.dict(os.environ, {"CUTBRIDGE_HOME": str(override)}, clear=True):
+            self.assertEqual(default_home(), override)
+            self.assertEqual(Bridge().home, override)
+            self.assertEqual(Bridge(explicit).home, explicit)
+        self.assertTrue((override / "requests").is_dir())
+        self.assertTrue((explicit / "requests").is_dir())
+        with patch.dict(os.environ, {"CUTBRIDGE_HOME": "relative"}, clear=True):
+            with self.assertRaises(ToolError):
+                default_home()
+
+    def test_initialize_and_tool_schemas(self):
+        result = self.initialize()["result"]
+        self.assertEqual(result["protocolVersion"], "2025-11-25")
+        response = self.server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = response["result"]["tools"]
+        self.assertEqual(len(tools), len(TOOL_MAP))
+        for entry in tools:
+            self.assertIs(entry["inputSchema"]["additionalProperties"], False)
+        self.assertIn("vegas_probe_media", {tool["name"] for tool in tools})
+
+    def test_protocol_negotiation(self):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params":
+                   {"protocolVersion": "unknown", "capabilities": {}, "clientInfo": {}}}
+        self.assertEqual(self.server.handle(request)["result"]["protocolVersion"], "2025-11-25")
+
+    def test_notifications_produce_no_response_and_no_actions(self):
+        self.assertIsNone(self.server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.assertIsNone(self.server.handle({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "vegas_delete_event"}}))
+        self.assertEqual(list((self.home / "requests").iterdir()), [])
+
+    def test_before_initialize_and_unknown_methods(self):
+        self.assertEqual(self.server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["error"]["code"], -32002)
+        self.initialize()
+        self.assertEqual(self.server.handle({"jsonrpc": "2.0", "id": 1, "method": "unknown"})["error"]["code"], -32601)
+
+    def test_invalid_tool_input_is_tool_error(self):
+        self.initialize()
+        reply = self.server.handle({"jsonrpc": "2.0", "id": "a", "method": "tools/call",
+                                   "params": {"name": "cutbridge_status", "arguments": {"extra": 1}}})
+        self.assertTrue(reply["result"]["isError"])
+
+    def test_unknown_tool_is_protocol_error(self):
+        self.initialize()
+        reply = self.server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": {"name": "unknown", "arguments": {}}})
+        self.assertEqual(reply["error"]["code"], -32602)
+
+    def test_transport_malformed_json_unicode_and_recovery(self):
+        lines = [b"{broken\n", json.dumps({"jsonrpc": "2.0", "id": "\u00e9", "method": "ping"}, ensure_ascii=False).encode() + b"\n",
+                 b'{"jsonrpc":"2.0","id":3,"method":"ping","params":NaN}\n']
+        output = io.BytesIO()
+        self.server.serve(io.BytesIO(b"".join(lines)), output)
+        responses = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(responses[0]["error"]["code"], -32700)
+        self.assertEqual(responses[1]["id"], "\u00e9")
+        self.assertEqual(responses[2]["error"]["code"], -32700)
+
+    def test_oversized_message_does_not_corrupt_next_frame(self):
+        output = io.BytesIO()
+        self.server.serve(io.BytesIO(b"x" * (1048576 + 1) + b'\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n'), output)
+        responses = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(responses[0]["error"]["code"], -32700)
+        self.assertEqual(responses[1]["result"], {})
+
+    def test_malformed_requests(self):
+        for request in ([], {}, {"jsonrpc": "2.0", "id": True, "method": "ping"},
+                        {"jsonrpc": "2.0", "id": 1, "method": "ping", "extra": 3}):
+            self.assertEqual(self.server.handle(request)["error"]["code"], -32600)
+
+    def test_offline_stale_and_busy_do_not_queue(self):
+        for heartbeat in (None, (11, False), (0, True)):
+            if heartbeat:
+                self.online(*heartbeat)
+            with self.assertRaises(ToolError):
+                self.bridge.call("vegas_get_project", {})
+            self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+
+    def test_enqueue_and_poll_unicode(self):
+        self.online()
+        receipt = self.bridge.call("vegas_get_project", {})
+        job_id = receipt["job_id"]
+        self.assertRegex(job_id, r"^[0-9a-f]{32}$")
+        request = read_json(self.home / "requests" / f"{job_id}.json")
+        self.assertEqual(request["action"], "get_project")
+        self.assertEqual(self.bridge.job_status(job_id)["state"], "pending")
+        write_json(self.home / "responses" / f"{job_id}.json", {"id": job_id, "state": "completed", "result": {"name": "caf\u00e9"}})
+        self.assertEqual(self.bridge.job_status(job_id)["result"]["name"], "caf\u00e9")
+        self.assertEqual(list((self.home / "requests").glob("*.tmp")), [])
+
+    def test_job_moving_during_lookup_is_never_unknown(self):
+        # The connector claims (requests -> processing) and finishes (response, then delete) between our reads.
+        import cutbridge.bridge as module
+        self.online()
+        job_id = self.bridge.call("vegas_get_project", {})["job_id"]
+        request, processing = self.home / "requests" / f"{job_id}.json", self.home / "processing" / f"{job_id}.json"
+        original = module.read_json
+
+        def connector_acts_first(path, *args, **kwargs):
+            if Path(path) == request and request.exists():
+                os.replace(request, processing)
+            elif Path(path) == processing and processing.exists():
+                write_json(self.home / "responses" / f"{job_id}.json", {"id": job_id, "state": "completed", "result": {}})
+                processing.unlink()
+            return original(path, *args, **kwargs)
+
+        with patch.object(module, "read_json", connector_acts_first):
+            self.assertEqual(self.bridge.job_status(job_id)["state"], "completed")
+
+    def test_response_briefly_locked_by_replace_is_read(self):
+        job_id = "d" * 32
+        path = self.home / "responses" / f"{job_id}.json"
+        write_json(path, {"id": job_id, "state": "completed", "result": {}})
+        real_open, calls = Path.open, []
+
+        def denied_twice(self_path, *args, **kwargs):
+            if self_path == path and len(calls) < 2:
+                calls.append(1)
+                raise PermissionError(13, "Permission denied")
+            return real_open(self_path, *args, **kwargs)
+
+        with patch.object(Path, "open", denied_twice):
+            self.assertEqual(self.bridge.job_status(job_id)["state"], "completed")
+        self.assertEqual(len(calls), 2)
+
+    def test_effect_and_transition_validation(self):
+        accepted = [("vegas_list_effects", {}), ("vegas_list_effects", {"kind": "transition", "name": "Flash"}),
+                    ("vegas_add_effect", {"track_index": 4, "plugin": "Color Corrector", "expected_revision": REV}),
+                    ("vegas_add_effect", {"event_id": "123", "plugin": "Gaussian Blur", "parameters": [
+                        {"name": "HorizontalRange", "keyframes": [{"time": 0, "number": 0}, {"time": 0.2, "number": 0.05}]}]}),
+                    ("vegas_set_transition", {"event_id": "1", "side": "in", "plugin": "Flash", "duration": 0.2}),
+                    ("vegas_remove_effect", {"track_index": 4, "index": 0, "plugin": "Soft Contrast", "expected_revision": REV}),
+                    ("vegas_remove_effect", {"event_id": "9", "index": 2, "plugin": "Vignette"})]
+        refused = [("vegas_add_effect", {"plugin": "X"}),
+                   ("vegas_add_effect", {"track_index": 4, "plugin": "X"}),
+                   ("vegas_add_effect", {"event_id": "1", "plugin": "X", "parameters": [{"name": "a", "number": 1, "boolean": True}]}),
+                   ("vegas_add_effect", {"event_id": "1", "plugin": "X", "parameters": [{"name": "a"}]}),
+                   ("vegas_add_effect", {"event_id": "1", "plugin": "X", "parameters": [
+                       {"name": "a", "keyframes": [{"time": 1, "number": 0}, {"time": 0.5, "number": 1}]}]}),
+                   ("vegas_add_effect", {"track_index": 1, "event_index": 2, "event_id": "1", "plugin": "X", "preset": ""}),
+                   ("vegas_set_transition", {"side": "in", "plugin": "F", "duration": 1}),
+                   ("vegas_remove_effect", {"index": 0, "plugin": "Vignette"}),
+                   ("vegas_remove_effect", {"event_id": "9", "index": 0}),
+                   ("vegas_set_transition", {"event_id": "1", "side": "middle", "plugin": "F", "duration": 1})]
+        for name, arguments in accepted:
+            validate_tool(name, arguments)
+        for name, arguments in refused:
+            with self.assertRaises(ToolError, msg=f"{name} {arguments}"):
+                validate_tool(name, arguments)
+
+    def test_large_connector_response_exceeds_input_budget(self):
+        job_id = "c" * 32
+        content = "\u00e9" * 200000
+        write_json(self.home / "responses" / f"{job_id}.json", {"id": job_id, "state": "completed", "result": {"timeline": content}})
+        self.assertEqual(self.bridge.job_status(job_id)["result"]["timeline"], content)
+
+    def test_windows_reparse_points_detected_without_path_is_junction(self):
+        from cutbridge.bridge import is_reparse
+        import stat
+        metadata = type("Metadata", (), {"st_mode": stat.S_IFDIR, "st_file_attributes": 0x400})()
+        self.assertTrue(is_reparse("unused", metadata))
+
+    def test_single_active_job_across_bridge_instances(self):
+        self.online()
+        receipt = self.bridge.call("vegas_get_project", {})
+        with self.assertRaises(ToolError):
+            Bridge(self.home).call("vegas_list_renderers", {})
+        job_id = receipt["job_id"]
+        write_json(self.home / "responses" / f"{job_id}.json", {"id": job_id, "state": "completed", "result": {}})
+        self.assertEqual(Bridge(self.home).call("vegas_list_renderers", {})["state"], "pending")
+
+    def test_expired_pending_is_not_replayed(self):
+        job_id = "a" * 32
+        request = {"id": job_id, "action": "delete_event", "params": {},
+                   "expires_utc": timestamp(utc_now() - timedelta(seconds=1))}
+        path = self.home / "requests" / f"{job_id}.json"
+        write_json(path, request)
+        self.assertEqual(self.bridge.job_status(job_id)["state"], "failed")
+        self.assertEqual(read_json(path), request)
+
+    def test_running_response_remains_authoritative_with_stale_heartbeat(self):
+        self.online(age=100)
+        job_id = "b" * 32
+        write_json(self.home / "responses" / f"{job_id}.json", {"id": job_id, "state": "running", "result": {}})
+        self.assertFalse(self.bridge.status()["online"])
+        self.assertEqual(self.bridge.job_status(job_id)["state"], "running")
+
+    def test_validation_numbers_and_closed_arguments(self):
+        cases = [("vegas_set_project", {"fps": float("nan")}), ("vegas_set_project", {"width": True}),
+                 ("vegas_set_project", {}), ("vegas_set_project", {"fps": -1}),
+                 ("vegas_delete_event", {"track_index": 0, "event_index": 0, "delete_all": True}),
+                 ("vegas_edit_event", {"track_index": 0, "event_index": 0}),
+                 ("vegas_edit_event", {"track_index": 0, "event_index": 0, "duration": 1, "fade_in": 2})]
+        for name, arguments in cases:
+            with self.subTest(name=name, arguments=arguments), self.assertRaises(ToolError):
+                validate_tool(name, arguments)
+
+    def test_event_targeting_by_id_or_legacy_indices(self):
+        validate_tool("vegas_delete_event", {"event_id": "42"})
+        validate_tool("vegas_delete_event", {"track_index": 0, "event_index": 3, "expected_revision": REV})
+        validate_tool("vegas_edit_event", {"event_id": "42", "track_index": 1, "event_index": 0, "mute": True,
+                                           "project_token": "a" * 32, "expected_revision": "0123456789abcdef"})
+        validate_tool("vegas_split_event", {"event_id": "9007199254740993", "position": 2.5})
+        for name, arguments in [("vegas_delete_event", {}), ("vegas_delete_event", {"track_index": 0}),
+                                ("vegas_delete_event", {"event_id": 42}), ("vegas_delete_event", {"event_id": "-1"}),
+                                ("vegas_edit_event", {"event_id": "42"}), ("vegas_split_event", {"event_id": "42"}),
+                                ("vegas_edit_event", {"event_id": "42", "mute": True, "expected_revision": "xyz"}),
+                                ("vegas_undo_last", {}), ("vegas_get_project", {"start": 5, "end": 5}),
+                                ("vegas_get_project", {"limit": 501}), ("vegas_get_project", {"track_indices": []})]:
+            with self.subTest(name=name, arguments=arguments), self.assertRaises(ToolError):
+                validate_tool(name, arguments)
+        validate_tool("vegas_get_project", {"offset": 500, "limit": 500, "track_indices": [0, 2], "start": 10, "end": 20})
+        validate_tool("vegas_undo_last", {"job_id": "c" * 32})
+
+    def test_set_audio_validation(self):
+        validate_tool("vegas_set_audio", {"track_index": 2, "volume_db": -6, "expected_revision": REV})
+        validate_tool("vegas_set_audio", {"track_index": 2, "envelope": [{"time": 0, "volume_db": -12}, {"time": 1.5, "volume_db": 0}],
+                                          "replace_envelope": True, "project_token": "a" * 32, "expected_revision": REV})
+        for arguments in [{"track_index": 2, "volume_db": -6}, {"track_index": 2}, {"volume_db": 0}, {"track_index": 2, "volume_db": 13}, {"track_index": 2, "volume_db": -61},
+                          {"track_index": 2, "envelope": []}, {"track_index": 2, "envelope": [{"time": 1, "volume_db": 0}, {"time": 1, "volume_db": 0}]},
+                          {"track_index": 2, "envelope": [{"time": 2, "volume_db": 0}, {"time": 1, "volume_db": 0}]},
+                          {"track_index": 2, "envelope": [{"time": 1}]}, {"track_index": 2, "volume_db": 0, "gain": 3}]:
+            with self.subTest(arguments=arguments), self.assertRaises(ToolError):
+                validate_tool("vegas_set_audio", arguments)
+
+    def test_set_event_speed_validation(self):
+        validate_tool("vegas_set_event_speed", {"event_id": "42", "rate": 0.5})
+        validate_tool("vegas_set_event_speed", {"track_index": 1, "event_index": 0, "rate": 4, "project_token": "a" * 32, "expected_revision": REV})
+        for arguments in [{"event_id": "42"}, {"rate": 0.5}, {"event_id": "42", "rate": 0.09}, {"event_id": "42", "rate": 4.1},
+                          {"event_id": "42", "rate": 0}, {"track_index": 0, "rate": 1}]:
+            with self.subTest(arguments=arguments), self.assertRaises(ToolError):
+                validate_tool("vegas_set_event_speed", arguments)
+
+    def test_expected_connector_matches_the_connector_source(self):
+        import re
+        from cutbridge.bridge import EXPECTED_CONNECTOR
+        source = (Path(__file__).resolve().parents[1] / "vegas" / "Protocol.cs").read_text("utf-8")
+        self.assertEqual(re.search(r'Version = "([0-9.]+)"', source).group(1), EXPECTED_CONNECTOR)
+
+    def test_status_flags_version_mismatch_and_stale_server_code(self):
+        import cutbridge.bridge as module
+        self.online(version="0.1.0")
+        status = self.bridge.status()
+        self.assertIn("version_mismatch", status)
+        self.assertIs(status["server"]["restart_needed"], False)
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": module.EXPECTED_CONNECTOR,
+                   "updated_utc": timestamp(utc_now()), "busy": False})
+        self.assertNotIn("version_mismatch", self.bridge.status())
+        with patch.object(module, "STARTUP_DIGEST", "0" * 16):
+            server = self.bridge.status()["server"]
+        self.assertTrue(server["restart_needed"])
+        self.assertIn("Restart", server["detail"])
+
+    def test_cancel_render_only_for_a_running_render(self):
+        import cutbridge.bridge as module
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": module.EXPECTED_CONNECTOR,
+                   "updated_utc": timestamp(utc_now()), "busy": True})
+        render, edit = self.running("render"), self.running("edit_event")
+        reply = self.bridge.call("vegas_cancel_render", {"job_id": render})
+        self.assertEqual(reply["state"], "cancel_requested")
+        self.assertTrue((self.home / "cancel" / render).is_file())
+        with self.assertRaises(ToolError):
+            self.bridge.call("vegas_cancel_render", {"job_id": edit})
+        write_json(self.home / "responses" / f"{render}.json", {"id": render, "state": "completed", "result": {}})
+        with self.assertRaises(ToolError):
+            self.bridge.call("vegas_cancel_render", {"job_id": render})
+        old = self.running("render")
+        self.online(version="0.1.0")  # an old connector cannot honour the signal
+        with self.assertRaises(ToolError):
+            self.bridge.call("vegas_cancel_render", {"job_id": old})
+        self.assertFalse((self.home / "cancel" / old).exists())
+
+    def test_unexpected_exception_answers_and_keeps_serving(self):
+        self.initialize()
+        with patch.object(Bridge, "call", side_effect=KeyError("kind")):
+            reply = self.server.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                        "params": {"name": "cutbridge_status", "arguments": {}}})
+        self.assertEqual(reply["error"]["code"], -32603)
+        self.assertEqual(self.server.handle({"jsonrpc": "2.0", "id": 6, "method": "ping"})["result"], {})
+
+    def test_blank_clip_name_is_refused_before_queueing(self):
+        media = Path(self.temp.name) / "clip.wav"
+        media.write_bytes(b"x")
+        clip = {"path": str(media), "start": 0, "duration": 1}
+        validate_tool("vegas_add_clips", {"clips": [{**clip, "name": "Kill 1"}]})
+        for name in ("", "   "):
+            with self.subTest(name=name), self.assertRaises(ToolError):
+                validate_tool("vegas_add_clips", {"clips": [{**clip, "name": name}]})
+
+    def test_get_project_without_paging_stays_compatible(self):
+        self.online()
+        receipt = self.bridge.call("vegas_get_project", {})
+        self.assertEqual(read_json(self.home / "requests" / f"{receipt['job_id']}.json")["params"], {})
+
+    def running(self, action):
+        job_id = uuid.uuid4().hex
+        write_json(self.home / "processing" / f"{job_id}.json", {"id": job_id, "action": action, "params": {}})
+        write_json(self.home / "responses" / f"{job_id}.json", {"id": job_id, "state": "running", "result": {"action": action}})
+        return job_id
+
+    def test_execution_states(self):
+        self.assertEqual(self.bridge.status()["state"], "disconnected")
+        self.online()
+        self.assertEqual(self.bridge.status()["state"], "ready")
+        self.online(busy=True)
+        self.assertEqual(self.bridge.status()["state"], "busy")
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+                   "busy": True, "state": "rendering", "action": "vegas_ui", "job_id": None, "render_percent": 37, "process_id": 123})
+        status = self.bridge.status()
+        self.assertEqual((status["state"], status["render_percent"]), ("rendering", 37))
+        self.assertIn("busy with its own render or operation; queued requests wait.", status["detail"])
+        with self.assertRaises(ToolError) as refused:
+            self.bridge.call("vegas_get_project", {})
+        self.assertIn("its own render or operation", str(refused.exception))
+        self.assertIn("Nothing was queued", str(refused.exception))
+        job = self.running("render")
+        self.online(age=60)
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True):
+            status = self.bridge.status()
+            self.assertEqual((status["state"], status["active_job"]["action"]), ("rendering", "render"))
+            self.assertIn("not evidence of failure", status["detail"])
+            self.assertEqual(self.bridge.job_status(job)["state"], "running")
+        with patch.object(Bridge, "_connector_holds_lock", return_value=False):
+            self.assertEqual(self.bridge.status()["state"], "interrupted")
+        write_json(self.home / "responses" / f"{job}.json", {"id": job, "state": "completed", "result": {}})
+        (self.home / "processing" / f"{job}.json").unlink()
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True):
+            self.assertEqual(self.bridge.status()["state"], "uncertain")
+        with patch.object(Bridge, "_connector_holds_lock", return_value=False):
+            self.assertEqual(self.bridge.status()["state"], "disconnected")
+
+    @unittest.skipUnless(os.name == "nt", "Windows share-mode lock")
+    def test_connector_lock_probe_matches_exclusive_share_mode(self):
+        import ctypes
+        from ctypes import wintypes
+        create = ctypes.windll.kernel32.CreateFileW
+        create.restype = wintypes.HANDLE
+        self.assertFalse(self.bridge._connector_holds_lock())
+        handle = create(str(self.home / "connector.lock"), 0xC0000000, 0, None, 4, 0x80, None)
+        self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+        try:
+            self.assertTrue(self.bridge._connector_holds_lock())
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        self.assertFalse(self.bridge._connector_holds_lock())
+
+    def test_path_validation(self):
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_save_project", {"path": "relative.veg"})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_save_project", {"path": str(Path(self.temp.name) / "wrong.mp4")})
+        existing = Path(self.temp.name) / "existing.veg"
+        existing.write_bytes(b"keep")
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_save_project", {"path": str(existing)})
+        validate_tool("vegas_save_project", {"path": str(existing), "overwrite": True})
+
+    def test_media_listing_is_bounded_and_ignores_symlinks(self):
+        folder = Path(self.temp.name) / "media"
+        folder.mkdir()
+        (folder / "video.mp4").write_bytes(b"video")
+        (folder / "ignore.txt").write_text("ignored")
+        sub = folder / "sub"
+        sub.mkdir()
+        (sub / "audio.wav").write_bytes(b"audio")
+        try:
+            (sub / "cycle").symlink_to(folder, target_is_directory=True)
+        except OSError:
+            pass  # Windows may disable unprivileged symlink creation.
+        self.assertEqual(len(self.bridge.list_media(str(folder))["media"]), 1)
+        self.assertEqual(len(self.bridge.list_media(str(folder), True)["media"]), 2)
+
+    def test_strict_json_rejects_duplicates_and_nonfinite_exponents(self):
+        for value in ('{"a":1,"a":2}', '{"a":1e999}', '{"a":Infinity}'):
+            with self.assertRaises(ValueError):
+                strict_json(value)
+
+    def test_absolute_script_invocation_from_other_cwd(self):
+        script = Path(__file__).resolve().parents[1] / "cutbridge" / "__main__.py"
+        result = subprocess.run([sys.executable, str(script), "--home", str(self.home), "--status"],
+                                cwd=self.temp.name, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stderr)  # no heartbeat: not ready
+        self.assertEqual(json.loads(result.stdout)["home"], str(self.home))
+
+
+if __name__ == "__main__":
+    unittest.main()

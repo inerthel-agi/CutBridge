@@ -1,0 +1,100 @@
+[CmdletBinding()]
+param(
+    # Empty = detect (CUTBRIDGE_VEGAS_APP, retail path, Steam libraries).
+    [string]$VegasAppPath = '',
+    # Run only the checks that need no VEGAS installation (Protocol, Session and Rules); the
+    # mailbox checks are reported as SKIPPED.
+    [switch]$OfflineOnly
+)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'VegasPath.ps1')
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$compilerPath = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path -LiteralPath $compilerPath -PathType Leaf)) { throw 'The Windows .NET Framework 4.x C# compiler is missing.' }
+$apiPath = $null
+if (-not $OfflineOnly) {
+    $apiDirectory = Resolve-VegasAppPath -Requested $VegasAppPath -Optional
+    if ($apiDirectory) { $apiPath = Join-Path $apiDirectory 'ScriptPortal.Vegas.dll' }
+}
+$testDirectory = Join-Path $projectRoot 'work\connector-tests'
+New-Item -ItemType Directory -Path $testDirectory -Force | Out-Null
+$results = [ordered]@{}
+
+$protocolSource = Join-Path $projectRoot 'vegas\Protocol.cs'
+$protocolTests = Join-Path $projectRoot 'vegas\ProtocolTests.cs'
+$protocolExecutable = Join-Path $testDirectory 'ProtocolTests.exe'
+& $compilerPath /nologo /target:exe /platform:x64 /reference:System.Web.Extensions.dll "/out:$protocolExecutable" $protocolSource $protocolTests
+if ($LASTEXITCODE -ne 0) { throw 'Protocol test harness compilation failed.' }
+& $protocolExecutable
+if ($LASTEXITCODE -ne 0) { throw 'Protocol checks failed.' }
+$results['Protocol'] = 'PASS'
+
+$sessionExecutable = Join-Path $testDirectory 'AgentSessionsTests.exe'
+$sessionSources = @('Protocol.cs', 'AgentSessions.cs', 'SvgIcons.cs', 'AgentSessionsTests.cs') |
+    ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
+& $compilerPath /nologo /target:exe /platform:x64 /reference:System.Web.Extensions.dll /reference:System.Drawing.dll "/out:$sessionExecutable" @sessionSources
+if ($LASTEXITCODE -ne 0) { throw 'Session test harness compilation failed.' }
+& $sessionExecutable
+if ($LASTEXITCODE -ne 0) { throw 'Session checks failed.' }
+$results['Session'] = 'PASS'
+
+# Pure output/keyframe/path/culture rules: no VEGAS DLL, so -OfflineOnly runs them too.
+$rulesExecutable = Join-Path $testDirectory 'OutputRulesTests.exe'
+$rulesSources = @('OutputRules.cs', 'OutputRulesTests.cs') | ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
+& $compilerPath /nologo /target:exe /platform:x64 "/out:$rulesExecutable" @rulesSources
+if ($LASTEXITCODE -ne 0) { throw 'Rules test harness compilation failed.' }
+& $rulesExecutable
+if ($LASTEXITCODE -ne 0) { throw 'Rules checks failed.' }
+$results['Rules'] = 'PASS'
+
+if (-not $apiPath) {
+    $results['Mailbox'] = 'SKIPPED'
+    $reason = if ($OfflineOnly) { '-OfflineOnly requested' } else { 'ScriptPortal.Vegas.dll not found' }
+    Write-Output "SKIPPED: mailbox checks ($reason)"
+}
+else {
+    # A request exactly as the Python server writes it (Bridge.submit + write_json), already
+    # expired, so the .NET side must recognise the filename and reject it without VEGAS.
+    $fixtureDirectory = Join-Path ([System.IO.Path]::GetTempPath()) ('cutbridge-fixture-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $fixtureDirectory | Out-Null
+    try {
+        $fixturePath = $null
+        $pythonCommand = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($pythonCommand) {
+            $generator = @'
+import sys, uuid
+from datetime import timedelta
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from cutbridge.bridge import write_json, timestamp, utc_now
+job_id = uuid.uuid4().hex
+now = utc_now()
+request = {"id": job_id, "created_utc": timestamp(now - timedelta(seconds=240)),
+           "expires_utc": timestamp(now - timedelta(seconds=120)), "action": "get_project", "params": {}}
+target = Path(sys.argv[2]) / (job_id + ".json")
+write_json(target, request, replace=False)
+print(target)
+'@
+            $fixtureOutput = $generator | & $pythonCommand.Source - $projectRoot $fixtureDirectory
+            if ($LASTEXITCODE -eq 0 -and $fixtureOutput) { $fixturePath = [string]($fixtureOutput | Select-Object -Last 1) }
+        }
+        if (-not $fixturePath) { Write-Output 'NOTE: Python fixture not generated; the .NET filename check is not exercised.' }
+        $mailboxExecutable = Join-Path $testDirectory 'MailboxTests.exe'
+        $mailboxSources = @('Actions.cs', 'OutputRules.cs', 'Bridge.cs', 'Protocol.cs', 'MailboxTests.cs') |
+            ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
+        & $compilerPath /nologo /target:exe /platform:x64 /main:CutBridge.VegasConnector.MailboxTests "/reference:$apiPath" /reference:System.Web.Extensions.dll "/out:$mailboxExecutable" @mailboxSources
+        if ($LASTEXITCODE -ne 0) { throw 'Mailbox test harness compilation failed.' }
+        $mailboxArguments = @($apiPath)
+        if ($fixturePath) { $mailboxArguments += $fixturePath }
+        & $mailboxExecutable @mailboxArguments
+        if ($LASTEXITCODE -ne 0) { throw 'Mailbox checks failed.' }
+        $results['Mailbox'] = 'PASS'
+    }
+    finally { Remove-Item -LiteralPath $fixtureDirectory -Recurse -Force -ErrorAction SilentlyContinue }
+}
+$summary = ($results.Keys | ForEach-Object { "$_ $($results[$_])" }) -join ', '
+Write-Output "RESULT: $summary (simulated connector tests, not run inside VEGAS)"
+if ($results['Mailbox'] -eq 'SKIPPED' -and -not $OfflineOnly) {
+    Write-Error 'Mailbox checks need ScriptPortal.Vegas.dll. Supply -VegasAppPath, or use -OfflineOnly to accept the skip.'
+    exit 1
+}

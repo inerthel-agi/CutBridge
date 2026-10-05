@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Local runtime data and builds
+bin/
+work/
+vegas/work/
+
+# Local agent and editor configuration (absolute paths, per-machine)
+.mcp.json
+.gemini/
+.claude/
+
+# Private working notes (never published)
+notes/
+
+# Binaries and media: the connector is built from source, never distributed
+# from here, and ScriptPortal.Vegas.dll belongs to the VEGAS installation.
+*.dll
+*.exe
+*.pdb
+*.veg
+*.veg.bak
+*.sfk
+*.mp4
+*.mov
+*.wav
+
+# Local files for the publication check (hold your own names; never published)
+.publication-denylist
+PUBLICATION-PLAN.md

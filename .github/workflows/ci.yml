@@ -1,0 +1,44 @@
+name: CI
+
+# Offline checks only: the VEGAS connector cannot be exercised here because
+# ScriptPortal.Vegas.dll belongs to a VEGAS installation. Live checks are listed
+# in docs/live-checks.md.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Python tests
+        run: python -m unittest discover -s tests -v
+      - name: PowerShell scripts parse
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem scripts\*.ps1 | ForEach-Object {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { $_.Name; $errors; $failed = $true }
+          }
+          if ($failed) { exit 1 }
+      - name: C# tests that need no VEGAS
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Test-Vegas.ps1 -OfflineOnly
+      - name: Publication check
+        run: python scripts/check-publication.py
+      - name: Wheel builds
+        run: python -m pip wheel . --no-deps -w "${{ runner.temp }}\wheel"

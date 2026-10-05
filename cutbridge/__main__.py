@@ -1,0 +1,104 @@
+"""Run as a module or by absolute script path from any working directory."""
+
+import sys
+
+# Must stay first and parse on old interpreters: the package itself needs Python 3.10.
+if sys.version_info < (3, 10):
+    sys.stderr.write("CutBridge needs Python 3.10 or later; this is Python %d.%d. Install a newer Python "
+                     "and point your MCP client at it.\n" % sys.version_info[:2])
+    raise SystemExit(3)
+
+if __package__ in (None, ""):
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    __package__ = "cutbridge"
+
+import argparse
+import json
+import time
+
+from .bridge import Bridge, strict_json
+from .diagnose import diagnose
+from .schemas import ToolError
+from .server import MCPServer
+
+# Exit codes: 0 success, 1 failed, 2 not ready (--status) or not finished (--wait), 3 unsupported Python.
+READY_STATES = ("ready", "busy", "rendering")
+
+
+def parse_arguments(options):
+    """JSON object for --call, from --arguments or --arguments-file, with a useful message on failure."""
+    if options.arguments_file:
+        with open(options.arguments_file, "r", encoding="utf-8-sig") as handle:
+            text = handle.read()
+    else:
+        text = options.arguments
+    try:
+        return strict_json(text)
+    except json.JSONDecodeError as error:
+        raise ToolError(f"--arguments is not valid JSON ({error.msg} at position {error.pos}). Windows PowerShell 5.1 removes "
+                        'inner double quotes: write \\" for each one, or use --arguments-file FILE.') from error
+    except ValueError as error:
+        raise ToolError(f"--arguments is not acceptable JSON: {error}") from error
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Local MCP bridge for VEGAS Pro 23")
+    parser.add_argument("--home", help="Absolute queue directory; must match the VEGAS connector")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true", help="Print connector status; exit 0 if ready, busy or rendering, else 2")
+    mode.add_argument("--diagnose", action="store_true", help="Print a redacted Markdown report to paste into a bug report")
+    mode.add_argument("--call", metavar="TOOL", help="Call a tool for local diagnostics")
+    parser.add_argument("--arguments", default="{}", metavar="JSON", help="JSON object for --call")
+    parser.add_argument("--arguments-file", metavar="FILE", help="Read the --call arguments from a UTF-8 JSON file")
+    parser.add_argument("--wait", action="store_true", help="With --call: poll the queued job; exit 0 completed, 1 failed, 2 unresolved")
+    parser.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS", help="Longest --wait (default 120)")
+    parser.add_argument("--model", help="Optional declared model label for this MCP process; not auto-detected")
+    options = parser.parse_args()
+    # Error text can contain any character; never let a legacy console code page raise while reporting.
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(errors="backslashreplace")
+    try:
+        code = 0
+        if options.status or options.diagnose:
+            bridge = Bridge(options.home, create=False)  # a mistyped --home must not create a mailbox
+            if options.diagnose:
+                sys.stdout.write(diagnose(bridge))
+                return 0
+            result = bridge.status()
+            code = 0 if result["state"] in READY_STATES else 2
+        elif options.call:
+            bridge = Bridge(options.home)
+            result = bridge.call(options.call, parse_arguments(options))
+            if options.call == "cutbridge_download_asset":
+                # A one-shot CLI remains alive for its own download, then prints the terminal result.
+                while result["state"] == "running":
+                    time.sleep(0.1)
+                    result = bridge.job_status(result.get("job_id", result.get("id")))
+            elif options.wait and result.get("job_id") and result.get("state") == "pending":
+                result = bridge.wait(result["job_id"], options.timeout)
+            if result.get("state") == "failed":
+                code = 1
+            elif options.wait and result.get("state") in ("pending", "running"):
+                code = 2
+            elif result.get("state") == "pending" and result.get("job_id"):
+                print(f"Job {result['job_id']} is queued, not finished. Poll it: --call cutbridge_job_status "
+                      "--arguments-file FILE (with {\"job_id\": ...}), or rerun with --wait.", file=sys.stderr)
+        else:
+            MCPServer(Bridge(options.home), model=options.model).serve()
+            return 0
+        # ASCII escapes keep the output intact whatever the console code page or PowerShell decoding.
+        sys.stdout.write(json.dumps(result, ensure_ascii=True, allow_nan=False, indent=2) + "\n")
+        return code
+    except (ToolError, OSError, ValueError, TypeError) as error:
+        if isinstance(error, ToolError):
+            safe_error = str(error)
+        else:  # str(OSError) would include a path; the class and the system's reason are enough.
+            reason = getattr(error, "strerror", None)
+            safe_error = f"Local operation failed ({type(error).__name__}{': ' + reason if reason else ''})"
+        print(safe_error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

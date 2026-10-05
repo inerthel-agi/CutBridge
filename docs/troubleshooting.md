@@ -1,0 +1,52 @@
+# Troubleshooting, data on disk, upgrade and removal
+
+## Symptoms
+
+| Symptom | Likely cause | What to do |
+|---|---|---|
+| `disconnected` | The CutBridge window is not open in VEGAS. | In VEGAS: Tools > Extensions > CutBridge, or run `scripts/Start-Vegas.ps1`. If the entry is missing, run `scripts/Install-Vegas.ps1`. |
+| `uncertain` | Stale heartbeat while VEGAS still holds the lock: modal dialog, freeze or a long operation. | Look for a dialog in VEGAS (Missing Media, codec error) and close it. Do not resubmit the job. |
+| `interrupted` | The connector stopped with a job queued or running. | Stop polling. Reopen the CutBridge window, read the project, compare `revision` with the failed job's `revision_before`. Nothing is replayed. |
+| `version_mismatch` | The installed connector is older than the server expects. | Close VEGAS, run `scripts/Install-Vegas.ps1`, reopen VEGAS, restart the agent session. Edits are refused until then. |
+| `restart_needed` | The package changed on disk after this MCP process started. | Restart the MCP connection in your agent client. |
+| `home_mismatch` | The extension's `CutBridge.home` points to another mailbox (project moved or cloned). | Compare `python -m cutbridge --status` (`home`) with the window footer. Run `scripts/Install-Vegas.ps1` from the current folder. |
+| "mailbox is not configured" | `CUTBRIDGE_HOME` or `CutBridge.home` is missing. | Run `scripts/Install-Vegas.ps1`. |
+| `ffprobe` or `ffmpeg` not found | FFmpeg is not on PATH. | Install FFmpeg, put both programs on PATH, restart your agent client. Only the media tools need it. |
+| Registration refused: "different server named cutbridge" | An older entry points to another folder. | Remove it first: `codex mcp remove cutbridge`, `claude mcp remove cutbridge -s project`, `gemini mcp remove cutbridge -s project`, then run `Connect-Agents.ps1 -Apply` again. |
+
+Run `python -m cutbridge --diagnose` for a report with paths replaced by
+placeholders. Paste that into an issue, not `--status` output or mailbox files.
+
+## Data kept on disk
+
+- `work/bridge/requests`, `processing`, `responses`, `cancel`, `sessions`: the
+  mailbox. Replies contain local file paths and are removed after seven days when
+  the connector starts. Stop the connector before deleting them. Do not attach
+  them to an issue.
+- `work/media-cache` (next to the mailbox folder): frames, sheets and level
+  measurements, 512 MiB at most. CutBridge deletes only its own cache files.
+- `Documents\Vegas Application Extensions`: `CutBridge.Vegas.dll`,
+  `CutBridge.home` and the build digest.
+- `work/connector-backup-<UTC time>.dll`: the five latest previous connectors.
+
+`cutbridge_check_render` decodes the whole file and blocks the MCP session until
+FFmpeg returns, so a long render can pass a short tool timeout in your client.
+
+## Upgrade
+
+1. Close VEGAS.
+2. Get the new code and run `scripts/Install-Vegas.ps1`. It prints "Already
+   installed" when nothing changed.
+3. Reopen VEGAS and the CutBridge window.
+4. Restart your agent sessions, then run `python -m cutbridge --status`.
+
+Jobs queued before an update are not migrated.
+
+## Uninstall
+
+1. Close VEGAS.
+2. `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-Vegas.ps1 -Uninstall`
+   (add `-WhatIf` to preview). It removes this clone's connector, its digest and
+   `CutBridge.home`, and refuses if `CutBridge.home` belongs to another clone.
+3. Remove the client entries with the `... mcp remove cutbridge` commands above.
+4. Delete the project folder (`work/` and `bin/` included).

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cutbridge"
+dynamic = ["version"]
+description = "Local MCP connector for VEGAS Pro 23"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Multimedia :: Video",
+]
+
+# No console script on purpose: a pip-installed package would default its mailbox to site-packages.
+# Run `python -m cutbridge` from the checkout, or set CUTBRIDGE_HOME.
+
+[tool.setuptools]
+packages = ["cutbridge"]
+
+[tool.setuptools.dynamic]
+version = { attr = "cutbridge.__version__" }

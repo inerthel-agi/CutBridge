@@ -1,0 +1,165 @@
+# CutBridge
+
+CutBridge connects MCP-compatible agents to VEGAS Pro 23 on Windows.
+Codex, Claude Code, and Gemini CLI can inspect media, edit a timeline, save a
+project, and render through a local VEGAS extension.
+
+## Requirements
+
+- Windows with VEGAS Pro 23 installed, including `ScriptPortal.Vegas.dll`.
+- Python 3.10 or later (tested on 3.14 only). The server uses the standard
+  library only. A Microsoft Store `python` alias is not accepted.
+- The Windows .NET Framework C# compiler at
+  `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`.
+- At least one installed MCP client: Codex, Claude Code, or Gemini CLI.
+- FFmpeg and FFprobe on `PATH` (tested with 8.1). Only the media tools need
+  them: `cutbridge_media_info`, `_extract_frame`, `_contact_sheet`,
+  `_audio_levels` and `_check_render`. Restart your agent client after
+  installing FFmpeg.
+
+## Install
+
+Get the code (`git clone <repository URL>`, or download the ZIP and extract
+it), then open PowerShell in that folder. No package installation is required.
+Windows blocks unsigned scripts by default, so each command passes
+`-ExecutionPolicy Bypass` for that one process. After a ZIP download, first run
+`Get-ChildItem -Recurse . | Unblock-File`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-Vegas.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Connect-Agents.ps1 -Apply
+```
+
+CutBridge is distributed as source. The installer compiles the connector on
+your machine and places it in your Windows Documents folder under
+`Vegas Application Extensions`. It does not change the VEGAS installation and
+never copies `ScriptPortal.Vegas.dll`, which belongs to VEGAS. Close VEGAS
+before updating an existing connector. It also writes `CutBridge.home` beside the
+extension, pointing to this project's `work/bridge` mailbox, outside AppData.
+
+The installer finds VEGAS through `-VegasAppPath`, then `CUTBRIDGE_VEGAS_APP`,
+then the retail folder, then your Steam libraries. For another location:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-Vegas.ps1 -VegasAppPath 'C:\Program Files\VEGAS\VEGAS Pro 23.0'
+```
+
+Agent registration uses the clients' own commands. Codex registers the server
+in its user configuration; Claude and Gemini register it for this project, so
+run them from this folder. To connect only Claude, use `-Agents claude -Apply`.
+Without `-Apply`, the script prints the commands. Re-running it keeps matching
+entries and refuses to replace a different server named `cutbridge`.
+
+## Usage
+
+Open VEGAS and select **Tools > Extensions > CutBridge**. The window starts
+accepting local jobs. Stop it with **Stop** or by closing it. To start VEGAS and
+the connector together:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-Vegas.ps1
+```
+
+Steam may need to be running for the Steam edition. Restart the agent session
+after registration or an update. The window lists active MCP sessions and
+declared model names; see [agent connections](docs/agent-connections.md) for
+model labels, Claude Desktop and Antigravity.
+
+Give the agent a brief with input and output paths. Example, after replacing the
+folders with existing ones:
+
+> Use CutBridge to inspect my videos in D:\Media\Input. Assemble a 30-second
+> landscape montage with short cuts and half-second fades. Save the project as
+> D:\Media\Output\montage.veg and export a compatible MP4 to
+> D:\Media\Output\montage.mp4.
+
+Check the connection, or run the server directly:
+
+```powershell
+python -m cutbridge --status
+python -m cutbridge
+```
+
+`--status` exits 0 when the connector is ready, busy or rendering, and 2
+otherwise. The second command serves MCP over standard input/output and waits for
+its client; the agent normally launches it.
+
+See [agent instructions](docs/agent-usage.md), [the safety model](docs/safety-model.md),
+[troubleshooting, upgrade and removal](docs/troubleshooting.md) and
+[the local protocol](docs/protocol.md). Contributors: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Run the automated checks and compile against the installed VEGAS API:
+
+```powershell
+python -m unittest discover -s tests -v
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-Vegas.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
+```
+
+## Configuration
+
+| Variable or flag | Type | Default | Effect |
+|---|---|---|---|
+| `CUTBRIDGE_HOME` | Path | Project `work/bridge` | Shared mailbox. Use the same value for the agent and VEGAS, on a local disk outside AppData. |
+| `CUTBRIDGE_OUTPUT_ROOT` | Path | None | Confines every output path (render, save, download, frames), even with `overwrite=true`. |
+| `CUTBRIDGE_UNC_HOSTS` | Names, comma-separated | None | Network file servers allowed in paths. Other UNC and `\\?\` paths are refused. |
+| `CUTBRIDGE_VEGAS_APP` | Path | None | VEGAS application folder used by the scripts. |
+| `--home` | Path | `CUTBRIDGE_HOME` or default | Override the server mailbox. VEGAS must use that same path. |
+| `--status` | Boolean | Off | Print connection status and exit. |
+| `--diagnose` | Boolean | Off | Print a Markdown report with paths replaced, for an issue. |
+| `--call` | Tool name | None | Call one tool from the command line. |
+| `--arguments`, `--arguments-file` | JSON object, file | `{}` | Arguments for `--call`. |
+| `--wait`, `--timeout` | Boolean, seconds | Off | With `--call`, poll the job; exit 0 completed, 1 failed, 2 unresolved. |
+| `--model` | String | None | Declare a model label for this MCP process; it does not select the model. |
+| `-VegasAppPath` | Path | Detected | VEGAS application folder for the install, build, test and start scripts. |
+| `-Agents` | String array | `codex`, `claude`, `gemini` | Clients to register. Missing ones only warn unless named. |
+| `-PythonPath` | Path | First `python` on `PATH` | Interpreter registered with the clients (3.10 or later). |
+| `-Apply` | Boolean | Off | Register instead of printing commands. |
+| `-Uninstall`, `-WhatIf` | Switch | Off | Remove this clone's connector (`-WhatIf` previews). |
+| `-OfflineOnly` | Switch | Off | `Test-Vegas.ps1`: run the C# tests that need no VEGAS. |
+
+## Limitations
+
+- Requires an open VEGAS instance and its active CutBridge window. This is an
+  editor connector, not a video-editing model or a desktop chat application.
+  Check a completed `vegas_get_project` job to verify command exchange, rather
+  than status alone.
+- Supports timing, cuts, audio gain and envelopes, fades, speed, pan/crop
+  keyframes, video effects with parameters and keyframes, transitions, video
+  dimensions/frame rate, save, render, render cancellation and render checks.
+  VEGAS text generators and subtitles are not exposed. No automatic highlight
+  recognition or speech transcription.
+- Render cancellation (`vegas_cancel_render`) presses Cancel in the VEGAS
+  render dialog during render progress; see `docs/verification.md`.
+- A render with `overwrite=true` that is cancelled or fails can leave the old
+  file truncated. Template choice decides CPU or GPU encoding: `(NVENC)`
+  templates use an NVIDIA GPU.
+- A region render that starts inside a shot sometimes comes out black after
+  effects are added (cause unknown). Check renders with `cutbridge_check_render`.
+- Stock discovery uses the agent's own search tools. CutBridge downloads direct
+  public HTTPS media URLs; it does not bypass provider access restrictions.
+  Supplied license metadata and credits are retained without legal verification.
+- Render formats and presets depend on the installed VEGAS codecs. Rendering
+  can make its UI busy. Poll the existing job; do not submit it again.
+- Jobs run one at a time. Use one editing agent per project. Failed jobs can
+  leave partial changes; inspect before continuing.
+- Timeline inspection returns at most 256 tracks and 500 events per page.
+- Input files are retained. Output parent folders must already exist.
+- Tested only with VEGAS Pro 23.0 build 302 (Steam) on Windows 11 and Python
+  3.14. Python 3.10 and the retail install path were not run.
+- Automated tests use simulated responses. Real editor behavior and codec
+  rendering need a smoke test in your VEGAS: `python .\scripts\smoke-vegas.py`
+  checks the connection; `--edit-empty-project` (empty, unsaved project only)
+  also edits and exports audio, and `--save` adds saving and a WAV render into
+  `work/`, leaving that saved project as the one VEGAS may reopen.
+
+## License
+
+[MIT](LICENSE). Media and third-party software retain their own licenses.
+Third-party material is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+CutBridge is an independent project. It is not affiliated with or endorsed by
+VEGAS Creative Software / MAGIX, Anthropic, OpenAI or Google. VEGAS, Claude,
+OpenAI, Codex, Gemini and other product names belong to their owners and name
+the software CutBridge works with. The connector window shows the Claude and
+OpenAI marks beside agents that declare those models.
