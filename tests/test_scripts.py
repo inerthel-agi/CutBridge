@@ -222,7 +222,9 @@ class ScriptHarness(unittest.TestCase):
         first = self.install()
         self.assertEqual(first.returncode, 0, first.text)
         self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-1")
-        self.assertEqual((self.documents / "CutBridge.home").read_text(encoding="utf-8"), str(self.project / "work" / "bridge"))
+        # The runner's temp folder is an 8.3 short path (RUNNER~1); the script writes the long one. Compare resolved paths.
+        written = (self.documents / "CutBridge.home").read_text(encoding="utf-8")
+        self.assertEqual(os.path.normcase(os.path.realpath(written)), os.path.normcase(os.path.realpath(str(self.project / "work" / "bridge"))))
         second = self.install()
         self.assertEqual(second.returncode, 0, second.text)
         self.assertIn("Already installed", second.text)  # also proves the accented mailbox path compares equal
