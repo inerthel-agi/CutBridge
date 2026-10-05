@@ -30,7 +30,7 @@ if ($LASTEXITCODE -ne 0) { throw "VEGAS connector compilation failed with exit c
 # (connector sources, logo, VEGAS API assembly, compiler version) instead of the DLL hash.
 $parts = @()
 foreach ($path in $sourcePaths + @($logoPath, $apiPath)) {
-    $parts += ((Split-Path -Leaf $path) + '=' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)
+    $parts += ((Split-Path -Leaf $path) + '=' + (Get-FileSha256 $path))
 }
 $parts += ('csc=' + (Get-Item -LiteralPath $compilerPath).VersionInfo.FileVersion)
 $sha = [System.Security.Cryptography.SHA256]::Create()

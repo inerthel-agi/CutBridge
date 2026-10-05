@@ -12,6 +12,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'VegasPath.ps1')
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 # Official extension search path, resolved through the Windows known-folder API.
 # https://help.magix-hub.com/video/vegas/22/en/content/topics/external/vegasscriptfaq.html
@@ -68,7 +69,6 @@ if ($Uninstall) {
 }
 
 if (-not $SkipBuild) {
-    . (Join-Path $PSScriptRoot 'VegasPath.ps1')
     & (Join-Path $PSScriptRoot 'Build-Vegas.ps1') -VegasAppPath (Resolve-VegasAppPath -Requested $VegasAppPath)
 }
 $assemblyPath = Join-Path $projectRoot 'bin\CutBridge.Vegas.dll'
@@ -96,7 +96,7 @@ if (Test-Path -LiteralPath $destinationPath) {
 $temporaryPath = $destinationPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
 try {
     Copy-Item -LiteralPath $assemblyPath -Destination $temporaryPath
-    if ((Get-FileHash -LiteralPath $assemblyPath).Hash -ne (Get-FileHash -LiteralPath $temporaryPath).Hash) {
+    if ((Get-FileSha256 $assemblyPath) -ne (Get-FileSha256 $temporaryPath)) {
         throw 'Copied connector hash does not match the build.'
     }
     if (Test-Path -LiteralPath $destinationPath) { [System.IO.File]::Replace($temporaryPath, $destinationPath, [NullString]::Value) }

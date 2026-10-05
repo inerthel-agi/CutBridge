@@ -31,6 +31,19 @@ function Get-SteamRoots {
     return @($all | Select-Object -Unique)
 }
 
+# SHA-256 of a file as upper-case hex, like Get-FileHash. .NET directly: Windows PowerShell started from PowerShell 7
+# inherits PSModulePath and can fail to autoload Microsoft.PowerShell.Utility ("Get-FileHash is not recognized").
+function Get-FileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try { return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '') }
+        finally { $sha.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+
 function Resolve-VegasAppPath {
     # Order: -VegasAppPath, CUTBRIDGE_VEGAS_APP, retail install, Steam libraries.
     # The first folder containing ScriptPortal.Vegas.dll wins. With -Optional, returns $null
