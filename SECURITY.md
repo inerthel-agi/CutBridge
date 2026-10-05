@@ -8,7 +8,8 @@ Security fixes go to the latest 0.5.x release.
 
 Report privately through GitHub: **Security > Report a vulnerability** on the
 repository page. Do not open a public issue for a security problem.
-TODO: confirm private vulnerability reporting is enabled once the repository exists.
+Repository: https://github.com/inerthel-agi/CutBridge
+TODO: enable Settings > Code security > Private vulnerability reporting on the repository.
 
 ## Trust model
 

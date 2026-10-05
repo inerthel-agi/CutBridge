@@ -19,8 +19,8 @@ project, and render through a local VEGAS extension.
 
 ## Install
 
-Get the code (`git clone <repository URL>`, or download the ZIP and extract
-it), then open PowerShell in that folder. No package installation is required.
+Get the code (`git clone https://github.com/inerthel-agi/CutBridge.git`, or download the
+ZIP and extract it), then open PowerShell in that folder. No package installation is required.
 Windows blocks unsigned scripts by default, so each command passes
 `-ExecutionPolicy Bypass` for that one process. After a ZIP download, first run
 `Get-ChildItem -Recurse . | Unblock-File`.

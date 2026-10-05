@@ -21,6 +21,9 @@ classifiers = [
 # No console script on purpose: a pip-installed package would default its mailbox to site-packages.
 # Run `python -m cutbridge` from the checkout, or set CUTBRIDGE_HOME.
 
+[project.urls]
+Repository = "https://github.com/inerthel-agi/CutBridge"
+
 [tool.setuptools]
 packages = ["cutbridge"]
 
