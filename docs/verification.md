@@ -1,5 +1,312 @@
 # Verification record
 
+## Interpolation blocks inside a long shot, 2026-10-23 (Python live with the real RIFE; not a VEGAS check)
+
+`rife-ncnn-vulkan` 20221029 (`rife-v4.6`) on an NVIDIA GeForce RTX 5070 Ti, FFmpeg 8.1 with `hevc_nvenc`: an 8 s, 1280x720, 30 fps
+continuous zoom (no cut) at 2x, once as one block and once split every 40 frames. Both gave 480 frames. Before the overlap, every split
+showed one held frame then a double step (mean frame difference 0.01 then 1.56 to 2.75, against 0.67 to 1.33 in one block); with the
+next block's first frame taken into each split block, the steps across the four splits match the single block within about 10 %.
+Offline: an output folder with an apostrophe (failed with the old concat list), splits interpolated across while a hard cut still holds,
+a failure stored by another process keeps the output unpublished, an unstorable failure is served `running` with `settlement`.
+
+## Rounding tolerance, audio track message, unreadable mp4 refused, live check 2026-10-23 (connector 2b7746e9)
+
+Checked in VEGAS Pro 23.0 build 302 on a new 1080x1920 60 fps project. `add_clips` with 2.567 s on a 2.566667 s stream and 18 s on a
+17.999917 s wav completed (before: refused by 0.33 ms and 0.08 ms); 2.568 s (1.3 ms over) is still refused. `set_audio` on a video
+track index answered "the audio tracks are 1". A 2 s render with the `AVC (H.264)` "Default Template" failed with "Complete with an
+unreadable file (no 'moov' atom ...). The partial output was removed." and left no file next to the output (before: Complete and an mp4
+that ffprobe cannot open); the `Internet HD 1080p 29.97 fps 9:16 (portrait-NVENC)` template still completed a readable 1080x1920 mp4.
+Offline: 287 rule checks (rounding bounds, audio track list, mp4 atoms: no moov, moov first or last, malformed atom, other containers).
+
+Not checked: the "Default Template" of Sony AVC/MVC and Video for Windows (they wrote audio only: the check does not judge them), mov and m4v
+files, an mp4 with a 64-bit atom size.
+
+## Frame interpolation and the FRAME RATE setting, 2026-10-22 (Python live; panel built and previewed, not run in VEGAS)
+
+`cutbridge_interpolate` with the real RIFE (`rife-ncnn-vulkan` 20221029, model `rife-v4.6`) on an NVIDIA GeForce RTX 5070 Ti,
+FFmpeg 8.1 with `hevc_nvenc`. A 90 s, 1920x1080, 59.94 fps edit at 3x: 16185 frames out for 5395 in (exactly 3x), 179.82 fps, HEVC,
+the AAC audio copied, in 226 s (cut detection 3 s, extraction 10 s, RIFE 172 s, encoding 36 s; 6 blocks, 48 cut candidates); no temporary folder
+was left next to the output. The same call at 6x on an 8 s clip: 2880 frames, 359.64 fps, 41 s. For comparison, FFmpeg's `minterpolate` on
+the processor needed 5 min 33 s for those 8 s at 2x, RIFE 22.6 s. Offline: 6 new Python tests with a stand-in RIFE (factor, frame count,
+hold across a cut, blocks, refusals, panel choice, failing RIFE leaves nothing), 249 tests in all; 3 new mailbox checks for the
+setting (default Off, accepted values, heartbeat `interpolation`), 101 mailbox checks in all. The FRAME RATE bar (Off, 2x, 3x, 4x, 6x) was
+captured on the design preview under the EXPORT bar.
+
+Not checked: the new connector in VEGAS (the setting in the live heartbeat and in `cutbridge_status`), cancelling a running job (there is
+none: it runs to completion), a source with a variable frame rate (refused by rule, offline), 4K sources, a card other than the one above, and
+how the result looks on platforms that cap playback at 60 fps.
+
+## Subtitles and transcription, 0.7.0, 2026-10-22 (offline only, not run in VEGAS yet)
+
+New: `vegas_add_subtitles` (connector action `add_subtitles`) and `cutbridge_transcribe`. Passed: the Python suite
+(`tests/test_subtitles.py`: SRT parsing with tags and empty blocks, word groups, wrapping, shift/within, overlap
+trimming, styles, schema refusals, and the FFmpeg command with a simulated `whisper` run) and the offline connector
+suites (Rules: `SubtitleConflict` on touching, overlapping and occupied cues; Protocol; Session; Mailbox). The
+connector builds. FFmpeg 8.1 here lists the `whisper` filter with `format=srt` and `max_len`. Not run: a real
+transcription (no model file on this machine), the subtitle batch in VEGAS, the new track's position at index 0,
+the direction of the Titles & Text `Location` y axis, and the outline/shadow parameter names. See
+`docs/live-checks.md`, "Checks for connector 0.7.0".
+
+## Gain cap, empty render, side files, generator fps, live check 2026-10-22 (connector c5f11ff7)
+
+`work/live_defects.py` on a new empty project set to 1920x1080 23.976, one 60 fps gameplay clip and a Titles & Text
+event. `edit_event` with `gain_db: 3` was refused before reaching VEGAS ("must be at least -60 and at most 0");
+`gain_db: -3` completed and read back -3. An NVENC 1080p 59.94 render of the title over the clip warned only about the
+template frame rate, with no "1000 fps" source warning. MAGIX HEVC 1920x1080-23.976p again wrote nothing; the job now
+ends `failed` with "VEGAS render finished with status Complete with an empty (0-byte) file. The partial output was
+removed.", no output file and no `cutbridge-` side file left in the folder. Not checked live: renaming of side files
+after a successful render (no template that writes them rendered in this run; covered by the offline rules tests).
+
+## Track motion, captions, Keep media open On/Off, live check 2026-10-22 (connector 52d3c380)
+
+`work/live_phase5.py` again, new 1920x1080 59.94 project, Keep media open on. Everything completed. The speed ramps
+repeated the results below exactly. `set_track_motion` set 640x360 at 500,250 with Screen at 0.8; `get_project` read it
+back for every track; the snapshot at 1 s showed the picture in the top right, blended. `undo_last` of that job,
+right after the `get_project` read, was accepted and restored the default keyframe (so the cancelled read block does not
+count as a later change); the same command again gave the same revision as the first time. Captions: a CEA-608 line at
+0.5 s and a Windows Media line at 2 s were added and read back. After `save_project`, a `get_project` read (track
+motion in cancelled blocks) left the project unmodified: `new_project` without `discard_changes` was accepted. Preflight
+ok; proxy started. Not checked: the On/Off caption of the panel toggle was not looked at in this run.
+
+## Speed ramps, track motion, adjustment tracks, captions, proxies, live check 2026-10-22 (connector b7d8e5dd)
+
+`work/live_phase5.py` through the mailbox, new 1920x1080 59.94 project, Keep media open on. Passed: the speed ramp
+(1 / smooth 0.25 / 2 from source 600 s, `source_end` 604.75); snapshots at 0.5, 1.5, 2.5 and 3.5 s matched the source
+best at 600.483, 601.383, 601.883 and 603.717 s against 600.5, 601.406, 601.914 and 603.75 expected (17 to 33 ms early,
+one to two 60 fps source frames); 10x and reverse ramps that fit were accepted; an adjustment track with
+Brightness and Contrast "Brighter" raised the final frame's mean luma to 93.9; a proxy started; preflight ok. Failed, the
+timeline unchanged both times: `set_track_motion` (E_UNEXPECTED, and `get_project` returned no track motion for any track)
+and `set_captions` ("Invalid marker.": the step label read the time of a marker not yet added, which VEGAS refuses).
+Causes, by probe: `work/Probe-Phase5b.cs` read the track motion of the tracks CutBridge made, of an `AddVideoTrack` track
+and of a `new VideoTrack` + `Tracks.Add` track, all fine inside a script; `work/Probe-Phase5c.cs` read it in the script
+(fine), then 1.5 s after the script ended (E_UNEXPECTED from `ITrackCOM.TrackMotionInitialize`), inside a cancelled
+`UndoBlock` (fine) and plainly again (E_UNEXPECTED). VEGAS runs scripts inside an open `UndoBlock`; the panel does not.
+
+## Speed ramps, track motion, adjustment tracks, captions, proxies, 2026-10-22 (probe)
+
+Probe `work/Probe-Phase5.cs` in a new 1920x1080 59.94 project (notes: phase5-probe-2026-10-22): a velocity envelope reads
+min -1, max 10, neutral 1 and starts with one point (0 s, 1, smooth); with points 1 s 1.0 linear, 2 s 0.25 smooth and 3 s
+2.0, `ValueAt` gave 0.625 at 1.5 s and 1.125 at 2.5 s, the event kept its length and offset, and snapshots at 0.5, 1.5,
+2.5 and 3.5 s matched the source at the integral of the speed (600.5, 601.41, 601.91 and 603.75 s) within one source
+frame (`cutbridge_compare`, SSIM above 0.995, margins 0.29 to 0.42). Track motion: the default keyframe is 0,0 at
+1920x1080; a 640x360 keyframe at 500,250 drew a picture in the top right (y up); composite mode Screen at level 0.5 was set,
+read back and changed the picture. An adjustment track went to index 0, and Brightness and Contrast "Very Bright" on it
+raised the picture's mean luma from 79.6 to 143.2. CEA-608 CC1 and Windows Media caption markers were added and read back.
+`GenerateVideoProxy` returned in 19 ms and the proxy file reached 3.9 MB afterwards. Offline: the connector builds and
+the Rules (ramp reach and limits), Mailbox and Python suites pass.
+
+## Audio effects, replace_media, open_project, live check 2026-10-22 (connector f0bf0b4a)
+
+`work/live_phase4.py` and `live_phase4b.py` on a new 3840x2160 59.94 project: the heartbeat published 28 actions;
+`replace_media` refused an offset that ran past the 3.43 s file with nothing changed, then put the 3840x2160 file under
+the clip at 0.2 s and VEGAS rescaled its 2x box from 640,360-1920,1080 to 960,540-2880,1620, the old take removed.
+Track Compressor with OFX parameters was refused; with "[Sys] Soft Limiter" it went on the audio event and on the audio
+track (after the default Noise Gate, EQ and Compressor), the event's preset changed to "[Sys] Default all parameters"
+and the track effect was removed, each read back. `open_project` refused while the project had unsaved changes; after
+`save_project` and `new_project` it reopened the file with both events, the 4K path, the box and the audio preset, the
+same revision as at saving and a new project token. `preflight` then warned that the centred 1920x1080 box on the 4K
+source was a foreign-size box: a chosen 2x zoom. The rule now requires a box anchored at 0,0 (the full frame of another
+source); the centred box planted in the phase 3 check would no longer be reported either. Rechecked live on connector
+d5af1efd with the saved project reopened by `open_project`: the centred 2x box raised nothing, a full-frame 2560x1440
+box at 0,0 on the 4K source was reported at 1.5x, and `undo_last` put the box and the revision back.
+
+## Audio effects, replace_media, open_project, 2026-10-22 (probe)
+
+Probe `work/Probe-Phase4.cs` in a new empty project (notes: phase4-probe-2026-10-22): 51 audio plug-ins (VST2, VST3,
+ExpressFX and the classic DirectX set); a new audio track holds Track Noise Gate, Track EQ and Track Compressor; Track
+Compressor added to an audio track and to an audio event (non-OFX) took the preset "[Sys] Default all parameters", read
+it back through `CurrentPreset`, bypassed and was removed. A take from a 3840x2160 file added to an event with a
+1280x720 box at 640,360 on its 2560x1440 source became active and VEGAS rescaled the box to 960,540-2880,1620; its
+offset started at 0; the old take was removed; another event on the old media kept its box and offset. `ReadProject`
+read the saved probe project in 267 ms without opening it; `OpenProject` opened it in 315 ms with no dialog from an
+unmodified project. Offline: the connector builds, the Rules and Mailbox suites pass (the heartbeat publishes the
+supported actions), and the server refuses an unpublished action before queueing (Python test).
+
+## Close-media guard, 2026-10-22
+
+While checking the snapshot hint live, with the preference "Close media files when not the active application" turned
+back on by the user and VEGAS in the background, `add_generated` (a title in an empty project) never returned: VEGAS used
+one core at 100 % and did not respond, even after a click on its window, until the user ended it in Task Manager after
+about 4 minutes. The job was reported interrupted and nothing was replayed; the next request was refused with "Nothing was
+queued". The same action had worked with the preference on in a project holding a clip, and in an empty project with the
+preference off; the cause inside VEGAS is unknown (one occurrence, no dump). The connector now refuses `add_generated`,
+`snapshot` and `preview_effect` while the preference is on. Live check on connector d80a6192, VEGAS restarted with the
+preference on and in the background: each of the three requests failed in 0.3 s with the refusal naming the preference
+and Keep media open, the empty project kept its revision and no track, and VEGAS kept responding.
+
+## Phase 1 analysis tools, 2026-10-22 (generated media; real files below)
+
+- `frame_sheet`: a 30 fps 16:9 pattern, a 25 fps 4:3 pattern and a cropped tile lined up in 16:9 cells (640x360 for
+  three tiles in two columns), observed times equal to the requested ones; a label with an apostrophe, a percent sign, a
+  colon and a backslash was drawn as written.
+- `detect`: cuts at 2.0 and 4.0 s and the end of a two-frame flash at 4.067 s, reported as one short shot; a silence
+  from 1.0 to 2.5 s in a tone.
+- `beat_grid`: a 128 BPM kick track (first kick at 0.25 s, noise hi-hats between) read 127.994 BPM with the first beat
+  at 0.252 s; noise hits alone gave the same; from 3.1 s it found 127.984 BPM and the beat at 3.531 s within 0.2 ms;
+  the double tempo scored lower. A first version used 5 ms energy windows: on a real song it read 97.8 BPM for a
+  70 BPM grid (the bass waveform, not its attacks), and its beats were 33 ms early; 40 ms windows and a 35 ms shift
+  fixed both. On two real songs it agrees with the old numpy script's grids within 0.03 BPM, in 0.8 s each; its phase
+  differs from theirs by -27 ms and +18 ms, which matches no single bias of the new tool, so the synthetic tracks
+  remain the phase reference.
+- `compare`: on a moving pattern the frame 0.1 s later was found exactly (margin 0.098); on a flat grey clip every frame
+  tied and `weak` was true.
+- On the phase 3 live render (3 s, 4K, cuts at 1.001 and 2.002 s, sound only in the first second) and its 2560x1440
+  source: `detect scenes` found both cuts and no short shot in 0.9 s; `detect silence` found 0.98 to 2.92 s. `compare`
+  placed render 0.5 s (clip A at 0.5x from source 600 s) at source 602.750 s for the computed 602.753 s, SSIM 0.995,
+  margin 0.448 (a first version reset the compared frames' times before reading them and answered one frame early); clip B, zoomed 1.33x by its 1920x1080 box, matched its computed source time
+  exactly but at SSIM 0.30 (margin 0.031), so a reframed shot reads as a poor match. `frame_sheet` set render and
+  source frames side by side in one image.
+
+## Phase 3 live check, 2026-10-22 (run in VEGAS 23.0.0.302 through the mailbox, connector d5b1303b)
+
+One run of `work/live_phase3.py` on a new 3840x2160 59.94 project (notes: phase3-live-2026-10-22), with planted
+defects: clip A (2560x1440, 60 fps) slowed to 0.5x at 0-6 s, nothing at 6-7 s, clip B at 7-10 s with a 1920x1080 box.
+- `preflight`: `ok` false with exactly one problem (`gap` 6-7 s) and two warnings (`blended_frames` on A,
+  `foreign_size_box` on B at 1.33x). A kept VEGAS's default box, which is the source size, and was not flagged; the
+  60 fps source in the 59.94 project raised nothing.
+- `preview_effect` on A with Brightness and Contrast presets (Default), Brighter and Very Bright at 1 s and 4 s: 8
+  snapshots in about 9 s; `timeline_unchanged` true, the `get_project` revision equal before and after, A without
+  effects, and the user read "Undo CutBridge event motion" in Edit > Undo (the last real edit: no preview entry). The
+  snapshots taken in the same job showed the effect: (Default) SSIM 1.0 `identical`, Brighter strength 0.058 and luma
+  +24.5, Very Bright strength 0.198 and luma +61.7.
+- Approval card: the user saw "Preflight: 1 problem. No visible video from 6 s to 7 s" and approved the 5-8 s render.
+  `check_render` with `cuts` [1, 2] found both (1.001 s, score 24.6; 2.002 s, score 25.5) and its only problem was the
+  black frame at 1.5 s from the gap.
+- Not seen live: the snapshot and preview `hint` with the close-media preference on (it was off during the run), and a
+  plug-in name error inside `preview_effect` (the run's one failure was a read-only `list_effects` with a wrong name).
+
+## Phase 3 batch, 2026-10-22 (offline checks)
+
+- `check_render` expectations: on a generated clip (test pattern then flat red, cut at 2 s) the cut was found at 2.0 s
+  (scdet score 18), a cut expected at 1 s was reported missing, a frame check flagged the red frame (luma 54) as too
+  bright for `max_luma` 30, and `lufs_min` failed on a file without audio; on a 1 kHz tone (-9.03 LUFS) a
+  `true_peak_max` of -7 dBFS was the only problem.
+- `preview_effect` comparison: on generated stills, an identical image read `identical` and a brightened one gave
+  `strength` above 0.05 and a luma change above 30; a path outside the media cache was refused.
+- `preflight` rules (OutputRules checks, 260 in total): gaps in any order and under half a frame, source overrun at 2x speed, blended frames
+  for slow motion and for a 30 fps source in a 59.94 fps project, and the 2560x1440 box on a 3840x2160 source.
+- Media cache pruning now also removes the server's old `snapshot-*.png` and `preview-*.png` files (least recently
+  used first); phase 2 left them to accumulate.
+
+## Phase 2 live check, 2026-10-22 (run in VEGAS 23.0.0.302 through the mailbox, connector 45f23644)
+
+One run of `work/live_phase2.py` and two follow-ups on a new project (results in notes: phase2-live-2026-10-22):
+- `new_project` on the empty project: created, no dialog, VEGAS defaults (1920x1080 at 29.97, quality good, 120 bpm);
+  the receipt's token was still the current one afterwards. With unsaved changes it was refused and nothing changed.
+- `set_project` 3840x2160 at 59.94 with `render_quality: best`: read back. `set_markers`: 2 markers, 1 region and
+  128 bpm read back in the receipt and in `get_project detail`.
+- `add_generated` text "FRAG 03", a middle dot and an e-acute, at size 120 with a yellow TextColor on video track 0, above a clip on track 1:
+  stored as RTF (`\u183?`, `\u233?`) and drawn yellow over the clip in the snapshot. At 120 the letters were about
+  980 px tall in 4K and the text overflowed the frame; the size note was added to the docs.
+- `edit_event`: `resample_mode: disable` and fade curves on the video event, `gain_db: -6` on the audio event, all
+  read back. Setting only `fade_out_curve: sharp` left `fade_in_curve: smooth`: the curves are separate (the
+  matching values seen first were VEGAS's defaults).
+- `snapshot`: with "Close media files when not the active application" on (it re-enables when VEGAS restarts), each
+  shot took about 20 s and returned `Failed` without a file: with the clip, with the clip muted, and at quality good.
+  After the user clicked Keep media open, two 4K shots took 1.2 s, were not uniform, and `cutbridge_frame_stats` read
+  them at time 0 (luma 106 and 66). The connector now stops at the first failed shot and names the preference
+  (built and covered by the offline suites; not yet run in VEGAS).
+
+## Phase 2 batch, 2026-10-21 (probed in VEGAS; the CutBridge actions not yet run there)
+
+The VEGAS behaviour each action relies on was probed live with throwaway scripts in empty projects (notes:
+phase2-probes-2026-10-21): `NewProject(false, false)` opens no dialog and takes about 0.1 s; `SaveSnapshot` writes a
+project-size PNG in about 0.2 s but gave black frames until `UpdateUI()` ran; Titles & Text renders RTF text and not plain
+text; markers, regions, BPM, render quality, resample mode, fade curves and the event gain are set and read back;
+`AddVideoTrack()` inserts new tracks at the top (CutBridge adds its own below); `Media.ReplaceWith` failed with
+E_UNEXPECTED on a second event, so it is not used. Offline: `TitleRtf` rules (Rules 247) and schema validation; the
+snapshot paths are new PNG files in the media cache.
+
+## Phase 0 safety batch, 2026-10-21 (offline only, not run in VEGAS yet)
+
+Simulated connector tests and pure rules only (`scripts/Test-Vegas.ps1`: Rules 242, Mailbox 95; Python suite):
+the offline-media refusal names the close-media preference only when it is on; Denoise, AI Dehaze and Motion Blur
+are flagged above 1080p and pass at 1080p; the transition warning appears without a neighbour covering the whole
+fade and not with one; the GPU size estimate is within 5 % of the measured 24,145,793-byte NVENC render; the
+heartbeat publishes `close_media_on_focus_loss` (null without VEGAS); `vegas_set_effect` validation. Not yet
+checked in VEGAS: `set_effect` on a real chain, `include_group` on a grouped clip, the Keep media open button
+(does `SetPreference` apply at once and persist), and the heavy-effect refusal in a UHD project.
+
+## Quality tools (frame_stats, loudness, master_audio), 2026-10-21 (FFmpeg 8.1, no VEGAS involved)
+
+Offline tests on generated clips (`tests/test_media.py`, `QualityToolTests`): luma steps read black, 98 and
+white; a test pattern reads sharper and more saturated than a flat frame; a full-frame crop equals no crop; a
+lossless 1 kHz tone at half scale reads -9.0 LUFS and -6.0 dBTP; silence reads null; a quiet clip with
+near-full-scale bursts is mastered to -14 ±0.5 LUFS with a true peak at or under -1 dBTP, its mpeg4 video copied
+and the source unchanged.
+
+On a real VEGAS render (121 s, 3840x2160 H.264 NVENC, game sound): `frame_stats` of 64 frames took 35.2 s
+(17 ms of that per frame is the Python measurement; the rest is decoding 64 seeks in 4K). `loudness` read -22.4
+LUFS, -3.2 dBTP, LRA 6.4 in 0.4 s. `master_audio` reached -14.4 LUFS and -1.9 dBTP in two passes and 6.4 s
+(gain +8.4 then +9.4 dB, ceiling -4 dB); the hand-made master of the same file had reached -14.3 LUFS and -2.3 dBTP.
+
+Also corrected: the `vegas_set_event_speed` description said the audio pitch follows the rate. Live check 11
+below measured the opposite (a 660 Hz tone stayed 660 Hz at rate 0.5); the description and vegas-api-notes.md
+now say VEGAS keeps the pitch.
+
+## Connector 0.6.0: project merge and glass window, 2026-10-18 (VEGAS Pro 23.0 build 302 Steam)
+
+Connector DLL SHA-256
+`0d2a85aff0821e9be1e4b9387ea126c3f48cdb294e8d91ae18c986a7caa9489a`, on an
+empty untitled project, one job at a time through the Python server
+(`python -m cutbridge --call`). Offline before install: 209 Python tests,
+`Test-Vegas.ps1` (199 rule checks including palette contrast, 78 mailbox
+checks), simulated only.
+
+| Check | Result |
+|---|---|
+| API probes (read-only scripts) | `Vegas.ReadProject`: 44-117 ms, the open project unchanged, no dialog even with a missing file (listed offline), no `ProjectOpened`/`Closed`. `TrackEvent.Copy` into the open project, moving an event, and both under `CreateBackgroundProjectActiveState`: `E_UNEXPECTED` every time. `UndoBlock.Cancel` left the tracks created in the block. |
+| Merge refused: source media missing | Refused before any edit, the missing path named; revision unchanged. |
+| Merge A (7 events, 3 tracks) then B (5 events) into an empty project | Passed: A at 0 s with 3 tracks created; B at 12 s (A's end) on the same typed tracks, gaps kept (overlay at 14 s), no warning. A read-only script compared the merged events with B: names, starts, takes, fades and curves, rate 0.75, pan/crop keyframes, Brightness and Contrast parameter values (Brightness 0.2), Elastique settings and video/audio groups matched. Two runs gave the same revision. |
+| Undo of a merge | One Ctrl+Z in VEGAS removed B's 5 events; the revision returned exactly to its value after A. |
+| Sources protected | `save_project` onto both source files with `overwrite=true`: refused ("Output would overwrite a project media source."). A new path was written. SHA-256 of both sources unchanged across every run. |
+| Failure cleanup | Two builds failed mid-merge on a VEGAS getter (`E_FAIL`); both times the timeline was left unchanged (revision equal). Cause: VEGAS refuses `Fade.Envelopes` and the formant settings of an Elastique "Efficient" audio event; such reads are now skipped. |
+| Window | New design installed. Log: "Window: opaque header" (Windows transparency effects are off on this machine), `DPI probe: awareness=SystemAware, DeviceDpi=96`, keyboard events received. |
+
+Not verified in VEGAS: the Acrylic header with transparency effects on (the
+glass drawing path was checked in a design preview, where DWM shows its solid
+fallback), high contrast, animation effects off, 125 and 150 % scaling (preview
+only), generated media (titles) and transitions in a merged source, and a
+source over the 2000-event limit.
+
+## Live re-check 2026-10-17 (VEGAS Pro 23.0 build 302 Steam, three connector builds)
+
+Connector DLL SHA-256
+`11809f153c02204f8c65833396a3b2dae17a42968d053f34b75315790d67159a` unless a
+row names a later build, on an empty untitled project, one job at a time
+through the Python server.
+
+| Check | Result |
+|---|---|
+| Output created during a render, `overwrite=false` (CB-01) | Passed: a 120 s CPU render; a 31-byte file written at the output path while it ran. The job failed ("a file now exists at the output path and overwrite is false"), the file's SHA-256 was unchanged, the finished render stayed at the `.partial` path (120.02 s decoded, no decode error). |
+| Render with `overwrite=true` onto that file (CB-01) | Passed: `replaced_existing: true`, file replaced. |
+| Normal undo (CB-03) | Passed: `edit_event` then `undo_last`, and `add_effect` then `undo_last`: `restored: true`. |
+| Undo after a failed mutation, REL-11 (CB-03) | Refused, nothing changed: the failed `add_effect` delivered its own change event 8 ms after it ended, which revoked the previous job. Fixed (events before the next tick are the mutation's own) in build `6c4342b91d93efb700e30b18b5fa11a3156bf17d477bb9f1015be45e97f294cd`, installed and re-run the same evening: `add_clips`, 4 s pause, `add_effect` (J1), failing `add_effect` (J2), `undo_last(J1)`: `restored: true`, revision back to its value before J1. |
+| Late events | `add_clips` of a 600 s clip: an event 1.9 s after the job. Selecting a clip in VEGAS: an event. Both revoke `undo_last` (kept: they are not provably CutBridge's). |
+| Cancel with the timer active (CB-04) | Passed: cancelled at about 22 %, "Render service path: Tick (UI thread)", "Pressed Cancel in the VEGAS main window: control id 2"; no output, no `.partial`, the signal cleared; the heartbeat advanced during the render. |
+| Cancel with the timer starved (CB-04) | Not run. |
+| Manual effect parameter change (CB-03), build `6c4342b9` | Failed: J (`edit_event`), then Brightness changed by hand in the Video FX window: VEGAS raised no change event and the revision did not cover parameters, so `undo_last(J)` called `Project.Undo()`. VEGAS then stopped responding (all windows hung, job left running); it was killed, and the next start reported the job failed, interrupted, not replayed. Which call blocked (`Project.Undo()` or `WaitForIdle()`) is unknown. |
+| Same check, build `c11cbd8041c03645788679cae6e081ce70ffc021ff91065c86c09544f882c9a2` (revision covers OFX parameter values) | Passed: revision stable over 6 s with the effect present; opening the Video FX window changed it (the plug-in's automatic analysis), so the first J was refused as stale; J re-run, Brightness set to 0.156 by hand, `undo_last(J)` refused ("The timeline changed after that job"), nothing changed, VEGAS responsive. |
+| `undo_last` with the Video FX window open and no manual change, build `c11cbd80` | Failed: J (`edit_event`), then `undo_last(J)` with the window open: VEGAS hung again. Wait Chain Traversal showed the UI thread blocked on no lock, waking about 100 times a second with no CPU use: a polling wait, which fits `WaitForIdle()` (`Project.Undo()` is known to return before the undo lands). The job was recovered as interrupted on restart. Build `6886427c8bf2ab37f54b337fed86b59e1c384acaeadb71a47df6d4fab41f48ee` drops `WaitForIdle()`: VEGAS still hung. A diagnostic build traced each step to a file: `Project.Undo()` returned in 29 ms, `UpdateUI()` in 4 ms, then reading the revision (effect parameters, while the undo was still pending) never returned. |
+| Same, build `ed3ebacee3d9b643aa0b7456136c21041f8e5876f956c6579d4011aae08b2920` (nothing read or awaited after `Project.Undo()`) | Passed: normal undo answered in 0.5 s with `restored: null`; the next `get_project` showed `expected_revision` and the fade back to 0; a repeated `undo_last` was refused. With the Video FX window open: same results, VEGAS stayed responsive. REL-11 on this build: `add_effect` (J1, chain of 2), failing `add_effect` (J2, `timeline_changed: false`), `undo_last(J1)` accepted in 0.5 s; the next `get_project` showed the revision before J1 and a chain of 1; a repeat was refused. |
+| Undo history exposure (reverse engineering, read-only) | `ScriptPortal.Vegas.dll` wraps `IProjectCOM.PerformUndo/StartUndoBlock/FinishUndoBlock` only; `StartUndoBlock` returns an HRESULT, not an entry ID. The main window has no Win32 menu, and UI Automation exposes no VEGAS control. No undo history is readable. |
+
+## Review corrections 2026-10-12 (offline only, not run in VEGAS)
+
+Python suite, simulated connector harnesses and a connector compilation
+against the installed API. No VEGAS job was run for these changes: the live
+results below were measured on the earlier build. Live procedure:
+`docs/live-checks.md`, "Re-check session (after the 2026-10-12 corrections)".
+
+| Area | Offline evidence | Not verified in VEGAS |
+|---|---|---|
+| Render promotion keeps `overwrite=false` | `OutputRulesTests`: an output created before promotion or between retries is unchanged; the finished render is kept; `replaced_existing` reflects the actual replacement. | A real render racing another writer. |
+| Expired queued request | Python tests interleave a simulated connector claim and completion with each step of the poll; no "no VEGAS action was started" reply for a claimed job; an unclaimed one is settled once, durably. | None beyond the simulated connector. |
+| Undo ownership | `OutputRulesTests` for the refusal rule. | Which manual edits raise VEGAS change events; whether a job's own events arrive late. |
+| Render cancel threading | `MailboxTests`: a window whose thread does not pump messages is not waited for. | Cancellation with the timer active and starved; heartbeat continuity. |
+| Download replies across processes | Python tests: peer poll, finalizers waiting on the lock, simultaneous opposite finalizers, unreadable reply, failed write. | Two real MCP processes. |
+| Media cache and output root | Python tests: two builders of one entry, a reader during image production, real FFmpeg frames in parallel, frames and sheets inside `CUTBRIDGE_OUTPUT_ROOT` (cold and cached), a junction leading outside the root refused. | None beyond FFmpeg on this machine. |
+
 ## Live session 2026-10-05 (VEGAS Pro 23.0 build 302 Steam, Windows 11)
 
 Connector 0.5.0 built from the pre-publication sources: DLL SHA-256

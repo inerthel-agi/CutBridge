@@ -190,6 +190,112 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("no VEGAS action was started", error)
         self.assertIn("fresh job", error)
 
+    # CB-02: a simulated connector claims and completes the request at each step of a poll that resumes after expiry.
+    def test_expiry_poll_never_denies_a_job_the_connector_claimed(self):
+        job_id = "e" * 32
+        request = self.home / "requests" / f"{job_id}.json"
+        response = self.home / "responses" / f"{job_id}.json"
+        processing = self.home / "processing" / f"{job_id}.json"
+        expiry = utc_now()
+        real_response, real_read, real_rename = Bridge._job_response, bridge_module.read_json, os.rename
+        for point in ("response_lookup", "request_read", "expiry_clock", "ownership"):
+            with self.subTest(point=point):
+                for path in (request, response, processing):
+                    path.unlink(missing_ok=True)
+                write_json(request, {"id": job_id, "action": "delete_event", "params": {},
+                                     "created_utc": timestamp(expiry - timedelta(seconds=120)), "expires_utc": timestamp(expiry)})
+                ran = []
+
+                def connector(at):
+                    if at == point and not ran:  # claim before expiry, run, reply, then drop the processing file
+                        ran.append(at)
+                        os.rename(request, processing)
+                        write_json(response, {"id": job_id, "state": "completed", "result": {"deleted": True}})
+                        processing.unlink()
+
+                def job_response(owner, job):
+                    value = real_response(owner, job)
+                    connector("response_lookup")
+                    return value
+
+                def read(path, *args, **kwargs):
+                    value = real_read(path, *args, **kwargs)
+                    if path == request:
+                        connector("request_read")
+                    return value
+
+                def clock():
+                    connector("expiry_clock")
+                    return expiry + timedelta(seconds=1)
+
+                def rename(source, target, *args, **kwargs):
+                    if Path(source) == request:
+                        connector("ownership")
+                    return real_rename(source, target, *args, **kwargs)
+
+                with patch.object(Bridge, "_job_response", job_response), patch.object(bridge_module, "read_json", read), \
+                        patch.object(bridge_module, "utc_now", clock), patch.object(bridge_module.os, "rename", rename):
+                    first = self.bridge.job_status(job_id)
+                self.assertEqual(ran, [point], "the simulated connector ran at this step")
+                self.assertNotIn("no VEGAS action was started", first.get("error") or "")
+                self.assertIn(first["state"], ("running", "completed"))
+                self.assertEqual(self.bridge.job_status(job_id)["state"], "completed")
+                self.assertEqual(read_json(response)["state"], "completed", "the connector's reply is never replaced")
+
+    def test_expired_unclaimed_request_is_settled_once_and_durably(self):
+        job_id = "f" * 32
+        request = self.home / "requests" / f"{job_id}.json"
+        write_json(request, {"id": job_id, "action": "delete_event", "params": {},
+                             "created_utc": timestamp(utc_now() - timedelta(seconds=180)),
+                             "expires_utc": timestamp(utc_now() - timedelta(seconds=60))})
+        first = self.bridge.job_status(job_id)
+        self.assertEqual(first["state"], "failed")
+        self.assertIn("no VEGAS action was started", first["error"])
+        self.assertFalse(request.exists(), "the connector can no longer claim it")
+        self.assertEqual(list((self.home / "requests").iterdir()), [], "no ownership marker left behind")
+        stored = read_json(self.home / "responses" / f"{job_id}.json")
+        self.assertEqual((stored["state"], stored["error"]), ("failed", first["error"]))
+        self.assertEqual(Bridge(self.home).job_status(job_id), first, "another process reads the same terminal reply")
+
+    def test_marker_settled_by_another_poller_mid_poll_returns_its_reply(self):
+        job_id = "2" * 32
+        marker = self.home / "requests" / f"{job_id}.expired"
+        write_json(marker, {"id": job_id})
+        real_rename = os.rename
+
+        def peer_finishes(source, target, *args, **kwargs):
+            # The peer publishes and drops the marker between this poll's marker check and its rename.
+            write_json(self.home / "responses" / f"{job_id}.json", {"id": job_id, "state": "failed", "result": {}, "error": "peer"})
+            marker.unlink()
+            return real_rename(source, target, *args, **kwargs)
+
+        with patch.object(bridge_module.os, "rename", peer_finishes):
+            status = self.bridge.job_status(job_id)
+        self.assertEqual((status["state"], status["error"]), ("failed", "peer"))
+
+    def test_expired_request_stays_pending_while_ownership_is_unproven(self):
+        job_id = "1" * 32
+        request = self.home / "requests" / f"{job_id}.json"
+        write_json(request, {"id": job_id, "action": "delete_event", "params": {},
+                             "created_utc": timestamp(utc_now() - timedelta(seconds=180)),
+                             "expires_utc": timestamp(utc_now() - timedelta(seconds=60))})
+        self.online()  # a stale heartbeat would replace the detail with liveness advice
+        held = PermissionError(errno.EACCES, "sharing violation")
+        with patch.object(bridge_module.os, "rename", side_effect=held):
+            status = self.bridge.job_status(job_id)
+            self.assertEqual(self.bridge.status()["active_job"]["job_id"], job_id, "status and submission gating still see it")
+            with self.assertRaises(ToolError):
+                self.bridge.call("vegas_get_project", {})
+        self.assertEqual(status["state"], "pending", "an unproven expiry is never reported as a terminal failure")
+        self.assertIn("expired", status["detail"])
+        self.assertTrue(request.exists())
+        self.assertFalse((self.home / "responses" / f"{job_id}.json").exists())
+        # A crash after taking ownership leaves the marker; the next poll still settles it.
+        os.rename(request, self.home / "requests" / f"{job_id}.expired")
+        self.assertEqual(self.bridge.job_status(job_id)["state"], "failed")
+        self.assertFalse((self.home / "requests" / f"{job_id}.expired").exists())
+        self.assertEqual(read_json(self.home / "responses" / f"{job_id}.json")["state"], "failed")
+
     # REL-08
     def test_non_terminal_jobs_report_connector_liveness_without_changing_state(self):
         running, pending = "b" * 32, "c" * 32

@@ -11,18 +11,23 @@ import time
 import uuid
 import math
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from . import __version__
 from .schemas import MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
-EXPECTED_CONNECTOR = "0.5.0"
+EXPECTED_CONNECTOR = "0.7.0"
 # Oldest connector allowed to run mutations, saves and renders. Not an equality check: a documentation
 # bump of EXPECTED_CONNECTOR must not lock everyone out. One place for every action (cancel_render too).
 MIN_CONNECTOR = (0, 5, 0)
-READ_ACTIONS = frozenset(("get_project", "list_renderers", "list_effects", "probe_media"))
+READ_ACTIONS = frozenset(("get_project", "list_renderers", "list_effects", "probe_media", "snapshot", "preflight"))
 MAX_JSON_BYTES = 262144  # one request file in the mailbox
 MAX_LINE_BYTES = 1048576  # one JSON-RPC line on stdin (the connector reads up to 1 MiB too)
 MAX_FILE_JSON_BYTES = 16777216
@@ -73,23 +78,26 @@ def strict_json(text):
 
 
 @contextmanager
-def queue_lock(home):
-    """Prevent two independently registered agents from queuing simultaneous jobs."""
-    with (home / "submit.lock").open("a+b") as handle:
+def file_lock(path, timeout=0.0):
+    """Exclusive lock on the first byte of `path`, across processes; TimeoutError while another holder keeps it."""
+    with path.open("a+b") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
             handle.write(b"0")
             handle.flush()
-        handle.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            raise ToolError("Another agent is submitting a VEGAS job. Inspect status before retrying.") from error
+        deadline = time.monotonic() + timeout
+        while True:
+            handle.seek(0)
+            try:
+                if os.name == "nt":
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"{path.name} is held by another process") from error
+                time.sleep(0.01)
         try:
             yield
         finally:
@@ -98,6 +106,17 @@ def queue_lock(home):
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def queue_lock(home):
+    """Prevent two independently registered agents from queuing simultaneous jobs."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock(home / "submit.lock"))
+        except TimeoutError as error:
+            raise ToolError("Another agent is submitting a VEGAS job. Inspect status before retrying.") from error
+        yield
 
 
 def read_json(path, max_bytes=MAX_FILE_JSON_BYTES):
@@ -255,6 +274,8 @@ class Bridge:
             self._ensure_dirs()
         self._submit_lock = threading.Lock()
         self._downloads = {}
+        self._interpolations = {}
+        self._progress = {}      # job id -> latest {stage, fraction} of a running interpolation (in this process only)
 
     def _ensure_dirs(self):
         # Read-only commands (--status, --diagnose) build Bridge(create=False) so a mistyped --home
@@ -314,7 +335,8 @@ class Bridge:
 
     def _with_liveness(self, response):
         """A non-terminal reply is never proof of progress without a fresh heartbeat; state is unchanged."""
-        if response.get("state") in ("running", "pending") and response.get("kind") != "asset_download":
+        from .assets import BACKGROUND_KINDS
+        if response.get("state") in ("running", "pending") and response.get("kind") not in BACKGROUND_KINDS:
             extra = self._liveness()
             if extra:
                 return {**response, **extra}
@@ -330,7 +352,7 @@ class Bridge:
         return f"VEGAS connector version {version!r} is not recognised; this server expects {EXPECTED_CONNECTOR}."
 
     def status(self):
-        """States: ready, busy, rendering, uncertain, interrupted, disconnected.
+        """States: ready, busy, rendering, awaiting_approval, uncertain, interrupted, disconnected.
 
         A stale heartbeat alone never proves failure: a synchronous render or a
         modal VEGAS dialog can stop UI timers while the job is still running.
@@ -365,10 +387,20 @@ class Bridge:
             result["version_mismatch"] = self._version_note(heartbeat.get("version"))
         result["busy"] = heartbeat.get("busy") is True
         result["online"] = heartbeat.get("connector") == "VEGAS" and -2 <= age <= 10
-        for key in ("project_token", "render_percent", "interrupted_jobs"):
+        for key in ("project_token", "render_percent", "interrupted_jobs", "export_mode", "encoder_preference", "interpolation", "close_media_on_focus_loss"):
             if heartbeat.get(key) is not None:
                 result[key] = heartbeat[key]
+        waiting = heartbeat.get("state") == "awaiting_approval"
+        if heartbeat.get("close_media_on_focus_loss") is True:
+            result["media_warning"] = ("VEGAS closes media files when it is not the active application, so edits can fail with "
+                                       "\"VEGAS cannot read media\". Ask the user to turn on Keep media open in the CutBridge panel (it stays on across restarts).")
         rendering = heartbeat.get("state") == "rendering" or (active or {}).get("action") == "render"
+        if result["online"] and waiting:
+            result["state"] = "awaiting_approval"
+            result["approval"] = heartbeat.get("approval")
+            result["detail"] = ("A render waits for the user to press Export or Refuse in the CutBridge panel (Auto export is off). "
+                                "Nothing is rendered yet; tell the user and keep polling the job slowly.")
+            return result
         if result["online"]:
             result["state"] = "rendering" if rendering else "busy" if result["busy"] or active else "ready"
             if not active and heartbeat.get("action") in ("vegas_ui", "vegas_operation"):
@@ -469,6 +501,12 @@ class Bridge:
                 raise ToolError(f"VEGAS connector {version if version else '(unknown version)'} is too old to run {action} "
                                 f"(needs {'.'.join(map(str, MIN_CONNECTOR))} or later). Close VEGAS, run {install_command()}, "
                                 "and restart the extension. Nothing was queued.")
+            # A connector that publishes its actions (0.6.0 since 2026-10-22) is refused here, before queueing, an action it lacks;
+            # an older build without the list answers "Unsupported action" only after the request was queued.
+            supported = (status.get("connector") or {}).get("actions")
+            if isinstance(supported, list) and action not in supported:
+                raise ToolError(f"This VEGAS connector build does not have {action}. Close VEGAS, run {install_command()}, "
+                                "and restart the extension. Nothing was queued.")
             if status["busy"]:
                 if (status.get("connector") or {}).get("action") in ("vegas_ui", "vegas_operation"):
                     raise ToolError("VEGAS is busy with its own render or operation (not a CutBridge job). Wait for it to finish, then submit again. Nothing was queued.")
@@ -494,14 +532,19 @@ class Bridge:
         validate_tool("cutbridge_job_status", {"job_id": job_id})
         response = self._job_response(job_id)
         if response is not None:
-            return self._with_liveness(response)
+            return self._with_liveness(self._compared(response))
         # Follow the file's own path: requests -> processing (atomic rename) -> responses (written
         # before the processing file is deleted). Checking in that order cannot miss a moving job.
+        # An expired request takes the other exit, requests -> <id>.expired -> responses (_settle_expired).
         for directory, state in (("requests", "pending"), ("processing", "running")):
             path = self.home / directory / f"{job_id}.json"
             try:
                 request = read_json(path)
             except FileNotFoundError:
+                if state == "pending" and (self.home / "requests" / f"{job_id}.expired").exists():
+                    settled = self._settle_expired(job_id)
+                    if settled is not None:
+                        return settled  # otherwise another poller just published it: found in responses below
                 continue
             except (OSError, ValueError, TypeError) as error:
                 raise ToolError(f"Cannot read job request ({type(error).__name__})") from error
@@ -513,15 +556,64 @@ class Bridge:
                 except (KeyError, ValueError, TypeError) as error:
                     raise ToolError("Invalid job expiry") from error
                 if expired:
-                    return {"id": job_id, "state": "failed", "error": (
-                        "Request expired before execution; no VEGAS action was started. Check cutbridge_status, re-read the project "
-                        "with vegas_get_project, then submit a fresh job if it is still wanted. It is never replayed automatically.")}
+                    # The snapshot above may already be stale: only owning the request proves it was never claimed.
+                    settled = self._settle_expired(job_id)
+                    if settled is not None:
+                        return settled
+                    if path.exists():  # held by a reader: ownership is unproven, so the answer stays non-terminal
+                        return self._with_liveness({"id": job_id, "state": "pending", "action": request.get("action"), "detail": (
+                            "The request expired in the queue but whether VEGAS claimed it is not settled yet. Poll again; "
+                            "do not submit another job until this one is terminal.")})
+                    continue  # claimed by the connector meanwhile: follow it to processing or responses
             return self._with_liveness({"id": job_id, "state": state, "action": request.get("action"),
                                         "detail": "Poll again; never infer completion from heartbeat age."})
         response = self._job_response(job_id)
         if response is not None:
-            return self._with_liveness(response)
+            return self._with_liveness(self._compared(response))
         raise ToolError(f"Unknown job: {job_id}")
+
+    def _compared(self, response):
+        """A completed preview_effect reply gains the image comparison; every other reply is returned as it is."""
+        result = response.get("result")
+        if response.get("state") != "completed" or not isinstance(result, dict) or not {"plugin", "reference", "variants"} <= result.keys():
+            return response
+        from . import media
+        try:
+            comparison = media.compare_previews(self.media_cache(), result["reference"], result["variants"])
+        except (ToolError, OSError, ValueError, KeyError, TypeError) as error:
+            return {**response, "result": {**result, "comparison_error": str(error)}}
+        return {**response, "result": {**result, "comparison": comparison}}
+
+    def _settle_expired(self, job_id):
+        """Durable failed reply for an expired request proven never claimed, or None when it is not ours to settle.
+
+        The connector claims a request by renaming requests/<id>.json and refuses one already expired when it does.
+        Renaming the same file to <id>.expired after the expiry therefore succeeds only if the connector never took
+        it, and then it never can. The marker keeps that proof until the reply is published, even across a crash.
+        """
+        requests = self.home / "requests"
+        marker = requests / f"{job_id}.expired"
+        try:
+            os.rename(requests / f"{job_id}.json", marker)
+        except FileNotFoundError:
+            if not marker.exists():
+                return None  # the connector (or another poller) moved it first
+        except OSError:
+            return None  # held by a reader: try again on the next poll
+        reply = {"id": job_id, "state": "failed", "result": {}, "error": (
+            "Request expired before execution; no VEGAS action was started. Check cutbridge_status, re-read the project "
+            "with vegas_get_project, then submit a fresh job if it is still wanted. It is never replayed automatically.")}
+        try:
+            write_json(self.home / "responses" / f"{job_id}.json", reply, replace=False)
+        except FileExistsError:
+            pass  # another poller published the same reply
+        except OSError:
+            return reply  # proven but not yet stored: the marker lets a later poll publish it
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return self._job_response(job_id) or reply
 
     def wait(self, job_id, timeout=120.0, interval=0.5):
         """Poll until the job is terminal, the connector is gone, or the timeout passes; returns the last status."""
@@ -543,11 +635,15 @@ class Bridge:
         if not isinstance(response, dict) or response.get("id") != job_id or response.get("state") not in ("running", "completed", "failed"):
             raise ToolError("Invalid connector response")
         from .assets import download_job_state
-        return download_job_state(response, self._downloads.get(job_id), self.home / "responses" / f"{job_id}.json")
+        thread = self._downloads.get(job_id) or self._interpolations.get(job_id)
+        response = download_job_state(response, thread, self.home / "responses" / f"{job_id}.json")
+        if response.get("state") == "running" and job_id in self._progress:
+            response = {**response, "progress": self._progress[job_id]}
+        return response
 
-    def list_media(self, directory, recursive=False):
+    def list_media(self, directory, recursive=False, projects=False):
         from .media import list_media
-        return list_media(directory, recursive)
+        return list_media(directory, recursive, projects)
 
     def download(self, arguments):
         from .assets import DOWNLOAD_TIMEOUT, run_download, validate_url
@@ -572,6 +668,68 @@ class Bridge:
         thread.start()
         return {"job_id": job_id, "state": "running", "next": "Poll cutbridge_job_status for downloaded file and metadata."}
 
+    def interpolation_choice(self):
+        """The frame-rate multiplier the user chose in the CutBridge panel: 2, 3, 4 or 6; "off"; None when the panel cannot be read."""
+        value = self.status().get("interpolation")
+        return value if value in (2, 3, 4, 6, "off") else None
+
+    def interpolate(self, arguments):
+        """Start a frame-interpolation job (a thread of this process, polled with cutbridge_job_status like a download)."""
+        from . import interpolate as engine
+        factor = arguments.get("factor")
+        if factor is None:
+            chosen = self.interpolation_choice()
+            if chosen == "off":
+                raise ToolError("Frame interpolation is Off in the CutBridge panel. Ask the user to choose 2x, 3x, 4x or 6x there, "
+                                "or pass factor to override.")
+            if chosen is None:
+                raise ToolError("The CutBridge panel's frame interpolation choice cannot be read (VEGAS or the panel is not open). "
+                                "Pass factor (2, 3, 4 or 6), or ask the user to open the panel.")
+            factor = chosen
+        path, output, cache = Path(arguments["path"]), Path(arguments["output"]), self.media_cache()
+        facts = engine.check(path, cache, output, factor, self.home)     # refuse before any work: no RIFE, no space, not a plain video
+        self._ensure_dirs()
+        self._interpolations = {key: thread for key, thread in self._interpolations.items() if thread.is_alive()}
+        if self._interpolations:
+            raise ToolError("An interpolation job is already running. Poll it before submitting another.")
+        job_id = uuid.uuid4().hex
+        response = self.home / "responses" / f"{job_id}.json"
+        started = utc_now()
+        duration = facts["meta"]["duration"]
+        write_json(response, {"id": job_id, "state": "running", "kind": "frame_interpolation", "factor": factor, "owner_pid": os.getpid(),
+                              "started_utc": timestamp(started),
+                              "expires_utc": timestamp(started + timedelta(seconds=engine.deadline(duration, factor)))}, replace=False)
+        self._progress[job_id] = {"stage": "starting", "fraction": 0.0}
+
+        def progress(stage, fraction):
+            self._progress[job_id] = {"stage": stage, "fraction": round(fraction, 3)}
+
+        def run():
+            from .assets import finish_download, publishing
+
+            def completed(result):
+                return {"id": job_id, "state": "completed", "kind": "frame_interpolation", "result": result}
+
+            try:
+                # The file and its completed reply are published under the reply's lock, so neither appears after a served failure.
+                result = engine.interpolate(path, cache, output, factor, arguments.get("overwrite", False), progress, self.home,
+                                            arguments.get("codec", "auto"), settle=lambda report: publishing(response, completed(report), output))
+                reply = completed(result)
+            except Exception as error:
+                reply = {"id": job_id, "state": "failed", "kind": "frame_interpolation",
+                         "error": str(error) if isinstance(error, ToolError) else
+                         f"Interpolation failed ({type(error).__name__}). Check that the output does not exist before retrying."}
+            finish_download(response, reply)
+            self._progress.pop(job_id, None)
+
+        thread = threading.Thread(target=run, name=f"cutbridge-interpolation-{job_id}", daemon=False)
+        self._interpolations[job_id] = thread
+        thread.start()
+        return {"job_id": job_id, "state": "running", "factor": factor, "source_fps": round(float(facts["rate"]), 3),
+                "output_fps": round(float(facts["rate"] * factor), 3), "frames_out": facts["frames"] * factor,
+                "rough_minutes": round(duration * 0.9 * factor / 60, 1),
+                "next": "Poll cutbridge_job_status (slowly: minutes) for the output file and report. Do not start another job meanwhile."}
+
     def format_problems(self, paths):
         """(refusals, warnings) for formats measured to block VEGAS with a modal dialog (docs/verification.md).
 
@@ -579,7 +737,7 @@ class Bridge:
         """
         from . import media
         refusals, warnings = [], []
-        cache = self.home.parent / "media-cache"
+        cache = self.media_cache()  # a misconfigured CUTBRIDGE_OUTPUT_ROOT refuses the call instead of skipping the check
         for path in paths:
             try:
                 meta = media.info(Path(path), cache)
@@ -595,14 +753,49 @@ class Bridge:
                     warnings.append(f"{path}: ProRes 4444 with alpha worked for a few overlays but seven full-frame clips crashed VEGAS 23; prefer transparent PNG stills.")
         return refusals, warnings
 
+    def media_cache(self):
+        """Where media tools write generated frames and sheets (and their measurements).
+
+        Inside CUTBRIDGE_OUTPUT_ROOT when it is set, so the output boundary holds for generated images too (CB-07);
+        otherwise next to the mailbox, as before. Operational data (requests, replies, sessions) stays in the mailbox.
+        """
+        root = os.environ.get("CUTBRIDGE_OUTPUT_ROOT")
+        if not root:
+            return self.home.parent / "media-cache"
+        return absolute_path(root, directory=True, trusted=True, label="CUTBRIDGE_OUTPUT_ROOT") / "cutbridge-media-cache"
+
     def call(self, name, arguments):
         arguments = validate_tool(name, arguments)
-        if name in ("vegas_add_clips", "vegas_probe_media"):
-            paths = [clip["path"] for clip in arguments["clips"]] if name == "vegas_add_clips" else arguments["paths"]
+        if name in ("vegas_add_clips", "vegas_probe_media", "vegas_replace_media"):
+            paths = ([clip["path"] for clip in arguments["clips"]] if name == "vegas_add_clips"
+                     else [item["path"] for item in arguments["items"]] if name == "vegas_replace_media" else arguments["paths"])
             refusals, warnings = self.format_problems(paths)
             if refusals:
                 raise ToolError("Refused before VEGAS: these formats open a modal dialog and block the connector. " + " | ".join(refusals))
             receipt = self.submit(name.removeprefix("vegas_"), arguments)
+            if warnings:
+                receipt["warnings"] = warnings
+            return receipt
+        if name == "vegas_snapshot":
+            # The connector writes the PNG files; the server chooses new names in the media cache (pruned like its entries).
+            folder = self.media_cache()
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = uuid.uuid4().hex[:12]
+            shots = [{"time": at, "path": str(folder / f"snapshot-{stamp}-{index:02d}.png")} for index, at in enumerate(arguments["times"])]
+            params = {"shots": shots, **({"project_token": arguments["project_token"]} if "project_token" in arguments else {})}
+            return self.submit("snapshot", params)
+        if name == "vegas_preview_effect":
+            # One new PNG per time for the reference, then per preset (or once for the plug-in defaults), in that order.
+            folder = self.media_cache()
+            folder.mkdir(parents=True, exist_ok=True)
+            stamp = uuid.uuid4().hex[:12]
+            count = len(arguments["times"]) * (max(1, len(arguments.get("presets", []))) + 1)
+            return self.submit("preview_effect", {**arguments, "paths": [str(folder / f"preview-{stamp}-{index:02d}.png") for index in range(count)]})
+        if name == "vegas_add_subtitles":
+            from .subtitles import connector_params  # SRT, word groups and styles become plain cues here
+            params, warnings = connector_params(arguments)
+            receipt = self.submit("add_subtitles", params)
+            receipt["cues"] = len(params["cues"])
             if warnings:
                 receipt["warnings"] = warnings
             return receipt
@@ -618,7 +811,9 @@ class Bridge:
             return self.download(arguments)
         if name == "vegas_cancel_render":
             return self.cancel_render(arguments["job_id"])
+        if name == "cutbridge_interpolate":
+            return self.interpolate(arguments)
         if name in MEDIA_TOOLS:
             from . import media  # synchronous: it never touches the VEGAS queue
-            return media.call(self.home.parent / "media-cache", name, arguments)
+            return media.call(self.media_cache(), name, arguments)
         return self.submit(name.removeprefix("vegas_"), arguments)

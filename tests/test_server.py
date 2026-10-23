@@ -225,7 +225,9 @@ class ServerTests(unittest.TestCase):
         path = self.home / "requests" / f"{job_id}.json"
         write_json(path, request)
         self.assertEqual(self.bridge.job_status(job_id)["state"], "failed")
-        self.assertEqual(read_json(path), request)
+        # CB-02: the expired request left the connector's queue, so it can never be claimed and run later.
+        self.assertFalse(path.exists())
+        self.assertEqual(read_json(self.home / "responses" / f"{job_id}.json")["state"], "failed")
 
     def test_running_response_remains_authoritative_with_stale_heartbeat(self):
         self.online(age=100)
@@ -299,6 +301,70 @@ class ServerTests(unittest.TestCase):
             server = self.bridge.status()["server"]
         self.assertTrue(server["restart_needed"])
         self.assertIn("Restart", server["detail"])
+
+    def test_status_reports_a_render_waiting_for_the_users_approval(self):
+        import cutbridge.bridge as module
+        card = {"file_name": "clip.mp4", "resolution": "4K UHD", "encoder": "gpu"}
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": module.EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+                   "busy": True, "state": "awaiting_approval", "action": "render", "export_mode": "approval",
+                   "encoder_preference": "cpu", "approval": card})
+        self.running("render")
+        status = self.bridge.status()
+        self.assertEqual(status["state"], "awaiting_approval")
+        self.assertEqual(status["approval"], card)
+        self.assertIn("Export or Refuse", status["detail"])
+        self.assertEqual((status["export_mode"], status["encoder_preference"]), ("approval", "cpu"))
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": module.EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+                   "busy": True, "state": "rendering", "action": "render", "export_mode": "auto", "encoder_preference": "gpu"})
+        status = self.bridge.status()
+        self.assertEqual((status["state"], status["export_mode"]), ("rendering", "auto"))
+        self.assertNotIn("approval", status)
+
+    def test_snapshot_paths_are_new_files_in_the_media_cache(self):
+        self.online()
+        receipt = self.bridge.call("vegas_snapshot", {"times": [0.5, 2]})
+        shots = read_json(self.home / "requests" / f"{receipt['job_id']}.json")["params"]["shots"]
+        self.assertEqual([shot["time"] for shot in shots], [0.5, 2])
+        cache = self.bridge.media_cache()
+        for shot in shots:
+            path = Path(shot["path"])
+            self.assertEqual(path.parent, cache)
+            self.assertEqual(path.suffix, ".png")
+            self.assertFalse(path.exists())
+        self.assertNotEqual(shots[0]["path"], shots[1]["path"])
+
+    def test_an_action_the_connector_does_not_publish_is_refused_before_queueing(self):
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+                                                  "busy": False, "process_id": 123, "actions": ["get_project", "snapshot"]})
+        with self.assertRaisesRegex(ToolError, "does not have preflight"):
+            self.bridge.call("vegas_preflight", {})
+        self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+        self.assertEqual(self.bridge.call("vegas_snapshot", {"times": [1]})["state"], "pending")
+
+    def test_preview_effect_paths_cover_the_reference_and_each_preset(self):
+        self.online()
+        receipt = self.bridge.call("vegas_preview_effect", {"event_id": "7", "plugin": "Glow", "presets": ["A", "B"], "times": [1, 2]})
+        params = read_json(self.home / "requests" / f"{receipt['job_id']}.json")["params"]
+        self.assertEqual(len(params["paths"]), 6)  # two times for the reference, then for A and for B
+        self.assertEqual(len(set(params["paths"])), 6)
+        for path in map(Path, params["paths"]):
+            self.assertEqual(path.parent, self.bridge.media_cache())
+            self.assertRegex(path.name, r"^preview-[0-9a-f]{12}-\d{2}\.png$")
+
+    def test_preview_effect_without_presets_previews_the_defaults_once(self):
+        self.online()
+        receipt = self.bridge.call("vegas_preview_effect", {"event_id": "7", "plugin": "Glow", "times": [1]})
+        self.assertEqual(len(read_json(self.home / "requests" / f"{receipt['job_id']}.json")["params"]["paths"]), 2)
+
+    def test_status_warns_when_vegas_closes_media_on_focus_loss(self):
+        import cutbridge.bridge as module
+        beat = {"connector": "VEGAS", "version": module.EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()), "busy": False, "state": "ready"}
+        write_json(self.home / "heartbeat.json", {**beat, "close_media_on_focus_loss": True})
+        status = self.bridge.status()
+        self.assertIs(status["close_media_on_focus_loss"], True)
+        self.assertIn("Keep media open", status["media_warning"])
+        write_json(self.home / "heartbeat.json", {**beat, "close_media_on_focus_loss": False})
+        self.assertNotIn("media_warning", self.bridge.status())
 
     def test_cancel_render_only_for_a_running_render(self):
         import cutbridge.bridge as module

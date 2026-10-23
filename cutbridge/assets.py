@@ -14,15 +14,17 @@ import ssl
 import tempfile
 import threading
 import time
+from contextlib import ExitStack, contextmanager
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from . import __version__, schemas
-from .bridge import parse_time, read_json, timestamp, utc_now, write_json
+from .bridge import file_lock, parse_time, read_json, timestamp, utc_now, write_json
 from .schemas import ToolError, output_path
 
 DOWNLOAD_TIMEOUT = 60  # total seconds for one download, redirects included
 MAX_REDIRECTS = 5
 JOB_GRACE = 300  # seconds a live download thread may outlive the job's expiry before it is called lost
+BACKGROUND_KINDS = ("asset_download", "frame_interpolation")   # jobs a thread of this process runs and records in responses/
 STALE_PARTIAL = 3600  # an abandoned partial file this old may be replaced
 MIN_FREE_MARGIN = 16 * 1024 * 1024
 URL_SAFE = "/%:@!$&'()*+,;=-._~"
@@ -342,22 +344,67 @@ def _terminal(reply):
     return isinstance(reply, dict) and reply.get("state") in ("completed", "failed")
 
 
-def finish_download(path, reply):
-    """Store a job's final reply unless a terminal one is already there (it may already have been served)."""
+def _current(path):
+    """The stored reply, or None when there is none anyone could have been served. Other OSErrors propagate."""
     try:
-        if _terminal(read_json(path)):
-            return False
-    except (OSError, ValueError, ToolError):
-        pass
+        return read_json(path)
+    except FileNotFoundError:
+        return None
+    except (ValueError, ToolError):
+        return None  # not a reply anyone could have been served
+
+
+def _store(path, reply):
+    """Under download.lock: keep a stored terminal reply, else write `reply`. Returns the terminal reply now stored, or None."""
+    current = _current(path)
+    if _terminal(current):
+        return current
     for attempt in range(40):  # a poller may hold the file open; Windows then refuses the replace briefly
         try:
             write_json(path, reply)
-            return True
+            return reply
         except PermissionError:
             time.sleep(0.025)
+    return None
+
+
+def finish_download(path, reply):
+    """Store a job's final reply unless a terminal one is already there, and return the terminal reply now stored.
+
+    A stored terminal reply may already have been served, so it is never replaced. The owner thread and pollers in any
+    process compare and publish under download.lock, so two opposite outcomes cannot both be stored. None means the
+    outcome could not be stored: the lock stayed busy, the current reply could not be read, or the write failed.
+    """
+    try:
+        with file_lock(path.parent / "download.lock", timeout=5):
+            return _store(path, reply)
+    except OSError:
+        pass  # includes a busy lock and a current reply that stays unreadable: never overwrite what was not read
+    return None
+
+
+@contextmanager
+def publishing(path, reply, output):
+    """Around the owner's publication of `output`: hold download.lock, publish, then store `reply` (completed) before releasing it.
+
+    A poller in another process can call the job lost and store a failure; under the same lock the output then never appears
+    after that failure was served (ToolError, nothing published), and a stored completion always has its file.
+    """
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock(path.parent / "download.lock", timeout=60))
+        except TimeoutError as error:
+            raise ToolError("The job's reply stayed locked; its output was not published. Start it again.") from error
+        if _terminal(_current(path)):
+            raise ToolError("This job was already reported failed (it passed its deadline); its output was not published. Start it again if needed.")
+        yield
+        try:
+            stored = _store(path, reply)
         except OSError:
-            break
-    return False
+            stored = None
+        if stored is not reply:
+            output.unlink(missing_ok=True)  # the completion is not on record, so neither is the file
+            raise ToolError("The output was written but its completion could not be recorded, so it was removed. Start the job again.")
 
 
 def run_download(path, job_id, arguments):
@@ -376,10 +423,14 @@ def download_job_state(response, thread, path=None, now=None):
     """The reply to serve for a stored download job.
 
     A live download thread in this process keeps the job running past its expiry (slow fsync, clock jump) up to
-    JOB_GRACE seconds longer; without an owner here the expiry decides. A failure that is served is stored, so
-    the thread cannot later turn the same job into a completed one.
+    JOB_GRACE seconds longer; without an owner here the expiry decides. A lost job is settled through
+    finish_download, which returns whatever terminal reply is stored by then: an owner (in any process) that
+    completed after the caller's snapshot wins, and a failure that is served is stored, so the owner cannot later
+    turn the same job into a completed one. When the failure cannot be stored, the job is still served running,
+    with `settlement` saying why.
     """
-    if response.get("kind") != "asset_download" or response.get("state") != "running":
+    kind = response.get("kind")
+    if kind not in BACKGROUND_KINDS or response.get("state") != "running":
         return response
     now = now or utc_now()
     try:
@@ -387,13 +438,6 @@ def download_job_state(response, thread, path=None, now=None):
     except (KeyError, ValueError, TypeError):
         expires = None
     alive = thread is not None and thread.is_alive()
-    if thread is not None and not alive and path is not None:
-        try:
-            latest = read_json(path)  # the thread may have finished between the caller's read and this check
-            if _terminal(latest) and latest.get("id") == response.get("id"):
-                return latest
-        except (OSError, ValueError, ToolError):
-            pass
     if thread is None:
         lost = expires is None or now >= expires
     elif alive:
@@ -402,8 +446,16 @@ def download_job_state(response, thread, path=None, now=None):
         lost = True
     if not lost:
         return response
-    failed = {"id": response.get("id"), "state": "failed", "kind": "asset_download",
-              "error": "The downloader stopped or exceeded its deadline. The job was not replayed; inspect destination before starting a new download."}
-    if path is not None:
-        finish_download(path, failed)
-    return failed
+    failed = {"id": response.get("id"), "state": "failed", "kind": kind,
+              "error": ("The downloader stopped or exceeded its deadline. The job was not replayed; inspect destination before starting a new download."
+                        if kind == "asset_download" else
+                        "The interpolation job stopped or exceeded its deadline. It was not replayed. The output file appears only when complete: "
+                        "check that it does not exist before starting again.")}
+    if path is None:
+        return failed
+    stored = finish_download(path, failed)
+    if stored is not None:
+        return stored
+    # Never serve a terminal state that is not on record: it could still change. The next poll tries again.
+    return {**response, "settlement": "The job passed its deadline but its failure could not be recorded yet (its reply is locked or "
+            "unwritable). It is not replayed. Poll again; until a terminal state is served, treat its effects as unknown."}

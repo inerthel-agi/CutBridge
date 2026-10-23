@@ -12,6 +12,17 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+
+# Accounts other than you, SYSTEM, Administrators and CREATOR OWNER that an allow entry lets write, delete or change
+# permissions in Path (generic write and full rights of inherit-only entries included).
+function Get-ForeignWriters([string]$Path) {
+    $trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0')
+    $mask = [int64]([Security.AccessControl.FileSystemRights]'WriteData, AppendData, Delete, ChangePermissions, TakeOwnership') -bor 0x40000000 -bor 0x10000000
+    (Get-Acl -LiteralPath $Path).Access | Where-Object { $_.AccessControlType -eq 'Allow' -and (([int64]$_.FileSystemRights) -band $mask) } | ForEach-Object {
+        $sid = try { $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value } catch { $_.IdentityReference.Value }
+        if ($trusted -notcontains $sid) { $_.IdentityReference.Value }
+    } | Sort-Object -Unique
+}
 . (Join-Path $PSScriptRoot 'VegasPath.ps1')
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 # Official extension search path, resolved through the Windows known-folder API.
@@ -110,15 +121,17 @@ finally {
     if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath }
 }
 New-Item -ItemType Directory -Path $mailboxPath -Force | Out-Null
-# Requests are not authenticated: whoever can write here drives VEGAS. Warn (never change ACLs) when a broad group can write.
-try {
-    $aclLines = @(& icacls.exe $mailboxPath 2>$null)
-    $broad = @($aclLines | Where-Object { $_ -match '(Users|Everyone):.*\((?:[A-Z,]*[MWF][A-Z,]*|[A-Z,]*(?:WD|AD|WA)[A-Z,]*)\)' })
-    if ($broad.Count -gt 0) {
-        Write-Warning "Other local accounts can write to the mailbox $mailboxPath. Anyone who can write a request there can drive VEGAS with your rights. Use a folder private to your account (see SECURITY.md)."
+# Whoever can write the mailbox drives VEGAS (requests are not authenticated), and whoever can write the extension folder or
+# this project replaces code that runs with your rights. Warn (never change ACLs) for any other account allowed to write.
+foreach ($guarded in @($mailboxPath, $ExtensionDirectory, $projectRoot)) {
+    try {
+        $writers = @(Get-ForeignWriters $guarded)
+        if ($writers.Count -gt 0) {
+            Write-Warning ("Other accounts can modify $guarded (" + ($writers -join ', ') + "). They could drive VEGAS or replace the code it runs with your rights. Make the folder private to your account (see SECURITY.md).")
+        }
     }
+    catch { Write-Verbose "Permission check of $guarded skipped: $($_.Exception.Message)" }
 }
-catch { Write-Verbose "Mailbox permission check skipped: $($_.Exception.Message)" }
 Write-AtomicText $installedDigestPath $newDigest
 Write-AtomicText $mailboxSettingPath $mailboxPath
 Write-Output "Installed $destinationPath"

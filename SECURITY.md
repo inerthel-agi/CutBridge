@@ -31,3 +31,22 @@ by default, or `CUTBRIDGE_HOME`).
 - The mailbox keeps job replies, which contain local file paths. Do not attach
   them to a public issue.
 - The compiled connector is not signed. Build it yourself from this source.
+
+## Folder permissions on Windows
+
+Three folders hold code or requests that run with your rights: the CutBridge
+folder (the Python server and the mailbox under `work/`), and the VEGAS
+extension folder (`Documents\Vegas Application Extensions`, where the connector
+DLL is installed). `scripts/Install-Vegas.ps1` warns when another account can
+write, delete or change permissions in any of them. A folder outside
+`C:\Users` (another drive, a moved Documents folder) often inherits
+"Authenticated Users: Modify" from the drive root, and agent sandboxes may add
+their own accounts. To keep only you, SYSTEM and Administrators, run in
+PowerShell as yourself (the folder owner needs no elevation):
+
+    icacls "<folder>" /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+
+`/inheritance:r` drops the inherited entries; the three grants are inherited by
+everything inside. Other tools that work in that folder under another account
+(an agent sandbox, a backup service) lose access. Undo with
+`icacls "<folder>" /reset /T` to return to the inherited permissions.

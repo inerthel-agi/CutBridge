@@ -19,13 +19,24 @@ namespace CutBridge.VegasConnector
         internal string JobId, Action, RevisionBefore;
         // Last completed timeline mutation; undo_last only reverts it while the timeline is unchanged since.
         internal string LastJobId, LastAction, LastRevisionBefore, LastRevisionAfter;
-        // Set while project.Render runs, so a cancel signal seen during progress can stop it.
-        internal RenderArgs ActiveRender;
+        // Set when VEGAS reports a project change after LastJobId (CB-03): the latest undo entry may then be someone else's.
+        internal volatile bool UndoRevoked;
+        // True while project.Render runs, so a cancel signal seen during progress can stop it. Read by the progress thread.
+        internal volatile bool RenderRunning;
+        // Project files read by merge_project, and the open project's own file at that time: save_project never
+        // overwrites them, so a merge cannot replace either original.
+        internal readonly List<string> MergedSources = new List<string>();
+        // Set only from the CutBridge panel (never from the mailbox, which agents can write), and reset to these defaults
+        // each time VEGAS starts: off means every render waits for the user's approval in the panel.
+        internal bool AutoExport;
+        internal string EncoderPreference = "gpu";   // "gpu" or "cpu": what the panel asks agents to prefer
+        internal int Interpolation;                  // frame-rate multiplier the panel asks agents to apply to finished renders: 0 = Off, else 2, 3, 4 or 6
 
         internal void ProjectChanged()
         {
             ProjectToken = Guid.NewGuid().ToString("N"); ProjectChangedUtc = DateTime.UtcNow;
             LastJobId = LastAction = LastRevisionBefore = LastRevisionAfter = null;
+            MergedSources.Clear();
         }
 
         // A wall clock stepped back (VM resume, time sync) must not leave "project changed" in the future:
@@ -43,6 +54,8 @@ namespace CutBridge.VegasConnector
         internal string Action;
         internal DateTime Started, Ended;
         internal bool Ok;
+        // A render that ended at the approval step without running: refused, cancelled, timed out or stopped. Not a failure.
+        internal string Declined;
     }
 
     internal sealed class Bridge
@@ -68,6 +81,10 @@ namespace CutBridge.VegasConnector
         private string lastClaimError;
         private string sidecarHome;
         private int uiThreadId;
+        // Native identity of the VEGAS main window, read on the UI thread (Start, Tick): the render progress thread uses only this copy.
+        private volatile IntPtr mainWindow;
+        private long jobEndedMs;
+        private bool mutationJustEnded;   // a mutation ended and no Tick has run since (UI thread)
         private string probedJob, threadLoggedJob, pressedInfo;
         // RenderProgress is raised on a worker thread: the handler only records these under progressLock; Tick does the rest.
         private readonly object progressLock = new object();
@@ -92,6 +109,7 @@ namespace CutBridge.VegasConnector
         internal readonly List<JobRecord> History = new List<JobRecord>();
         internal int CompletedJobs { get; private set; }
         internal int FailedJobs { get; private set; }
+        internal int DeclinedJobs { get; private set; }
         // The mailbox this connector actually uses, and a warning when CutBridge.home now names another folder.
         internal string Home { get { return home; } }
         internal string HomeMismatch
@@ -110,11 +128,126 @@ namespace CutBridge.VegasConnector
         internal Func<string> RevisionReader;
         internal Func<string> MainWindowTitle;
 #pragma warning restore 0649
+        internal Session State { get { return session; } }
 
         private sealed class PendingReply
         {
             internal string Id, Path, State, Error, Action;
             internal object Result;
+        }
+
+        // A render held until the user answers in the panel (Auto export off). The job stays claimed, so nothing else runs.
+        private sealed class Awaiting
+        {
+            internal string Id, Path;
+            internal Dictionary<string, object> Parameters, Summary;
+            internal long SinceMs;   // monotonic: a wall-clock step must not end or stretch the wait
+            internal int Decision;   // 0 none yet, 1 approved, 2 refused (set by the panel, acted on by Tick)
+        }
+        private Awaiting awaiting;
+        internal const int ApprovalTimeoutMinutes = 30;
+        // Test seam: the approval card's content without VEGAS.
+#pragma warning disable 0649 // assigned only by MailboxTests
+        internal Func<Dictionary<string, object>, Dictionary<string, object>> SummaryReader;
+#pragma warning restore 0649
+
+        // The panel's controls. Settings are set on the UI thread and published in the heartbeat at once.
+        internal bool AutoExport
+        {
+            get { return session.AutoExport; }
+            set { if (session.AutoExport == value) return; session.AutoExport = value; log(value ? "Auto export on: renders start without asking." : "Auto export off: each render waits for your approval."); if (IsRunning) Heartbeat(true); }
+        }
+        internal string EncoderPreference
+        {
+            get { return session.EncoderPreference; }
+            set { if (value != "gpu" && value != "cpu" || session.EncoderPreference == value) return; session.EncoderPreference = value; log("Encoder preference: " + (value == "gpu" ? "graphics card (GPU)." : "processor (CPU).")); if (IsRunning) Heartbeat(true); }
+        }
+        internal int Interpolation
+        {
+            get { return session.Interpolation; }
+            set
+            {
+                if (value != 0 && value != 2 && value != 3 && value != 4 && value != 6 || session.Interpolation == value) return;
+                session.Interpolation = value;
+                log(value == 0 ? "Frame interpolation off." : "Frame interpolation: renders are multiplied by " + value + "x the frame rate.");
+                if (IsRunning) Heartbeat(true);
+            }
+        }
+        // "Close media files when not the active application", read on the UI thread every 5 s (null: no VEGAS or unreadable).
+        // On, it puts pooled media offline while another window is active, so agent edits fail with "VEGAS cannot read media".
+        private bool? closeMedia;
+        private long closeMediaReadMs = -1;
+        internal bool? CloseMediaOnFocusLoss { get { return closeMedia; } }
+
+        private void ReadCloseMedia(bool force)
+        {
+            if (vegas == null || (!force && closeMediaReadMs >= 0 && clock.ElapsedMilliseconds - closeMediaReadMs < 5000)) return;
+            bool? was = closeMedia;
+            closeMedia = Actions.CloseMediaOnFocusLoss(vegas); closeMediaReadMs = clock.ElapsedMilliseconds;
+            if (was != closeMedia)
+            {
+                // VEGAS turns the preference back on at every start (measured 2026-10-21/22). With the toggle on, it is turned
+                // off whenever it comes back on; KeepMediaOpen reads it again, and a value that stays on is not retried in a loop.
+                if (closeMedia == true && keepMediaAlwaysOpen) { log("VEGAS turned \"Close media files when not the active application\" on; keeping media open as you chose."); KeepMediaOpen(); return; }
+                if (closeMedia == true) log("VEGAS closes media files when it is not the active application: agent edits can fail with \"cannot read media\". Turn on Keep media open.");
+                if (IsRunning) Heartbeat(true);
+            }
+        }
+
+        // The panel's Keep media open toggle (the user's, never an agent's), kept in <mailbox>\settings.json so it survives a
+        // VEGAS restart. On: the preference is turned off now and each time VEGAS turns it back on. Off: nothing is changed.
+        private bool keepMediaAlwaysOpen;
+        internal bool KeepMediaAlwaysOpen
+        {
+            get { return keepMediaAlwaysOpen; }
+            set
+            {
+                if (keepMediaAlwaysOpen == value) return;
+                keepMediaAlwaysOpen = value;
+                try { Protocol.WriteAtomic(Path.Combine(home, "settings.json"), new Dictionary<string, object> { { "keep_media_open", value } }); }
+                catch (Exception error) { log("Could not save the Keep media open setting: " + error.Message + ". It applies until VEGAS closes."); }
+                log(value ? "Keep media open is on: CutBridge keeps VEGAS's media files open, now and at every start." : "Keep media open is off: VEGAS's own setting applies.");
+                if (value) KeepMediaOpen();
+                if (IsRunning) Heartbeat(true);
+            }
+        }
+
+        private void LoadSettings()
+        {
+            try
+            {
+                string path = Path.Combine(home, "settings.json");
+                keepMediaAlwaysOpen = false;
+                if (!File.Exists(path)) return;
+                object saved;
+                keepMediaAlwaysOpen = Protocol.ReadObject(path).TryGetValue("keep_media_open", out saved) && saved is bool && (bool)saved;
+            }
+            catch (Exception error) { log("Settings not read (" + error.Message + "); Keep media open stays off."); }
+        }
+
+        // Turns the preference off and reads it back (UI thread), for the Keep media open toggle; never called for an agent.
+        internal void KeepMediaOpen()
+        {
+            if (vegas == null) return;
+            try { Actions.SetCloseMediaOnFocusLoss(vegas, false); }
+            catch (Exception error)
+            {
+                log("Cannot change the preference: " + error.Message + ". Untick \"Close media files when not the active application\" in Options > Preferences > General.");
+                ReadCloseMedia(true); return;
+            }
+            ReadCloseMedia(true);
+            log(closeMedia == false ? "Preference changed: VEGAS keeps media files open when another window is active."
+                : closeMedia == true ? "VEGAS still reports \"Close media files when not the active application\" on. Untick it in Options > Preferences > General."
+                : "The preference was sent, but VEGAS did not report it back. Check Options > Preferences > General.");
+        }
+
+        // The waiting render's card, or null. Read by the window.
+        internal Dictionary<string, object> AwaitingRender { get { return awaiting == null ? null : awaiting.Summary; } }
+        internal void Decide(bool approve)
+        {
+            if (awaiting == null || awaiting.Decision != 0) return;
+            awaiting.Decision = approve ? 1 : 2;
+            log(approve ? "Render approved in the panel." : "Render refused in the panel.");
         }
 
         internal Bridge(Vegas host, Action<string> logger)
@@ -139,13 +272,17 @@ namespace CutBridge.VegasConnector
                 // A restart renews the project identity (the open project may have changed while stopped) and
                 // marks the instant before which queued requests are refused instead of executed.
                 session.ProjectChanged(); startedUtc = session.ProjectChangedUtc; pending = null;
-                uiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+                uiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId; mainWindow = MainWindowHandle();
                 recoveredInterrupted.Clear(); recoveredDetail.Clear();
+                LoadSettings();
+                closeMedia = null; // read afresh, so a preference VEGAS turned back on at start is seen as a change
+                ReadCloseMedia(true);
                 RecoverInterrupted(); PruneMailbox(true); lastPruneMs = clock.ElapsedMilliseconds; Heartbeat(true);
                 if (vegas != null)
                 {
                     vegas.ProjectOpened += OnProjectChanged; vegas.ProjectClosed += OnProjectChanged;
                     vegas.RenderProgress += OnRenderProgress;
+                    WatchHostChanges(true);
                 }
                 log("Connected to " + home + (homeFromSidecar ? " (CutBridge.home)" : " (CUTBRIDGE_HOME)") + ". Commands can edit the open VEGAS project.");
             }
@@ -154,6 +291,7 @@ namespace CutBridge.VegasConnector
 
         internal void Stop()
         {
+            if (awaiting != null) EndAwaiting("CutBridge was stopped in the panel before this render was approved. Nothing was rendered.", "stopped");
             if (IsBusy) return;
             if (connectorLock == null) return;
             if (pending != null)
@@ -166,6 +304,7 @@ namespace CutBridge.VegasConnector
             {
                 vegas.ProjectOpened -= OnProjectChanged; vegas.ProjectClosed -= OnProjectChanged;
                 vegas.RenderProgress -= OnRenderProgress;
+                WatchHostChanges(false);
             }
             if (!Protocol.DeleteQuietly(Path.Combine(home, "heartbeat.json"))) log("Heartbeat cleanup: the file is held; it will go stale.");
             connectorLock.Dispose(); connectorLock = null;
@@ -181,6 +320,44 @@ namespace CutBridge.VegasConnector
                 if (IsRunning) Heartbeat(true);
             }
             catch (Exception error) { Contain("ProjectOpened/Closed handler", error); }
+        }
+
+        // CB-03: VEGAS 23 exposes no undo history (only Project.Undo/Redo/IsModified), so these change notifications are the
+        // host's only evidence that something besides the recorded CutBridge job reached the undo stack.
+        private void WatchHostChanges(bool on)
+        {
+            EventHandler handler = OnHostChange;
+            if (on)
+            {
+                vegas.TrackCountChanged += handler; vegas.TrackStateChanged += handler; vegas.TrackEventCountChanged += handler;
+                vegas.TrackEventStateChanged += handler; vegas.TrackEventTimeChanged += handler; vegas.TrackEventDataChanged += handler;
+                vegas.ProjectPropsChanged += handler; vegas.MarkersChanged += handler; vegas.MediaPoolChanged += handler;
+            }
+            else
+            {
+                vegas.TrackCountChanged -= handler; vegas.TrackStateChanged -= handler; vegas.TrackEventCountChanged -= handler;
+                vegas.TrackEventStateChanged -= handler; vegas.TrackEventTimeChanged -= handler; vegas.TrackEventDataChanged -= handler;
+                vegas.ProjectPropsChanged -= handler; vegas.MarkersChanged -= handler; vegas.MediaPoolChanged -= handler;
+            }
+        }
+
+        // A notification raised while a CutBridge mutation runs is its own, and so is one delivered after it ends but before
+        // the next Tick: VEGAS posts some of them (measured live: 8 ms after a failed add_effect). Any later one (a manual
+        // edit or selection, a media or marker change, a read job that touched the media pool, or the job's own notification
+        // delivered later, such as 1.9 s after add_clips) revokes undo_last for the recorded job: refusing is safe,
+        // consuming someone else's undo entry is not. ponytail: an input queued while VEGAS was frozen by the job and
+        // handled in that short window is taken as the job's own; a VEGAS undo history would remove that gap.
+        internal void OnHostChange(object sender, EventArgs args)
+        {
+            try
+            {
+                if ((IsBusy && session.Action != null && Actions.Changes(session.Action)) || mutationJustEnded) return;
+                string job = session.LastJobId;
+                if (job == null || session.UndoRevoked) return;
+                session.UndoRevoked = true;
+                log("VEGAS reported a project change " + (clock.ElapsedMilliseconds - jobEndedMs) + " ms after the last job ended; undo_last of " + job + " is now refused.");
+            }
+            catch (Exception error) { Contain("project change handler", error); }
         }
 
         private void Contain(string where, Exception error)
@@ -201,7 +378,7 @@ namespace CutBridge.VegasConnector
                 string job = session.JobId; long now = clock.ElapsedMilliseconds;
                 if (IsRunning && IsBusy && session.Action == "render" && job != null)
                 {
-                    bool cancel = session.ActiveRender != null && File.Exists(CancelPath(job));
+                    bool cancel = session.RenderRunning && File.Exists(CancelPath(job));
                     bool due = heartbeatMs < 0 || now - heartbeatMs >= 2000;
                     if (HandlerMustAct(now, since, cancel, due))
                     {
@@ -220,6 +397,8 @@ namespace CutBridge.VegasConnector
         }
 
         // Once per Tick while a CutBridge render runs (UI thread), or from the RenderProgress handler as the fallback.
+        // CB-04: no VEGAS object is touched here. The fallback runs on VEGAS's progress thread, so it uses only managed
+        // state, files, the main window handle cached by the UI thread, and bounded native messages.
         private void ServiceRender(bool fromHandler)
         {
             if (!System.Threading.Monitor.TryEnter(serviceLock)) return;
@@ -236,13 +415,14 @@ namespace CutBridge.VegasConnector
                     threadLoggedJob = session.JobId;
                     log("Probe: RenderProgress raised on thread " + thread + "; connector UI thread " + uiThreadId + (thread == uiThreadId ? " (same)." : " (DIFFERENT)."));
                 }
-                RenderArgs active = session.ActiveRender;
-                if (active != null && session.JobId != null && File.Exists(CancelPath(session.JobId))
+                string job = session.JobId;
+                if (session.RenderRunning && job != null && File.Exists(CancelPath(job))
                     && (lastCancelMs < 0 || clock.ElapsedMilliseconds - lastCancelMs > 2000))
                 {
-                    lastCancelMs = clock.ElapsedMilliseconds; active.CancelRender = true;
-                    log(PressRenderCancel() ? "Pressed Cancel in the VEGAS main window (" + session.JobId + "): " + pressedInfo + "."
-                        : "Cancel requested, but the VEGAS main window shows no render progress with a Cancel button (" + session.JobId + "); nothing pressed.");
+                    lastCancelMs = clock.ElapsedMilliseconds;
+                    log(PressRenderCancel(job, fromHandler) ? "Pressed Cancel in the VEGAS main window (" + job + "): " + pressedInfo + "."
+                        : pressedInfo != null ? "Cancel requested (" + job + "), nothing confirmed: " + pressedInfo + "."
+                        : "Cancel requested, but the VEGAS main window shows no render progress with a Cancel button (" + job + "); nothing pressed.");
                 }
                 if (fromHandler && IsRunning) Heartbeat(false);
             }
@@ -250,7 +430,8 @@ namespace CutBridge.VegasConnector
             finally { System.Threading.Monitor.Exit(serviceLock); }
         }
 
-        // Main window handle, or Zero when there is no host (tests) or it cannot be read.
+        // Main window handle, or Zero when there is no host (tests) or it cannot be read. A VEGAS object: UI thread only
+        // (Start and Tick refresh mainWindow, the copy the render progress thread may use).
         private IntPtr MainWindowHandle()
         {
             try { return vegas == null || vegas.MainWindow == null ? IntPtr.Zero : vegas.MainWindow.Handle; }
@@ -261,11 +442,12 @@ namespace CutBridge.VegasConnector
         private string ReadMainTitle()
         {
             if (MainWindowTitle != null) return MainWindowTitle();
-            IntPtr main = MainWindowHandle();
+            IntPtr main = mainWindow;
             if (main == IntPtr.Zero) return null;
-            StringBuilder title = new StringBuilder(256), cls = new StringBuilder(64);
-            GetWindowText(main, title, 256); GetClassName(main, cls, 64);
-            return cls.ToString().StartsWith("Vegas.Class", StringComparison.OrdinalIgnoreCase) ? title.ToString() : null;
+            StringBuilder cls = new StringBuilder(64);
+            GetClassName(main, cls, 64);
+            string title = WindowText(main, 256);
+            return title != null && cls.ToString().StartsWith("Vegas.Class", StringComparison.OrdinalIgnoreCase) ? title : null;
         }
 
         // UI thread, from Tick when no CutBridge job runs: is VEGAS busy with its own render or load?
@@ -286,51 +468,77 @@ namespace CutBridge.VegasConnector
         private delegate bool EnumProc(IntPtr window, IntPtr parameter);
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
         [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr parameter);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int max);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int max);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
-        [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
         [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr window);
-        [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] // SendMessageTimeoutW: WM_GETTEXT writes UTF-16
+        private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeoutMs, out IntPtr result);
+        private const uint WmGetText = 0x000D, BmClick = 0x00F5, SmtoBlockAbortIfHung = 0x0001 | 0x0002;
+        private const uint TextTimeoutMs = 250, ClickTimeoutMs = 2000, SearchBudgetMs = 1500;
+        private const int ErrorTimeout = 1460;
+
+        // WM_GETTEXT, as GetWindowText sends it, but bounded (CB-04): from the render progress thread the window's owner may
+        // not be pumping messages. On the owner's own thread the window procedure is called directly, as before. Null when
+        // the window did not answer in time.
+        internal static string WindowText(IntPtr window, int max)
+        {
+            IntPtr buffer = Marshal.AllocHGlobal(max * 2), copied;
+            if (SendMessageTimeout(window, WmGetText, (IntPtr)max, buffer, SmtoBlockAbortIfHung, TextTimeoutMs, out copied) == IntPtr.Zero)
+            {
+                // ponytail: a timed-out message is still delivered later and writes into the buffer, so it is leaked
+                // (max * 2 bytes per timeout, only while VEGAS is unresponsive) instead of being freed under the window's owner.
+                if (Marshal.GetLastWin32Error() != ErrorTimeout) Marshal.FreeHGlobal(buffer);
+                return null;
+            }
+            try { return Marshal.PtrToStringUni(buffer, Math.Max(0, Math.Min((int)copied, max - 1))); }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
 
         // REL-15: Cancel is pressed only in the VEGAS main window, and only while its title shows progress
-        // ("<N>% - ..."). Other windows (Preferences, File Open, Render As, #32770) are listed once per job, never touched.
-        private bool PressRenderCancel()
+        // ("<N>% - ..."). Other windows (Preferences, File Open, Render As, #32770) are listed once per job (from Tick), never
+        // touched. Every message to another thread is bounded, and the search stops at the first Cancel button.
+        private bool PressRenderCancel(string job, bool fromHandler)
         {
-            bool probe = probedJob != session.JobId; probedJob = session.JobId; pressedInfo = null;
-            IntPtr main = MainWindowHandle();
+            pressedInfo = null;
+            IntPtr main = mainWindow;
             if (main == IntPtr.Zero) return false;
-            StringBuilder mainTitle = new StringBuilder(256), mainClass = new StringBuilder(64);
-            GetWindowText(main, mainTitle, 256); GetClassName(main, mainClass, 64);
-            if (probe)
+            StringBuilder mainClass = new StringBuilder(64);
+            GetClassName(main, mainClass, 64);
+            string mainTitle = WindowText(main, 256);
+            if (mainTitle == null) { pressedInfo = "the VEGAS main window did not answer within " + TextTimeoutMs + " ms; retried in 2 s"; return false; }
+            if (!fromHandler && probedJob != job)
             {
+                probedJob = job;
                 uint self = (uint)Process.GetCurrentProcess().Id; StringBuilder seen = new StringBuilder(); int count = 0;
                 EnumWindows(delegate(IntPtr top, IntPtr unused)
                 {
                     uint owner; GetWindowThreadProcessId(top, out owner);
                     if (owner != self || !IsWindowVisible(top) || count++ >= 12) return true;
-                    StringBuilder t = new StringBuilder(80), c = new StringBuilder(40);
-                    GetWindowText(top, t, 80); GetClassName(top, c, 40);
-                    seen.Append(" [" + c + " '" + t + "']");
+                    StringBuilder c = new StringBuilder(40);
+                    GetClassName(top, c, 40);
+                    seen.Append(" [" + c + " '" + (WindowText(top, 80) ?? "(no answer)") + "']");
                     return true;
                 }, IntPtr.Zero);
                 log("Probe: main window class='" + mainClass + "' title='" + mainTitle + "'; visible windows:" + seen);
             }
             double percent; bool loading;
-            if (!Protocol.IsMainWindowProgress(mainClass.ToString(), mainTitle.ToString(), out percent, out loading)) return false;
+            if (!Protocol.IsMainWindowProgress(mainClass.ToString(), mainTitle, out percent, out loading)) return false;
             bool pressed = false;
+            Stopwatch search = Stopwatch.StartNew();
             EnumChildWindows(main, delegate(IntPtr child, IntPtr unused2)
             {
-                StringBuilder cls = new StringBuilder(64), text = new StringBuilder(64);
-                GetClassName(child, cls, 64); GetWindowText(child, text, 64);
-                if (cls.ToString().IndexOf("button", StringComparison.OrdinalIgnoreCase) >= 0 && IsWindowVisible(child)
-                    && text.ToString().Replace("&", "").Trim().Equals("Cancel", StringComparison.OrdinalIgnoreCase))
-                {
-                    pressedInfo = "control id " + GetDlgCtrlID(child) + " in '" + mainTitle + "'";
-                    SendMessage(child, 0x00F5, IntPtr.Zero, IntPtr.Zero); pressed = true;
-                }
-                return !pressed;
+                if (search.ElapsedMilliseconds > SearchBudgetMs) { pressedInfo = "the Cancel button search exceeded " + SearchBudgetMs + " ms; retried in 2 s"; return false; }
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(child, cls, 64);
+                if (cls.ToString().IndexOf("button", StringComparison.OrdinalIgnoreCase) < 0 || !IsWindowVisible(child)) return true;
+                string text = WindowText(child, 64);
+                if (text == null || !text.Replace("&", "").Trim().Equals("Cancel", StringComparison.OrdinalIgnoreCase)) return true;
+                pressedInfo = "control id " + GetDlgCtrlID(child) + " in '" + mainTitle + "'";
+                IntPtr ignored;
+                pressed = SendMessageTimeout(child, BmClick, IntPtr.Zero, IntPtr.Zero, SmtoBlockAbortIfHung, ClickTimeoutMs, out ignored) != IntPtr.Zero;
+                if (!pressed) pressedInfo += " did not acknowledge the click within " + ClickTimeoutMs + " ms (VEGAS may still process it)";
+                return false;
             }, IntPtr.Zero);
             return pressed;
         }
@@ -397,7 +605,7 @@ namespace CutBridge.VegasConnector
         private void WriteHeartbeat(bool force)
         {
             bool external = !IsBusy && externalKind != null;
-            bool rendering = IsBusy ? session.Action == "render" : externalKind == "render";
+            bool rendering = IsBusy ? session.Action == "render" && awaiting == null : externalKind == "render";
             bool busy = IsBusy || external;
             string action = IsBusy ? session.Action : external ? (externalKind == "render" ? "vegas_ui" : "vegas_operation") : null;
             double percent = IsBusy ? renderPercent : externalPercent;
@@ -405,7 +613,11 @@ namespace CutBridge.VegasConnector
             Dictionary<string, object> beat = new Dictionary<string, object>
             {
                 { "connector", "VEGAS" }, { "version", Protocol.Version }, { "updated_utc", DateTime.UtcNow.ToString("o") },
-                { "busy", busy }, { "state", rendering ? "rendering" : busy ? "busy" : "ready" },
+                { "busy", busy }, { "state", awaiting != null ? "awaiting_approval" : rendering ? "rendering" : busy ? "busy" : "ready" },
+                { "export_mode", session.AutoExport ? "auto" : "approval" }, { "encoder_preference", session.EncoderPreference },
+                { "interpolation", session.Interpolation == 0 ? (object)"off" : session.Interpolation },
+                { "close_media_on_focus_loss", closeMedia }, { "keep_media_open", keepMediaAlwaysOpen }, { "actions", Actions.Supported },
+                { "approval", awaiting == null ? null : awaiting.Summary },
                 { "job_id", IsBusy ? session.JobId : null }, { "action", action },
                 { "job_started_utc", IsBusy ? jobStartedUtc.ToString("o") : null },
                 { "render_percent", rendering && percent >= 0 ? (object)percent : null },
@@ -486,7 +698,10 @@ namespace CutBridge.VegasConnector
                     diagnostic["interrupted"] = true;
                     string recordedAction = RecordOutput(file, id, diagnostic);
                     string advice;
-                    if (recordedAction != null && !Actions.Writes(recordedAction))
+                    object held;
+                    if (recordedAction == "render" && diagnostic.TryGetValue("awaiting_approval", out held) && held is bool && (bool)held)
+                        advice = "Connector stopped while this render waited for the user's approval. It never started and nothing was rendered; the request was not replayed. Submit it again if you still need it.";
+                    else if (recordedAction != null && !Actions.Writes(recordedAction))
                         advice = "Connector stopped while this read-only request was processing. No edit was made; the request was not replayed. Submit it again if you still need it.";
                     else if (recordedAction == "render" || recordedAction == "save_project")
                         advice = "Connector stopped while this request was processing. The project timeline was not edited by it, but the output file is uncertain: check output_exists and output_bytes before using it; the request was not replayed.";
@@ -531,12 +746,16 @@ namespace CutBridge.VegasConnector
         internal void Tick()
         {
             if (!IsRunning) return;
-            if (IsBusy && session.Action == "render") ServiceRender(false);
+            mutationJustEnded = false;
+            mainWindow = MainWindowHandle();
+            ReadCloseMedia(false);
+            if (IsBusy && session.Action == "render" && awaiting == null) ServiceRender(false);
             if (pending != null)
             {
                 if (TryDeliver(pending)) { log("Delivered the pending reply for " + pending.Id + "."); pending = null; }
                 else { Heartbeat(false); return; }
             }
+            if (awaiting != null) { ServiceApproval(); return; }
             if (IsBusy) { Heartbeat(false); return; }
             // REL-16: VEGAS busy outside CutBridge (UI render or project load): claim nothing, requests stay queued.
             bool externalChanged = PollExternalBusy();
@@ -597,7 +816,7 @@ namespace CutBridge.VegasConnector
             {
                 // Unexpected: the request stays in processing (reported failed, effects unknown, on the next start).
                 // Other requests keep flowing; an I/O problem with one mailbox file never stops the connector.
-                IsBusy = false; session.JobId = null;
+                IsBusy = false; session.JobId = null; awaiting = null;
                 log("Unexpected error while handling " + claimedId + ": " + error.Message);
             }
         }
@@ -665,26 +884,10 @@ namespace CutBridge.VegasConnector
                     Finish(id, path, "failed", FailureDiagnostic(action), "Could not write the running reply; nothing was executed. " + error.Message);
                     log("Failed " + action + " before running: " + error.Message); return;
                 }
+                if (action == "render" && !session.AutoExport) { Hold(id, path, parameters); return; }
                 Heartbeat(true); log("Running " + action + " (" + id + ").");
                 // The queue expiry bounded the wait; execution has its own budget, measured from the claim.
-                DateTime deadline = Protocol.ExecutionDeadline(claimedUtc, expires);
-                object result;
-                try
-                {
-                    result = Executor != null ? Executor(action, parameters, deadline)
-                        : new Actions(vegas, session).Execute(action, parameters, deadline);
-                }
-                catch (Exception error)
-                {
-                    Dictionary<string, object> diagnostic = FailureDiagnostic(action);
-                    bool? changed = null; object flag;
-                    if (diagnostic.TryGetValue("timeline_changed", out flag) && flag is bool) changed = (bool)flag;
-                    // Guard refusals leave the timeline untouched; only uncertain failures need inspection advice.
-                    Finish(id, path, "failed", diagnostic, OutputRules.FailureAdvice(error.Message, Actions.Changes(action), changed, diagnostic.ContainsKey("revision_after")));
-                    log("Failed " + action + ": " + error.Message); return;
-                }
-                Finish(id, path, "completed", result, null);
-                log("Completed " + action + ".");
+                Run(id, path, action, parameters, Protocol.ExecutionDeadline(claimedUtc, expires));
             }
             catch (ArgumentException error)
             {
@@ -697,16 +900,119 @@ namespace CutBridge.VegasConnector
                 Finish(id, path, "failed", null, "The request could not be processed and nothing was executed: " + error.Message);
                 log("Failed request " + id + ": " + error.Message);
             }
-            finally { if (IsBusy) { IsBusy = false; session.JobId = null; Heartbeat(true); } }
+            finally { if (IsBusy && awaiting == null) { IsBusy = false; session.JobId = null; Heartbeat(true); } }
+        }
+
+        private void Run(string id, string path, string action, Dictionary<string, object> parameters, DateTime deadline)
+        {
+            object result;
+            try
+            {
+                result = Executor != null ? Executor(action, parameters, deadline)
+                    : new Actions(vegas, session).Execute(action, parameters, deadline);
+            }
+            catch (Exception error)
+            {
+                Dictionary<string, object> diagnostic = FailureDiagnostic(action);
+                bool? changed = null; object flag;
+                if (diagnostic.TryGetValue("timeline_changed", out flag) && flag is bool) changed = (bool)flag;
+                // Guard refusals leave the timeline untouched; only uncertain failures need inspection advice.
+                Finish(id, path, "failed", diagnostic, OutputRules.FailureAdvice(error.Message, Actions.Changes(action), changed, diagnostic.ContainsKey("revision_after")));
+                log("Failed " + action + ": " + error.Message); return;
+            }
+            Finish(id, path, "completed", result, null);
+            log("Completed " + action + ".");
+        }
+
+        // Auto export off: the render is validated and described, then held until the user answers in the panel. The
+        // card is computed first, so a request that would be refused anyway fails now instead of asking for nothing.
+        private void Hold(string id, string path, Dictionary<string, object> parameters)
+        {
+            Dictionary<string, object> summary;
+            try { summary = SummaryReader != null ? SummaryReader(parameters) : new Actions(vegas, session).RenderSummary(parameters); }
+            catch (Exception error)
+            {
+                Finish(id, path, "failed", FailureDiagnostic("render"), "The render was not started: " + error.Message);
+                log("Failed render before approval: " + error.Message); return;
+            }
+            // The approved region is the one shown: a timeline made longer while the card waits does not render more.
+            object start, duration;
+            if (summary.TryGetValue("requested_start", out start) && start != null) parameters["start"] = start;
+            if (summary.TryGetValue("requested_duration", out duration) && duration != null) parameters["duration"] = duration;
+            awaiting = new Awaiting { Id = id, Path = path, Parameters = parameters, Summary = summary, SinceMs = clock.ElapsedMilliseconds };
+            try
+            {
+                Reply(id, "running", new Dictionary<string, object>
+                {
+                    { "action", "render" }, { "project_token", session.ProjectToken }, { "revision_before", null }, { "awaiting_approval", true },
+                    { "render", summary }, { "detail", "Auto export is off in the CutBridge panel: this render waits until the user approves or refuses it there (at most "
+                        + ApprovalTimeoutMinutes + " minutes). Keep polling cutbridge_job_status slowly and tell the user it is waiting; nothing has been rendered yet." }
+                }, null);
+            }
+            catch (Exception error) { EndAwaiting("Could not write the waiting reply; nothing was rendered. " + error.Message, "not_asked"); return; }
+            Heartbeat(true); log("Render waiting for your approval: " + Convert.ToString(summary["file_name"]) + " (" + id + ").");
+        }
+
+        // Tick, while a render is held: an agent cancel, the user's answer, or the time limit ends the wait.
+        private void ServiceApproval()
+        {
+            Heartbeat(false);
+            if (File.Exists(CancelPath(awaiting.Id))) EndAwaiting("Cancelled by the agent (vegas_cancel_render) before the user approved it. Nothing was rendered.", "cancelled");
+            else if (awaiting.Decision == 2) EndAwaiting("The user refused this render in the CutBridge panel. Nothing was rendered; ask the user what to change before submitting it again.", "refused");
+            else if (awaiting.Decision == 1) RunApproved();
+            else if (clock.ElapsedMilliseconds - awaiting.SinceMs > ApprovalTimeoutMinutes * 60000L)
+                EndAwaiting("Nobody approved this render within " + ApprovalTimeoutMinutes + " minutes. Nothing was rendered; ask the user, then submit it again.", "timed_out");
+        }
+
+        private void EndAwaiting(string error, string outcome)
+        {
+            Awaiting held = awaiting; awaiting = null;
+            // For the agent the job still ends "failed" (a terminal state it already handles); the panel counts it as declined.
+            bool declined = outcome != "not_asked";
+            Finish(held.Id, held.Path, "failed", new Dictionary<string, object>
+            {
+                { "action", "render" }, { "project_token", session.ProjectToken }, { "approval", outcome }, { "render", held.Summary }
+            }, error, declined ? outcome : null);
+            log((declined ? "Declined render: " : "Failed render: ") + error);
+        }
+
+        // The approval starts the execution budget: the time spent waiting for the user does not count against it. The
+        // project checks still apply: a render whose project was closed or replaced while it waited is refused.
+        private void RunApproved()
+        {
+            Awaiting held = awaiting; awaiting = null;
+            DateTime now = DateTime.UtcNow;
+            lock (progressLock) { progressPercent = -1; progressThread = 0; lastServiceMs = clock.ElapsedMilliseconds; }
+            renderPercent = -1; jobStartedUtc = now;
+            try
+            {
+                try
+                {
+                    Reply(held.Id, "running", new Dictionary<string, object>
+                    {
+                        { "action", "render" }, { "project_token", session.ProjectToken }, { "revision_before", null }, { "awaiting_approval", false },
+                        { "approved_utc", now.ToString("o") }, { "render", held.Summary }
+                    }, null);
+                }
+                catch (Exception error)
+                {
+                    Finish(held.Id, held.Path, "failed", FailureDiagnostic("render"), "Could not write the running reply; nothing was rendered. " + error.Message);
+                    log("Failed render before running: " + error.Message); return;
+                }
+                Heartbeat(true); log("Running render (" + held.Id + ").");
+                Run(held.Id, held.Path, "render", held.Parameters, Protocol.ExecutionDeadline(now, now));
+            }
+            finally { if (IsBusy && awaiting == null) { IsBusy = false; session.JobId = null; Heartbeat(true); } }
         }
 
         // Publish idle before the terminal reply: an agent that reads the reply can submit at once.
         // Never throws: a reply that cannot be written is retried by Tick, and processing/<id>.json stays until it is.
-        private void Finish(string id, string path, string state, object result, string error)
+        private void Finish(string id, string path, string state, object result, string error, string declined = null)
         {
-            IsBusy = false; session.JobId = null; Heartbeat(true);
-            if (state == "completed") CompletedJobs++; else FailedJobs++;
-            History.Add(new JobRecord { Action = session.Action, Started = jobStartedUtc, Ended = DateTime.UtcNow, Ok = state == "completed" });
+            mutationJustEnded = session.Action != null && Actions.Changes(session.Action);
+            IsBusy = false; session.JobId = null; jobEndedMs = clock.ElapsedMilliseconds; Heartbeat(true);
+            if (state == "completed") CompletedJobs++; else if (declined != null) DeclinedJobs++; else FailedJobs++;
+            History.Add(new JobRecord { Action = session.Action, Started = jobStartedUtc, Ended = DateTime.UtcNow, Ok = state == "completed", Declined = declined });
             if (History.Count > 80) History.RemoveAt(0);
             PendingReply reply = new PendingReply { Id = id, Path = path, State = state, Result = result, Error = error, Action = session.Action };
             if (!TryDeliver(reply))

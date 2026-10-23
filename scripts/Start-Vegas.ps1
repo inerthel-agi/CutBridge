@@ -15,6 +15,8 @@ $steamLauncherPath = Join-Path $VegasAppPath 'launch_vegas230.exe'
 $executablePath = if (Test-Path -LiteralPath $steamLauncherPath) { $steamLauncherPath } else { Join-Path $VegasAppPath 'vegas230.exe' }
 if (-not (Test-Path -LiteralPath $executablePath)) { throw "VEGAS executable not found: $executablePath" }
 $bootstrapPath = Join-Path $PSScriptRoot 'Start-CutBridge.cs'
+# A heartbeat written before this launch (a VEGAS that was just closed or killed) must not count as fresh.
+$launchedUtc = [DateTime]::UtcNow
 # This opens the requested editor and its connector as an interactive application.
 # Steam may need to be running for the Steam edition's license check.
 Start-Process -FilePath $executablePath -WorkingDirectory $VegasAppPath -ArgumentList @('/SCRIPT', ('"' + $bootstrapPath + '"')) -WindowStyle Normal
@@ -34,7 +36,7 @@ $running = $false
 $fresh = $false
 while ([DateTime]::UtcNow -lt $deadline) {
     $running = [bool](Get-Process -Name 'vegas230' -ErrorAction SilentlyContinue)
-    $fresh = (Test-Path -LiteralPath $heartbeatPath) -and (([DateTime]::UtcNow - (Get-Item -LiteralPath $heartbeatPath).LastWriteTimeUtc).TotalSeconds -lt 10)
+    $fresh = (Test-Path -LiteralPath $heartbeatPath) -and ((Get-Item -LiteralPath $heartbeatPath).LastWriteTimeUtc -gt $launchedUtc)
     if ($running -and $fresh) { break }
     Start-Sleep -Seconds 2
 }

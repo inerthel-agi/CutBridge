@@ -3,8 +3,9 @@
 Run from anywhere:  python scripts/check-publication.py
 
 The scan covers the whole working tree except the folders and files that
-.gitignore keeps out of the repository (work/, bin/, notes/, ...). It does not
-need git. Checks:
+.gitignore keeps out of the repository (work/, bin/, notes/, ...) and Python
+virtual environments (a folder with pyvenv.cfg and its own .gitignore of "*",
+as venv writes it). It does not need git. Checks:
 
   * absolute user-profile paths such as C:\\Users\\<name>\\ or /home/<name>/
     (placeholders like <name>, %USERPROFILE%, $env:... are fine);
@@ -60,6 +61,19 @@ def load_gitignore():
     return [l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip() and not l.startswith("#")]
 
 
+def self_ignored_dirs():
+    """Python virtual environments: pyvenv.cfg next to a .gitignore of '*' (written by venv), so git never sees them."""
+    found = set()
+    for marker in ROOT.rglob(".gitignore"):
+        try:
+            if (marker.parent != ROOT and (marker.parent / "pyvenv.cfg").is_file()
+                    and marker.read_text(encoding="utf-8").split() == ["*"]):
+                found.add(marker.parent)
+        except (UnicodeDecodeError, OSError):
+            continue
+    return found
+
+
 def load_denylist():
     path = ROOT / ".publication-denylist"
     if not path.is_file():
@@ -71,6 +85,7 @@ def scan():
     findings = []
     gitignore = load_gitignore()
     deny = load_denylist()
+    hidden = self_ignored_dirs()
     if not deny:
         print("note: no .publication-denylist found; only generic patterns are checked", file=sys.stderr)
     for path in sorted(ROOT.rglob("*")):
@@ -80,6 +95,8 @@ def scan():
         if any(part in SKIP_DIRS for part in path.relative_to(ROOT).parts[:-1]) or path.name in SKIP_FILES:
             continue
         if ignored_by_gitignore(rel, gitignore) and rel not in ALLOWED_FILES:
+            continue
+        if any(parent in hidden for parent in path.parents):
             continue
         suffix = path.suffix.lower()
         if suffix in FORBIDDEN_SUFFIXES and rel not in ALLOWED_FILES:

@@ -11,9 +11,9 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from cutbridge.assets import (JOB_GRACE, PublicHTTPSConnection, download_asset, download_job_state, finish_download, open_public,
+from cutbridge.assets import (JOB_GRACE, PublicHTTPSConnection, download_asset, download_job_state, finish_download, open_public, publishing,
                               resolve_public, run_download, validate_url)
-from cutbridge.bridge import Bridge, read_json, timestamp, utc_now, write_json
+from cutbridge.bridge import Bridge, file_lock, read_json, timestamp, utc_now, write_json
 from cutbridge.schemas import ToolError
 
 
@@ -461,9 +461,102 @@ class JobStateTests(unittest.TestCase):
     def test_a_served_failure_is_never_replaced_by_a_late_completion(self):
         failed = download_job_state(self.running(-1), None, self.path)
         self.assertEqual(failed["state"], "failed")
-        wrote = finish_download(self.path, {"id": self.job, "state": "completed", "kind": "asset_download", "result": {}})
-        self.assertFalse(wrote)
+        stored = finish_download(self.path, {"id": self.job, "state": "completed", "kind": "asset_download", "result": {}})
+        self.assertEqual(stored, failed, "the late writer is told the outcome already stored")
         self.assertEqual(read_json(self.path)["state"], "failed")
+
+    # CB-05
+    def completed(self):
+        return {"id": self.job, "state": "completed", "kind": "asset_download", "result": {"path": "x"}}
+
+    def failure(self):
+        return {"id": self.job, "state": "failed", "kind": "asset_download", "error": "lost"}
+
+    def test_peer_poll_serves_a_completion_stored_after_its_snapshot(self):
+        stale = self.running(-1)  # a peer process read this, then the owner stored its completion
+        write_json(self.path, self.completed())
+        self.assertEqual(download_job_state(stale, None, self.path), self.completed())
+        self.assertEqual(read_json(self.path), self.completed())
+
+    def test_a_finalizer_waiting_for_the_lock_returns_the_winner(self):
+        for winner, loser in ((self.completed(), self.failure()), (self.failure(), self.completed())):
+            with self.subTest(winner=winner["state"]):
+                self.running(-1)
+                results = []
+                with file_lock(self.path.parent / "download.lock"):
+                    waiting = threading.Thread(target=lambda: results.append(finish_download(self.path, loser)))
+                    waiting.start()
+                    time.sleep(0.1)
+                    self.assertEqual(results, [], "the second finalizer waits for the lock")
+                    write_json(self.path, winner)  # published by the lock holder
+                waiting.join(10)
+                self.assertEqual(results, [winner])
+                self.assertEqual(read_json(self.path), winner)
+
+    def test_simultaneous_opposite_finalizers_agree_on_one_stored_outcome(self):
+        for _ in range(20):
+            self.running(-1)
+            start = threading.Barrier(2)
+            results = {}
+
+            def finalize(name, reply):
+                start.wait(10)
+                results[name] = finish_download(self.path, reply)
+
+            threads = [threading.Thread(target=finalize, args=("owner", self.completed())),
+                       threading.Thread(target=finalize, args=("poller", self.failure()))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+            stored = read_json(self.path)
+            self.assertIn(stored["state"], ("completed", "failed"))
+            self.assertEqual(results["owner"], stored)
+            self.assertEqual(results["poller"], stored)
+
+    def test_an_unreadable_current_reply_is_never_overwritten(self):
+        write_json(self.path, self.completed())
+        with patch("cutbridge.assets.read_json", side_effect=PermissionError("sharing violation")):
+            self.assertIsNone(finish_download(self.path, self.failure()))
+        self.assertEqual(read_json(self.path), self.completed())
+
+    def test_a_poll_whose_failure_cannot_be_stored_stays_running_and_stores_nothing(self):
+        running = self.running(-1)
+        with patch("cutbridge.assets.write_json", side_effect=OSError("disk gone")):
+            served = download_job_state(running, None, self.path)
+        self.assertEqual(served["state"], "running", "a terminal state that is not on record could still change")
+        self.assertIn("could not be recorded", served["settlement"])
+        self.assertEqual(read_json(self.path)["state"], "running")
+        with patch("cutbridge.assets.file_lock", side_effect=TimeoutError("download.lock is held")):
+            self.assertEqual(download_job_state(running, None, self.path)["state"], "running")
+        self.assertEqual(download_job_state(running, None, self.path)["state"], "failed", "the next poll that can store it serves the failure")
+
+    def test_publishing_stores_the_completion_with_the_file(self):
+        self.running(60)
+        output = self.path.parent / "out.mp4"
+        with publishing(self.path, self.completed(), output):
+            output.write_bytes(b"video")
+        self.assertEqual(read_json(self.path), self.completed())
+        self.assertEqual(finish_download(self.path, self.failure()), self.completed(), "a later failure cannot replace it")
+
+    def test_publishing_after_a_served_failure_publishes_nothing(self):
+        self.running(-1)
+        self.assertEqual(download_job_state(read_json(self.path), None, self.path)["state"], "failed")
+        output = self.path.parent / "out.mp4"
+        with self.assertRaisesRegex(ToolError, "already reported failed"):
+            with publishing(self.path, self.completed(), output):
+                output.write_bytes(b"video")
+        self.assertFalse(output.exists())
+        self.assertEqual(read_json(self.path)["state"], "failed")
+
+    def test_publishing_removes_the_file_when_the_completion_cannot_be_stored(self):
+        self.running(60)
+        output = self.path.parent / "out.mp4"
+        with patch("cutbridge.assets.write_json", side_effect=OSError("disk gone")), self.assertRaisesRegex(ToolError, "could not be recorded"):
+            with publishing(self.path, self.completed(), output):
+                output.write_bytes(b"video")
+        self.assertFalse(output.exists())
+        self.assertEqual(read_json(self.path)["state"], "running")
 
     def test_terminal_replies_pass_through_unchanged(self):
         done = {"id": self.job, "state": "completed", "kind": "asset_download", "result": {}}
@@ -497,12 +590,12 @@ class JobStateTests(unittest.TestCase):
                 raise PermissionError("held open")
 
         with patch("cutbridge.assets.write_json", side_effect=flaky), patch("cutbridge.assets.time.sleep"):
-            self.assertTrue(finish_download(self.path, {"id": self.job, "state": "completed"}))
+            self.assertEqual(finish_download(self.path, {"id": self.job, "state": "completed"}), {"id": self.job, "state": "completed"})
         self.assertEqual(len(calls), 3)
 
     def test_a_failing_final_write_is_swallowed(self):
         with patch("cutbridge.assets.write_json", side_effect=OSError("disk gone")):
-            self.assertFalse(finish_download(self.path, {"id": self.job, "state": "completed"}))
+            self.assertIsNone(finish_download(self.path, {"id": self.job, "state": "completed"}))
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 """Media inspection with FFmpeg/FFprobe: verified metadata, exact frames, contact sheets, audio levels.
 
 Results are measurements, not interpretation. Images are written to a cache next to
-the mailbox; tools return paths and sizes so the agent decides what to look at.
+the mailbox, or inside CUTBRIDGE_OUTPUT_ROOT when it is set; tools return paths and
+sizes so the agent decides what to look at.
 Frames are selected by decoded timestamp (`-ss` input seek or `select`), never by
 the `fps` filter: on screen recordings it stamped frames that were not the frame
 at that time (measured on a 60 fps capture, about one second off).
@@ -10,15 +11,19 @@ at that time (measured on a 60 fps capture, about one second off).
 import hashlib
 import json
 import math
+import operator
 import os
 import re
 import shutil
 import stat
 import subprocess
+import time
+import uuid
 from fractions import Fraction
 from pathlib import Path
 
-from .schemas import ToolError
+from .bridge import publish_new, write_json
+from .schemas import ToolError, within_output_root
 
 CACHE_LIMIT = 512 * 1024 * 1024
 MAX_WINDOWS = 1000
@@ -26,9 +31,13 @@ FONT = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf"
 SHOWINFO = re.compile(r"Parsed_showinfo_\d+ @ \w+\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
 SHOWINFO_N = re.compile(r"Parsed_showinfo_(\d+) @ \w+\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
 LEVEL = re.compile(r"pts_time:(\S+)\s+lavfi\.astats\.Overall\.RMS_level=(\S+)")
-# Only files CutBridge wrote: <24 hex>.json / .jpg / .png. Anything else in the folder is never touched.
-CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png)")
-CACHE_VERSION = 2  # bump when a stored result changes shape
+# Only files CutBridge wrote: <24 hex>.json / .jpg / .png, and the VEGAS snapshots and previews the server named
+# (bridge.py: snapshot-<12 hex>-NN.png, preview-<12 hex>-NN.png). Anything else in the folder is never touched.
+CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png)|(?:snapshot|preview)-[0-9a-f]{12}-\d{2}\.png")
+# A builder's staging image (_cached); one older than an hour was left by a crash.
+STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png)")
+STALE_STAGING = 3600
+CACHE_VERSION = 3  # bump when a stored result changes shape (3: images published complete, never written in place)
 MAX_LISTED_MEDIA = 2000
 MAX_LISTED_ENTRIES = 10000
 NAME_SURROGATE = 0x20000000  # reparse tag bit set for symlinks and junctions only
@@ -70,12 +79,17 @@ def _touch(*paths):
 
 
 def _prune(cache):
-    """Delete the oldest cache files CutBridge created until the folder fits CACHE_LIMIT; never anything else."""
+    """Delete the oldest cache files CutBridge created until the folder fits CACHE_LIMIT, and staging images a
+    crashed builder left more than an hour ago; never anything else."""
     entries, total = [], 0
     try:
         with os.scandir(cache) as scan:
             for entry in scan:
                 try:
+                    if (STAGING_NAME.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+                            and time.time() - entry.stat().st_mtime > STALE_STAGING):
+                        os.unlink(entry.path)
+                        continue
                     if CACHE_NAME.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
                         metadata = entry.stat()
                         entries.append((metadata.st_mtime, metadata.st_size, entry.path))
@@ -99,22 +113,43 @@ def _prune(cache):
 
 
 def _cached(cache, key, build):
-    """Return a stored result while its files exist; otherwise build, store and prune."""
+    """Return a stored result while its files exist; otherwise build, store and prune.
+
+    Several processes may build the same entry at once (CB-06). Each builds under its own staging name, and only
+    complete files get a cache name: the image by a link that never replaces a peer's (equivalent) image, then the
+    metadata by an atomic replace. A reader sees no entry or a complete one, never a partial image.
+    """
     cache.mkdir(parents=True, exist_ok=True)
     store = cache / f"{key}.json"
+    if not within_output_root(store):
+        raise ToolError(f"The media cache {cache} resolves outside CUTBRIDGE_OUTPUT_ROOT (a link?); it was not used.")
     if store.is_file():
         try:
             result = json.loads(store.read_text("utf-8"))
-            image = Path(result["path"]) if result["kind"] == "image" else None
+            # The image name derives from the key, so a hit always stays inside this cache.
+            image = store.with_suffix(Path(result["path"]).suffix) if result["kind"] == "image" else None
             if image is None or image.is_file():  # pruning may remove an image first
                 _touch(store, image)  # a hit counts as use, so pruning is least-recently-used
-                return {**result, "cached": True}
+                return {**result, **({"path": str(image)} if image else {}), "cached": True}
         except (OSError, ValueError, KeyError, TypeError):
             pass  # an unreadable entry is rebuilt, never fatal
-    result = build(cache / key)
-    temporary = cache / f".{key}.tmp"
-    temporary.write_text(json.dumps(result), "utf-8")
-    os.replace(temporary, store)
+    staging = cache / f".{key}-{uuid.uuid4().hex}"  # builders add the image suffix
+    try:
+        result = build(staging)
+        if result["kind"] == "image":
+            image = store.with_suffix(Path(result["path"]).suffix)
+            try:
+                publish_new(Path(result["path"]), image)
+            except FileExistsError:
+                pass  # a concurrent builder published the same entry first; its image is complete too
+            result = {**result, "path": str(image), "bytes": image.stat().st_size}
+        write_json(store, result)
+    finally:
+        for leftover in cache.glob(staging.name + ".*"):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass  # an unnamed staging file is never served
     _prune(cache)
     return {**result, "cached": False}
 
@@ -191,6 +226,80 @@ def frame(path, cache, time, width=960, format="jpg"):
     return _cached(cache, _key(path, "frame", time=time, width=width, format=format), build)
 
 
+def _filter_path(path):
+    # Inside a quoted filter option: forward slashes, and the drive colon escaped.
+    return str(path).replace("\\", "/").replace(":", "\\:")
+
+
+def _drawtext(text_option):
+    """A label in the tile's top-left corner; text_option is text='...' or textfile='...':expansion=none."""
+    return f",drawtext=fontfile='{_filter_path(FONT)}':{text_option}:x=4:y=4:fontsize=18:fontcolor=yellow:box=1:boxcolor=black@0.6"
+
+
+def _xstack(branches, columns):
+    """Filter graph laying single-frame tiles [t0], [t1]... of one size in rows of `columns`, mid grey where none is left."""
+    count = len(branches)
+    if count == 1:
+        return branches[0], "[t0]"
+    layout = "|".join(f"{'+'.join(['w0'] * (k % columns)) or '0'}_{'+'.join(['h0'] * (k // columns)) or '0'}" for k in range(count))
+    return ";".join(branches) + ";" + "".join(f"[t{k}]" for k in range(count)) + f"xstack=inputs={count}:layout={layout}:fill=0x808080[sheet]", "[sheet]"
+
+
+def _media_time(path, cache, time):
+    """Checks that time is inside the media (a still image has one frame, at 0)."""
+    meta = info(path, cache)
+    video = next((stream for stream in meta["streams"] if stream["type"] == "video"), None)
+    if meta["duration"] is None and video is not None and video.get("codec") in STILL_CODECS:
+        if time != 0:
+            raise ToolError(f"{path} is a still image: use time 0")
+        return
+    _need_video(meta)
+    if time >= meta["duration"]:
+        raise ToolError(f"time {time} is not before the end of {path} ({meta['duration']:.3f}s)")
+
+
+def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
+    """A sheet of chosen frames, from one or several files: {path, time, crop?, label?} per tile, in reading order. Tiles
+    keep their aspect ratio inside a 16:9 cell (grey bars), so files of any size line up."""
+    for item in items:
+        _media_time(item["path"], cache, item["time"])
+    columns = min(columns, len(items))
+    tile_height = round(tile_width * 9 / 16 / 2) * 2
+    use_labels = labels and FONT.is_file() and "'" not in str(cache)
+    signature = [[str(item["path"]), Path(item["path"]).stat().st_size, Path(item["path"]).stat().st_mtime_ns, item["time"],
+                  item.get("crop"), item.get("label")] for item in items]
+
+    def build(base):
+        out = base.with_suffix(".jpg")
+        command, branches = [_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-y"], []
+        for k, item in enumerate(items):
+            command += ["-ss", f"{item['time']:.6f}", "-i", str(item["path"])]
+            chain = f"[{k}:v:0]trim=end_frame=1"
+            crop = item.get("crop")
+            if crop:
+                chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
+            chain += (f",scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
+                      f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,setsar=1,showinfo")
+            if use_labels:
+                # The label is the caller's text: read from a file with expansion off, so no character is interpreted.
+                text = base.with_name(f"{base.name}.label{k}.txt")
+                text.write_text(item.get("label") or f"{k + 1}  {Path(item['path']).name[:28]}  {item['time']:.2f}s", "utf-8")
+                chain += _drawtext(f"textfile='{_filter_path(text)}':expansion=none")
+            branches.append(chain + f",setpts=PTS-STARTPTS[t{k}]")
+        graph, label = _xstack(branches, columns)
+        done = _run([*command, "-filter_complex", graph, "-map", label, "-frames:v", "1", "-q:v", "4", str(out)], 300)
+        found = sorted((int(index), float(value)) for index, value in SHOWINFO_N.findall(done.stderr.decode("utf-8", "replace")))
+        if len(found) < len(items) or not out.is_file():
+            raise ToolError("Not every tile produced a frame (a gap in a file?); check the times")
+        w, h = _size(out)
+        return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "columns": columns,
+                "rows": math.ceil(len(items) / columns), "tiles": [{"path": str(item["path"]), "requested_time": item["time"],
+                                                                   "observed_time": round(item["time"] + found[k][1], 3)}
+                                                                  for k, item in enumerate(items)],
+                "labels_burned": use_labels, "order": "left to right, top to bottom"}
+    return _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels), build)
+
+
 def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_width=320, labels=True):
     meta = info(path, cache)
     _need_video(meta)
@@ -213,15 +322,9 @@ def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_wi
             command += ["-ss", f"{target:.6f}", "-i", str(path)]
             chain = f"[{k}:v:0]trim=end_frame=1,scale={tile_width}:-2,showinfo"
             if use_labels:
-                font = str(FONT).replace("\\", "/").replace(":", "\\:")
-                chain += f",drawtext=fontfile='{font}':text='%{{pts\\:hms\\:{target:.3f}}}':x=4:y=4:fontsize=18:fontcolor=yellow:box=1:boxcolor=black@0.6"
+                chain += _drawtext(f"text='%{{pts\\:hms\\:{target:.3f}}}'")
             branches.append(chain + f",setpts=PTS-STARTPTS[t{k}]")
-        if count == 1:
-            graph, label = branches[0], "[t0]"
-        else:
-            layout = "|".join(f"{'+'.join(['w0'] * (k % columns)) or '0'}_{'+'.join(['h0'] * (k // columns)) or '0'}" for k in range(count))
-            graph = ";".join(branches) + ";" + "".join(f"[t{k}]" for k in range(count)) + f"xstack=inputs={count}:layout={layout}:fill=0x808080[sheet]"
-            label = "[sheet]"
+        graph, label = _xstack(branches, columns)
         done = _run([*command, "-filter_complex", graph, "-map", label, "-frames:v", "1", "-q:v", "4", str(out)], 300)
         found = sorted((int(index), float(value)) for index, value in SHOWINFO_N.findall(done.stderr.decode("utf-8", "replace")))
         seen = [round(target + value, 3) for target, (_, value) in zip(targets, found)]
@@ -239,6 +342,188 @@ def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_wi
             result["warning"] = f"Only {len(seen)} of {count} positions produced a frame; the rest are grey."
         return result
     return _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels), build)
+
+
+STATS_SIZE = (320, 180)
+STILL_CODECS = frozenset(("png", "mjpeg", "bmp", "tiff", "webp"))
+
+
+def _picture_stats(pixels, width, height):
+    """Measurements of one rgb24 frame: BT.709 luma mean and spread (0-255), the share of near-black (<=16) and near-white
+    (>=240) pixels, mean saturation ((max-min)/max, percent) and sharpness (mean absolute 4-neighbour Laplacian of luma)."""
+    red, green, blue = pixels[0::3], pixels[1::3], pixels[2::3]
+    luma = [(54 * r + 183 * g + 19 * b + 128) >> 8 for r, g, b in zip(red, green, blue)]  # 0.2126/0.7152/0.0722 in 1/256
+    count = len(luma)
+    mean = sum(luma) / count
+    spread = math.sqrt(max(0.0, sum(value * value for value in luma) / count - mean * mean))
+    chroma = 0.0
+    for r, g, b in zip(red, green, blue):
+        high = max(r, g, b)
+        if high:
+            chroma += (high - min(r, g, b)) / high
+    edges = 0
+    for row in range(1, height - 1):
+        at = row * width
+        above, here, below = luma[at - width:at], luma[at:at + width], luma[at + width:at + 2 * width]
+        edges += sum(abs(4 * c - l - r - u - d) for l, c, r, u, d in zip(here, here[1:], here[2:], above[1:], below[1:]))
+    inner = max(1, (width - 2) * (height - 2))
+    return {"luma_mean": round(mean, 1), "luma_spread": round(spread, 1),
+            "black_percent": round(100 * sum(1 for value in luma if value <= 16) / count, 2),
+            "white_percent": round(100 * sum(1 for value in luma if value >= 240) / count, 2),
+            "saturation_percent": round(100 * chroma / count, 1), "sharpness": round(edges / inner, 2)}
+
+
+def frame_stats(path, cache, times, crop=None):
+    """Picture measurements at given times in one FFmpeg call: each frame (optionally cropped, as fractions of the frame
+    so a crop survives a change of source size) is scaled to 320x180 and measured in Python."""
+    meta = info(path, cache)
+    video = next((stream for stream in meta["streams"] if stream["type"] == "video"), None)
+    if meta["duration"] is None and video is not None and video.get("codec") in STILL_CODECS:
+        # A still (a VEGAS snapshot, a PNG overlay) has one frame and no duration.
+        if any(value != 0 for value in times):
+            raise ToolError("A still image has a single frame: use times [0]")
+    else:
+        _need_video(meta)
+        late = [value for value in times if value >= meta["duration"]]
+        if late:
+            raise ToolError(f"times must be before the end of the media ({meta['duration']:.3f}s): {late[:4]}")
+    width, height = STATS_SIZE
+
+    def build(_):
+        command = [_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info"]
+        branches = []
+        for k, target in enumerate(times):
+            command += ["-ss", f"{target:.6f}", "-i", str(path)]
+            chain = f"[{k}:v:0]trim=end_frame=1"
+            if crop:
+                chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
+            branches.append(chain + f",scale={width}:{height},format=rgb24,showinfo,setpts=PTS-STARTPTS[f{k}]")
+        if len(times) == 1:
+            graph, label = branches[0], "[f0]"
+        else:
+            graph = ";".join(branches) + ";" + "".join(f"[f{k}]" for k in range(len(times))) + f"vstack=inputs={len(times)}[all]"
+            label = "[all]"
+        done = _run([*command, "-filter_complex", graph, "-map", label, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], 300)
+        size = width * height * 3
+        if len(done.stdout) != size * len(times):
+            raise ToolError("Not every requested time produced a frame (a gap in the media?); measure fewer times")
+        found = sorted((int(index), float(value)) for index, value in SHOWINFO_N.findall(done.stderr.decode("utf-8", "replace")))
+        frames = []
+        for k, target in enumerate(times):
+            observed = round(target + found[k][1], 3) if k < len(found) else None
+            frames.append({"requested_time": target, "observed_time": observed,
+                           **_picture_stats(done.stdout[k * size:(k + 1) * size], width, height)})
+        return {"kind": "frame_stats", "path": str(path), "crop": crop, "measured_size": [width, height], "frames": frames,
+                "units": "luma 0-255 (BT.709 on full-range RGB); percents of pixels; sharpness is the mean absolute "
+                         "Laplacian at 320x180, comparable only between frames measured the same way"}
+    return _cached(cache, _key(path, "frame_stats", times=times, crop=crop), build)
+
+
+LRA = re.compile(r"Summary:.*?\bLRA:\s+([\d.]+) LU", re.S)
+
+
+def _loudness(path, start=None, length=None, timeout=900):
+    """EBU R128 integrated loudness, loudness range and true peak of the first audio stream (optionally of a range)."""
+    span = (["-ss", f"{start:.6f}", "-t", f"{length:.6f}"] if start is not None else [])
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", *span, "-i", str(path), "-map", "0:a:0",
+                 "-af", "ebur128=peak=true", "-f", "null", "-"], timeout)
+    log = done.stderr.decode("utf-8", "replace")
+    loud, spread = LOUDNESS.search(log), LRA.search(log)
+    number = lambda text: None if text is None or text == "-inf" else float(text)
+    level = number(loud.group(1)) if loud else None
+    # FFmpeg prints -70 LUFS (the absolute gate) when every block was gated out: that is silence, not a level.
+    return {"integrated_lufs": None if level is None or level <= -70 else level, "true_peak_dbfs": number(loud.group(2)) if loud else None,
+            "loudness_range_lu": number(spread.group(1)) if spread else None}
+
+
+def _need_audio(meta):
+    if not any(stream["type"] == "audio" for stream in meta["streams"]) or meta["duration"] is None:
+        raise ToolError("The file has no audio stream or no known duration")
+
+
+def loudness(path, cache, ranges=None):
+    """Integrated loudness, loudness range and true peak, for the whole file or per [start, end) range (one pass each)."""
+    meta = info(path, cache)
+    _need_audio(meta)
+    spans = ranges or [{"start": 0.0, "end": meta["duration"]}]
+    for span in spans:
+        if span["end"] <= span["start"]:
+            raise ToolError(f"each range needs end > start (got {span})")
+        if span["start"] >= meta["duration"]:
+            raise ToolError(f"range starts after the end of the media ({meta['duration']:.3f}s): {span}")
+
+    def build(_):
+        measured = []
+        for span in spans:
+            end = min(span["end"], meta["duration"])
+            values = _loudness(path, span["start"], end - span["start"]) if ranges else _loudness(path)
+            measured.append({"start": span["start"], "end": round(end, 3), **values})
+        return {"kind": "loudness", "path": str(path), "ranges": measured,
+                "notes": "EBU R128 on the first audio stream. Integrated loudness needs at least 0.4 s of sound above the "
+                         "gate; null means silence or a range too short to measure."}
+    return _cached(cache, _key(path, "loudness", ranges=ranges), build)
+
+
+MASTER_SUFFIXES = (".mp4", ".m4v", ".mov", ".mkv", ".m4a")
+MASTER_PASSES = 4
+
+
+def master_audio(path, cache, output, target_lufs=-14.0, true_peak_max=-1.0, overwrite=False):
+    """Bring the first audio stream to a loudness target with a true-peak ceiling; video is copied untouched.
+
+    Each pass applies gain and a limiter, encodes AAC, then measures the encoded file, because AAC overshoots the
+    limiter (measured on game sound: a -1 dB ceiling still read 0 dBTP after encoding; -4 dB was needed). Up to four
+    passes correct gain and ceiling from those measurements. The source is never written; the output appears only complete.
+    """
+    meta = info(path, cache)
+    _need_audio(meta)
+    source = _loudness(path)
+    if source["integrated_lufs"] is None:
+        raise ToolError("The audio is silent or too short to measure; nothing was written")
+    gain, ceiling = target_lufs - source["integrated_lufs"], true_peak_max - 3.0
+    container = ["-movflags", "+faststart"] if output.suffix.lower() in (".mp4", ".m4v", ".mov", ".m4a") else []
+    passes, staged = [], None
+    try:
+        for _ in range(MASTER_PASSES):
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+            staged = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.cutbridge-master{output.suffix}")
+            limit = max(0.0625, min(1.0, 10 ** (ceiling / 20)))  # alimiter accepts 0.0625..1
+            chain = (f"volume={gain:.2f}dB,alimiter=limit={limit:.4f}:attack=2:release=80:level=false:latency=true,"
+                     "aresample=48000")
+            _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path), "-map", "0:v?", "-map", "0:a:0",
+                  "-c:v", "copy", "-af", chain, "-c:a", "aac", "-b:a", "256k", *container, str(staged)], 1800)
+            result = _loudness(staged)
+            passes.append({"gain_db": round(gain, 2), "ceiling_db": round(ceiling, 2), **result})
+            level, peak = result["integrated_lufs"], result["true_peak_dbfs"]
+            if level is not None and abs(level - target_lufs) <= 0.5 and peak is not None and peak <= true_peak_max:
+                break
+            if peak is not None and peak > true_peak_max:
+                ceiling -= peak - true_peak_max + 0.3
+            if level is not None:
+                gain += target_lufs - level
+        if overwrite:
+            os.replace(staged, output)
+        else:
+            try:
+                publish_new(staged, output)
+            except FileExistsError as error:
+                raise ToolError(f"{output} appeared while mastering; it was not replaced. Choose another name.") from error
+            staged.unlink(missing_ok=True)
+        staged = None
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+    final = passes[-1]
+    problems = []
+    if final["integrated_lufs"] is None or abs(final["integrated_lufs"] - target_lufs) > 0.5:
+        problems.append(f"integrated loudness {final['integrated_lufs']} LUFS is not within 0.5 LU of {target_lufs}")
+    if final["true_peak_dbfs"] is None or final["true_peak_dbfs"] > true_peak_max:
+        problems.append(f"true peak {final['true_peak_dbfs']} dBFS is above {true_peak_max}")
+    return {"kind": "master", "path": str(path), "output": str(output), "source": source, "passes": passes,
+            "result": {key: final[key] for key in ("integrated_lufs", "true_peak_dbfs", "loudness_range_lu")},
+            "target_lufs": target_lufs, "true_peak_max": true_peak_max, "problems": problems, "ok": not problems,
+            "notes": "Only the first audio stream is kept (AAC 256 kb/s, 48 kHz); video streams are copied without re-encoding."}
 
 
 def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0):
@@ -272,14 +557,249 @@ def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0):
     return _cached(cache, _key(path, "levels", start=start, end=end, window=window, audio_stream=audio_stream), build)
 
 
+SILENCE_START = re.compile(r"silence_start:\s*(-?[\d.]+)")
+SILENCE_END = re.compile(r"silence_end:\s*(-?[\d.]+)")
+MAX_DETECTED = 1000
+
+
+def _span(meta, start, end):
+    end = meta["duration"] if end is None else min(end, meta["duration"])
+    if end <= start:
+        raise ToolError("end must be greater than start and inside the media")
+    return end
+
+
+def detect(path, cache, kind, start=0.0, end=None, threshold=None, min_duration=None):
+    """Scene changes (FFmpeg scdet: score = mean frame difference in percent, default threshold 10) with the shots of one
+    or two frames between them, or silences (silencedetect: below threshold dBFS, default -50, for min_duration s)."""
+    meta = info(path, cache)
+    _need_video(meta) if kind == "scenes" else _need_audio(meta)
+    end = _span(meta, start, end)
+    if kind == "scenes":
+        fps = next(stream for stream in meta["streams"] if stream["type"] == "video").get("fps") or 0
+        level = 10 if threshold is None else threshold
+        chain = ["-map", "0:v:0", "-vf", f"scdet=threshold={level}"]
+    else:
+        level, minimum = (-50 if threshold is None else threshold), (0.5 if min_duration is None else min_duration)
+        chain = ["-map", "0:a:0", "-af", f"silencedetect=noise={level}dB:d={minimum}"]
+
+    def build(_):
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-loglevel", "level+info", "-ss", f"{start:.6f}",
+                     "-t", f"{end - start:.6f}", "-i", str(path), *chain, "-f", "null", "-"], 1800)
+        log = done.stderr.decode("utf-8", "replace")
+        if kind == "scenes":
+            changes = [{"time": round(start + float(at), 3), "score": float(score)} for score, at in SCENE.findall(log)]
+            # A shot of one or two frames between two changes is a flash: usually a cut mistake.
+            short = [{"start": a["time"], "end": b["time"], "frames": round((b["time"] - a["time"]) * fps)}
+                     for a, b in zip(changes, changes[1:]) if fps and b["time"] - a["time"] < 2.5 / fps]
+            return {"kind": "scenes", "path": str(path), "start": start, "end": round(end, 3), "threshold": level,
+                    "changes": changes[:MAX_DETECTED], "count": len(changes), "truncated": len(changes) > MAX_DETECTED,
+                    "short_shots": short[:MAX_DETECTED], "notes": "score is scdet's mean frame difference in percent; fast "
+                    "motion and flashes score too. A short shot lasts one or two frames between two changes."}
+        starts = [float(value) for value in SILENCE_START.findall(log)]
+        ends = [float(value) for value in SILENCE_END.findall(log)]
+        silences = [{"start": round(start + a, 3), "end": round(start + (ends[k] if k < len(ends) else end - start), 3)}
+                    for k, a in enumerate(starts)]
+        return {"kind": "silences", "path": str(path), "start": start, "end": round(end, 3), "threshold_db": level,
+                "min_duration": minimum, "silences": silences[:MAX_DETECTED], "count": len(silences),
+                "truncated": len(silences) > MAX_DETECTED, "silent_seconds": round(sum(s["end"] - s["start"] for s in silences), 3)}
+    return _cached(cache, _key(path, "detect", kind=kind, start=start, end=end, threshold=threshold, min_duration=min_duration), build)
+
+
+def transcribe(path, cache, model, language="auto", start=0.0, end=None, max_len=42, use_gpu=True):
+    """Speech to timed cues with FFmpeg's whisper filter (whisper.cpp). The model is a ggml .bin file the user supplies;
+    nothing is downloaded. Cue times are seconds of the file. The filter writes SRT, parsed like vegas_add_subtitles."""
+    from .subtitles import parse_srt
+    meta = info(path, cache)
+    _need_audio(meta)
+    end = _span(meta, start, end)
+    model = Path(model)
+    if "'" in str(model):
+        raise ToolError(f"the model path cannot contain a quote: {model}")
+    stamp = (str(model), model.stat().st_size, model.stat().st_mtime_ns)
+
+    def build(base):
+        out = Path(f"{base}.srt")
+        options = [f"model='{_filter_path(model)}'", f"language={language}", "format=srt", f"max_len={max_len}",
+                   f"use_gpu={'true' if use_gpu else 'false'}", f"destination='{_filter_path(out)}'"]
+        # whisper.cpp takes 16 kHz mono; the filter reads timestamps from the trimmed input, so start is added back.
+        _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+              "-i", str(path), "-map", "0:a:0", "-af", "aresample=16000,aformat=channel_layouts=mono,whisper=" + ":".join(options),
+              "-f", "null", "-"], 3600)
+        if not out.is_file():
+            raise ToolError("ffmpeg's whisper filter wrote no transcript; check the model file")
+        cues = [{**cue, "start": round(cue["start"] + start, 3), "end": round(cue["end"] + start, 3)}
+                for cue in parse_srt(out.read_text("utf-8", "replace"))]
+        return {"kind": "transcript", "path": str(path), "start": start, "end": round(end, 3), "language": language,
+                "model": str(model), "cues": cues, "count": len(cues),
+                "notes": "Machine transcript: check names, slang and numbers before burning it in. Cue times are file seconds: for vegas_add_subtitles, "
+                         "offset = event start - event source offset (the timeline time of the file's 0 s); drop cues outside the event."}
+    return _cached(cache, _key(path, "transcribe", model=stamp, language=language, start=start, end=end, max_len=max_len,
+                                use_gpu=use_gpu), build)
+
+
+BEAT_RATE = 8000      # Hz of the analysed signal: enough for the 40-4000 Hz band
+BEAT_HOP = 40         # samples per envelope step: 5 ms
+BEAT_WINDOW = 320     # samples per energy window: 40 ms, longer than a 40 Hz bass period (the old script used 46 ms)
+MAX_BEATS = 4000
+MAX_BEAT_SECONDS = 1800  # 30 min: the 8 kHz signal of both bands is held in memory (about 58 MB at that length)
+
+
+def _onsets(samples):
+    """Positive change of log energy in 40 ms windows every 5 ms, scaled to a peak of 1. A window shorter than the bass
+    period would follow the bass waveform itself rather than its attacks."""
+    blocks = [sum(map(operator.mul, part, part)) for part in (samples[k:k + BEAT_HOP] for k in range(0, len(samples) - BEAT_HOP + 1, BEAT_HOP))]
+    per = BEAT_WINDOW // BEAT_HOP
+    window = sum(blocks[:per])
+    energy = [math.log1p(window / 1e7)]
+    for k in range(per, len(blocks)):  # window k covers blocks k .. k + per - 1, so it starts at k * 5 ms
+        window += blocks[k] - blocks[k - per]
+        energy.append(math.log1p(window / 1e7))
+    flux = [0.0] + [max(0.0, b - a) for a, b in zip(energy, energy[1:])]
+    peak = max(flux) or 1.0
+    return [value / peak for value in flux]
+
+
+def _fold(envelope, period, lo=0, hi=None):
+    """Best phase (in steps) of a beat comb of `period` steps and the mean envelope on its teeth, over steps [lo, hi)."""
+    hi = len(envelope) if hi is None else hi
+    bins = max(1, int(round(period)))
+    sums, counts = [0.0] * bins, [0] * bins
+    for n in range(lo, hi):
+        slot = int((n % period) / period * bins) % bins
+        sums[slot] += envelope[n]
+        counts[slot] += 1
+    best = max(range(bins), key=lambda k: sums[k] / counts[k] if counts[k] else 0.0)
+    return (best + 0.5) * period / bins, (sums[best] / counts[best] if counts[best] else 0.0)
+
+
+def beat_grid(path, cache, start=0.0, end=None, bpm_min=70.0, bpm_max=200.0, snap=None):
+    """Constant-tempo beat grid of a music file (port of the montage scripts' beat_grid.py, standard library only).
+
+    FFmpeg gives a mono 8 kHz signal split in two bands, 40-160 Hz (kick) and 40-4000 Hz; Python takes the onsets every 5 ms
+    (0.6 low + 0.4 full, as the old script), finds the period by autocorrelation in [bpm_min, bpm_max], refines it by folding
+    the onsets on candidate periods (best phase = comb with the most onset energy), and scores each third of the range and
+    the half and double tempos so a wrong octave or a tempo change shows."""
+    meta = info(path, cache)
+    _need_audio(meta)
+    end = _span(meta, start, end)
+    if end - start < 10:
+        raise ToolError("beat_grid needs at least 10 s of music")
+    if end - start > MAX_BEAT_SECONDS:
+        raise ToolError(f"beat_grid analyses at most {MAX_BEAT_SECONDS // 60} min at a time; pass start and end")
+    if bpm_max <= bpm_min:
+        raise ToolError("bpm_max must be greater than bpm_min")
+
+    def build(_):
+        graph = (f"[0:a:0]aresample={BEAT_RATE},aformat=channel_layouts=mono,asplit=2[a][b];[a]highpass=f=40,lowpass=f=160[low];"
+                 f"[b]highpass=f=40,lowpass=f=4000[full];[low][full]amerge=inputs=2[both]")
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+                     "-i", str(path), "-filter_complex", graph, "-map", "[both]", "-f", "s16le", "-acodec", "pcm_s16le", "-"], 600)
+        pcm = memoryview(done.stdout).cast("h")
+        low, full = _onsets(pcm[0::2]), _onsets(pcm[1::2])
+        raw = [0.6 * a + 0.4 * b for a, b in zip(low, full)]
+        envelope = [(raw[max(0, n - 1)] + raw[n] + raw[min(len(raw) - 1, n + 1)]) / 3 for n in range(len(raw))]
+        step = BEAT_HOP / BEAT_RATE
+        mean = sum(envelope) / len(envelope)
+        centred = [value - mean for value in envelope]
+        lags = range(max(1, int(60 / bpm_max / step)), int(60 / bpm_min / step) + 2)
+        correlation = {lag: sum(a * b for a, b in zip(centred, centred[lag:])) / (len(centred) - lag) for lag in lags}
+        coarse = 60 / (max(correlation, key=correlation.get) * step)
+        # +-1.2 % covers the one-step lag resolution; half and double are tried too, as the old script searched every tempo.
+        candidates = [coarse * octave * (1 + k / 1000) for octave in (0.5, 1, 2) for k in range(-12, 13)]
+        inside = [bpm for bpm in candidates if bpm_min <= bpm <= bpm_max] or [min(bpm_max, max(bpm_min, coarse))]
+        bpm = max((_fold(envelope, 60 / bpm / step)[1], bpm) for bpm in inside)[1]
+        for _ in range(2):  # finer steps around the best candidate
+            width = 0.0015 if _ == 0 else 0.0002
+            scored = [(_fold(envelope, 60 / b / step)[1], b) for b in (bpm * (1 + width * k / 5) for k in range(-5, 6))]
+            bpm = max(scored)[1]
+        period = 60 / bpm / step
+        phase, score = _fold(envelope, period)
+        thirds = [_fold(envelope, period, len(envelope) * k // 3, len(envelope) * (k + 1) // 3)[1] for k in range(3)]
+        beat = 60 / bpm
+        # Step k's window starts at k * 5 ms and an attack enters it at its far end: without this shift every beat read
+        # 33 ms early on synthetic kicks and noise hits (measured). Wrapped so the first beat is the earliest one.
+        first = start + (phase * step + (BEAT_WINDOW - BEAT_HOP) / BEAT_RATE) % beat
+        beats = [round(first + k * beat, 3) for k in range(int((end - first) / beat) + 1)]
+        result = {"kind": "beat_grid", "path": str(path), "start": start, "end": round(end, 3), "bpm": round(bpm, 3),
+                  "beat_seconds": round(beat, 5), "first_beat": round(first, 3), "beat_count": len(beats),
+                  "beats": beats[:MAX_BEATS], "beats_truncated": len(beats) > MAX_BEATS,
+                  "score": round(score, 4), "baseline": round(mean, 4), "thirds": [round(value, 4) for value in thirds],
+                  "alternatives": {"half": round(_fold(envelope, period * 2)[1], 4), "chosen": round(score, 4),
+                                   "double": round(_fold(envelope, period / 2)[1], 4)},
+                  "notes": "score is the mean onset strength (0-1) on the best phase of the grid; baseline is the mean over "
+                           "all steps. Picking the best phase lifts score above baseline even for random sound, more on short "
+                           "ranges (random pulses: 2.4x on 10 s, 1.2x on 10 min), so judge a grid by thirds that agree and "
+                           "by alternatives. A third far below the others suggests a tempo change there; a double score close "
+                           "to the chosen one suggests the double tempo."}
+        return result
+    result = _cached(cache, _key(path, "beat_grid", start=start, end=end, bpm_min=bpm_min, bpm_max=bpm_max), build)
+    if snap:
+        result["snapped"] = [_snap(at, result["first_beat"], result["beat_seconds"]) for at in snap]
+    return result
+
+
+def _snap(at, first, beat):
+    index = round((at - first) / beat)
+    nearest = first + index * beat
+    return {"time": at, "beat": round(nearest, 3), "beat_index": index, "offset": round(at - nearest, 3)}
+
+
+SSIM_FRAME = re.compile(r"n:(\d+) .*?All:([\d.]+)")
+
+
+def compare(path, cache, time, reference, reference_time, search=0.5):
+    """Which frame of `path` near `time` shows the frame of `reference` at `reference_time`: SSIM (480x270, luma) of
+    every frame of path in [time - search, time + search] against that one frame."""
+    _media_time(reference, cache, reference_time)
+    meta = info(path, cache)
+    _need_video(meta)
+    fps = next(stream for stream in meta["streams"] if stream["type"] == "video").get("fps") or 30
+    begin = max(0.0, time - search)
+    stop = min(meta["duration"], time + search)
+    if stop <= begin:
+        raise ToolError("time is outside the media")
+    still = info(reference, cache)["duration"] is None  # a PNG or JPEG: used as it is
+    image = reference if still else Path(frame(reference, cache, reference_time, width=480, format="png")["path"])
+
+    def build(_):
+        # The reference frame repeats at the compared file's rate, so the two inputs pair frame by frame.
+        graph = ("[0:v:0]scale=480:270,format=gray,showinfo[a];[1:v:0]setpts=PTS-STARTPTS,scale=480:270,format=gray[b];"
+                 "[a][b]ssim=stats_file=-:shortest=1")
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}", "-t", f"{stop - begin:.6f}",
+                     "-i", str(path), "-loop", "1", "-framerate", f"{fps:.6f}", "-i", str(image), "-filter_complex", graph, "-f", "null", "-"], 300)
+        times = [round(begin + float(value), 3) for value in SHOWINFO.findall(done.stderr.decode("utf-8", "replace"))]
+        scores = [float(value) for _, value in SSIM_FRAME.findall(done.stdout.decode("utf-8", "replace"))]
+        frames = [{"time": at, "ssim": round(score, 4)} for at, score in zip(times, scores)]
+        if not frames:
+            raise ToolError("No frame was compared; check the times")
+        best = max(range(len(frames)), key=lambda k: frames[k]["ssim"])
+        # Margin over the best frame at least two frames away: a near-tie means the match does not single out one frame.
+        others = [frame["ssim"] for k, frame in enumerate(frames) if abs(k - best) >= 2]
+        margin = round(frames[best]["ssim"] - max(others), 4) if others else None
+        return {"kind": "compare", "path": str(path), "reference": str(reference), "reference_time": reference_time,
+                "time": time, "best_time": frames[best]["time"], "best_ssim": frames[best]["ssim"],
+                "offset": round(frames[best]["time"] - time, 3), "margin": margin, "weak": margin is None or margin < 0.03,
+                "frames": frames,
+                "notes": "offset = best_time - time. weak is true when another frame two or more frames away scores within 0.03 "
+                         "(static or repetitive shots): the match is then weak evidence."}
+    signature = [str(reference), Path(reference).stat().st_size, Path(reference).stat().st_mtime_ns]
+    return _cached(cache, _key(path, "compare", time=time, reference=signature, reference_time=reference_time, search=search), build)
+
+
 # [Parsed_blackdetect_N @ ..] [info] black_start:.. : N is the detector's place in the chain.
 BLACK = re.compile(r"Parsed_blackdetect_(\d+) @ \w+\][^\n]*?black_start:\s*(\S+)\s+black_end:\s*(\S+)\s+black_duration:\s*(\S+)")
 LOUDNESS = re.compile(r"Summary:.*?\bI:\s+(-?[\d.]+|-inf) LUFS.*?\bPeak:\s+(-?[\d.]+|-inf) dBFS", re.S)
 ERROR_LINE = re.compile(r"\[(?:error|fatal)\]")
+# [Parsed_scdet_N @ ..] [info] lavfi.scd.score: 18.109, lavfi.scd.time: 2
+SCENE = re.compile(r"Parsed_scdet_\d+ @ \w+\][^\n]*?lavfi\.scd\.score:\s*([\d.]+),\s*lavfi\.scd\.time:\s*(\S+)")
+# scdet's score is the mean frame difference in percent. A testsrc-to-fractal cut scored 18; game-footage cuts between similar
+# shots score lower, so detection is permissive and only changes near an expected cut are considered.
+CUT_THRESHOLD = 6
 MAX_BLACK_LISTED = 200
 
 
-def _expect_problems(expect, result):
+def _expect_problems(expect, result, scene_changes=(), frames=()):
     problems = []
     fps = result["fps"] or 0
     seconds = result["decoded_seconds"] if result["decoded_seconds"] is not None else result["container_duration"]
@@ -293,6 +813,26 @@ def _expect_problems(expect, result):
         problems.append(f"duration is {seconds}, expected {expect['duration']}")
     if "max_black_seconds" in expect and (result["black_seconds"] or 0) > expect["max_black_seconds"]:
         problems.append(f"black for {result['black_seconds']} s, more than the allowed {expect['max_black_seconds']} s")
+    lufs, peak = result["integrated_lufs"], result["true_peak_dbfs"]
+    if "lufs_min" in expect and (lufs is None or lufs < expect["lufs_min"]):
+        problems.append(f"integrated loudness is {lufs} LUFS, below {expect['lufs_min']}")
+    if "lufs_max" in expect and (lufs is None or lufs > expect["lufs_max"]):
+        problems.append(f"integrated loudness is {lufs} LUFS, above {expect['lufs_max']}")
+    if "true_peak_max" in expect and (peak is None or peak > expect["true_peak_max"]):
+        problems.append(f"true peak is {peak} dBFS, above {expect['true_peak_max']}")
+    # One frame either way: VEGAS snaps cuts to frames, and scdet reports the first frame of the new shot.
+    tolerance = (1 / fps if fps else 0.04) + 0.001
+    missing = [at for at in expect.get("cuts", []) if not any(abs(change["time"] - at) <= tolerance for change in scene_changes)]
+    if missing:
+        problems.append(f"no hard cut within one frame of {len(missing)} expected time(s): {missing[:10]}")
+    for check, measured in zip(expect.get("frames", []), frames):
+        at = check["time"]
+        if "min_luma" in check and measured["luma_mean"] < check["min_luma"]:
+            problems.append(f"frame at {at} s has mean luma {measured['luma_mean']}, below {check['min_luma']}")
+        if "max_luma" in check and measured["luma_mean"] > check["max_luma"]:
+            problems.append(f"frame at {at} s has mean luma {measured['luma_mean']}, above {check['max_luma']}")
+        if "max_white_percent" in check and measured["white_percent"] > check["max_white_percent"]:
+            problems.append(f"frame at {at} s is {measured['white_percent']} % near-white, above {check['max_white_percent']} %")
     return problems
 
 
@@ -304,6 +844,9 @@ def render_check(path, cache, black_min_duration=None, expect=None):
     if video is None and not audio:
         raise ToolError("The file has no video or audio stream")
     fps = (video or {}).get("fps")
+    expect = expect or {}
+    if (expect.get("cuts") or expect.get("frames")) and video is None:
+        raise ToolError("expect.cuts and expect.frames need a video stream")
     # Half a frame: every frame lasts at least that long, so a one-frame flash is seen. Zero would report every dark scene.
     minimum = black_min_duration if black_min_duration is not None else (round(0.5 / fps, 6) if fps else 0.01)
 
@@ -311,7 +854,8 @@ def render_check(path, cache, black_min_duration=None, expect=None):
         command = [_tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-progress", "pipe:1", "-loglevel", "level+info", "-i", str(path)]
         if video is not None:
             # The second detector accepts frames that are 80 % black, so a dark frame under a small overlay still shows.
-            command += ["-map", "0:v:0", "-vf", f"blackdetect=d={minimum}:pix_th=0.10,blackdetect=d={minimum}:pic_th=0.80:pix_th=0.10"]
+            command += ["-map", "0:v:0", "-vf", f"blackdetect=d={minimum}:pix_th=0.10,blackdetect=d={minimum}:pic_th=0.80:pix_th=0.10"
+                        + (f",scdet=threshold={CUT_THRESHOLD}" if expect.get("cuts") else "")]
         if audio:
             command += ["-map", "0:a:0", "-af", "ebur128=peak=true:framelog=verbose"]
         done = _run([*command, "-f", "null", "-"], 1800)
@@ -351,10 +895,61 @@ def render_check(path, cache, black_min_duration=None, expect=None):
                   "mostly_black_intervals": mostly[:MAX_BLACK_LISTED], "mostly_black_intervals_total": len(mostly),
                   "integrated_lufs": number(loud.group(1)) if loud else None, "true_peak_dbfs": number(loud.group(2)) if loud else None,
                   "thresholds": {"black_min_duration": minimum, "pixel_black": 0.10, "picture_black": 0.98, "mostly_black_picture": 0.80}}
+        changes = [{"time": float(at), "score": float(score)} for score, at in SCENE.findall(log)]
+        frames = frame_stats(path, cache, [check["time"] for check in expect["frames"]])["frames"] if expect.get("frames") else []
+        if expect.get("cuts"):
+            tolerance = (1 / fps if fps else 0.04) + 0.001
+            result["cuts"] = [{"expected": at, "found": next((change for change in changes if abs(change["time"] - at) <= tolerance), None)}
+                              for at in expect["cuts"]]
+        if frames:
+            result["frames"] = [{"time": check["time"], **{key: measured[key] for key in ("luma_mean", "black_percent", "white_percent")}}
+                                for check, measured in zip(expect["frames"], frames)]
         if expect:
-            problems += _expect_problems(expect, result)
+            problems += _expect_problems(expect, result, changes, frames)
         return {**result, "problems": problems, "warnings": warnings, "ok": not problems}
-    return _cached(cache, _key(path, "check", black_min_duration=minimum, expect=expect), build)
+    return _cached(cache, _key(path, "check", black_min_duration=minimum, expect=expect or None), build)
+
+
+SSIM = re.compile(r"Parsed_ssim_\d+ @ \w+\] SSIM .*?All:([\d.]+)")
+PREVIEW_NAME = re.compile(r"preview-[0-9a-f]{12}-\d{2}\.png")
+
+
+def still_difference(cache, reference, other):
+    """SSIM over all planes at 960x540 between two stills, and the change of the frame_stats measurements."""
+    def build(_):
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-i", str(reference), "-i", str(other), "-lavfi",
+                     "[0:v]scale=960:540[a];[1:v]scale=960:540[b];[a][b]ssim", "-f", "null", "-"], 120)
+        found = SSIM.search(done.stderr.decode("utf-8", "replace"))
+        if found is None:
+            raise ToolError("FFmpeg reported no SSIM for these images")
+        before, after = frame_stats(reference, cache, [0])["frames"][0], frame_stats(other, cache, [0])["frames"][0]
+        return {"kind": "still_difference", "ssim": round(float(found.group(1)), 4),
+                **{f"{key}_change": round(after[key] - before[key], 2) for key in ("luma_mean", "saturation_percent", "sharpness")}}
+    return _cached(cache, _key(other, "still_difference", reference=str(reference)), build)
+
+
+def compare_previews(cache, reference, variants):
+    """One row per preset of a preview_effect reply: mean SSIM against the reference shots and mean measurement changes."""
+    def own(shot):
+        # The connector reports the paths it was given; read only the server's own preview files.
+        path = Path(shot["path"])
+        if path.parent != cache or not PREVIEW_NAME.fullmatch(path.name):
+            raise ToolError(f"Unexpected preview path {path}")
+        return path if shot.get("exists") else None
+    references = [own(shot) for shot in reference]
+    rows = []
+    for variant in variants:
+        pairs = [(base, own(shot)) for base, shot in zip(references, variant["shots"])]
+        measured = [still_difference(cache, base, path) for base, path in pairs if base is not None and path is not None]
+        if not measured:
+            rows.append({"preset": variant["preset"], "compared_times": 0})
+            continue
+        mean = lambda key: round(sum(item[key] for item in measured) / len(measured), 4 if key == "ssim" else 2)
+        ssim = mean("ssim")
+        rows.append({"preset": variant["preset"], "compared_times": len(measured), "ssim": ssim, "strength": round(1 - ssim, 4),
+                     "identical": ssim >= 0.9995, **{key: mean(key) for key in ("luma_mean_change", "saturation_percent_change", "sharpness_change")}})
+    return {"rows": rows, "notes": "strength is 1 - SSIM against the frames without the effect (0 = no visible change). identical means "
+                                   "the preset changed nothing visible at these times, or the snapshot did not show the effect."}
 
 
 def is_link(metadata):
@@ -367,13 +962,14 @@ def is_link(metadata):
     return not tag or bool(tag & NAME_SURROGATE)  # an unknown tag is treated as a link, the safe side
 
 
-def list_media(directory, recursive=False):
-    """Media files under a directory without following links. Reports every cap and every skip reason."""
+def list_media(directory, recursive=False, projects=False):
+    """Media files (or .veg projects) under a directory without following links. Reports every cap and every skip reason."""
     from .schemas import absolute_path
     try:
         from .schemas import MEDIA_EXTENSIONS
     except ImportError:
         from .bridge import MEDIA_EXTENSIONS
+    extensions = frozenset((".veg",)) if projects else MEDIA_EXTENSIONS  # a VEGAS backup is *.veg.bak: suffix .bak
     root = absolute_path(directory, directory=True)
     if is_link(os.lstat(root)):
         raise ToolError("Media directory cannot be a symbolic link or junction")
@@ -399,7 +995,7 @@ def list_media(directory, recursive=False):
                         elif entry.is_dir(follow_symlinks=False):
                             if recursive:
                                 pending.append(Path(entry.path))
-                        elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in MEDIA_EXTENSIONS:
+                        elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in extensions:
                             if len(media) >= MAX_LISTED_MEDIA:
                                 truncated = "media"  # a further media file exists beyond the cap
                                 break
@@ -415,6 +1011,9 @@ def list_media(directory, recursive=False):
 
 
 def call(cache, name, arguments):
+    if name == "cutbridge_frame_sheet":
+        return frame_sheet(cache, [{**item, "path": Path(item["path"])} for item in arguments["items"]],
+                           **{key: value for key, value in arguments.items() if key != "items"})
     path = Path(arguments["path"])
     options = {key: value for key, value in arguments.items() if key != "path"}
     if name == "cutbridge_media_info":
@@ -425,4 +1024,18 @@ def call(cache, name, arguments):
         return contact_sheet(path, cache, **options)
     if name == "cutbridge_check_render":
         return render_check(path, cache, **options)
+    if name == "cutbridge_frame_stats":
+        return frame_stats(path, cache, **options)
+    if name == "cutbridge_loudness":
+        return loudness(path, cache, **options)
+    if name == "cutbridge_master_audio":
+        return master_audio(path, cache, Path(options.pop("output")), **options)
+    if name == "cutbridge_detect":
+        return detect(path, cache, **options)
+    if name == "cutbridge_transcribe":
+        return transcribe(path, cache, **options)
+    if name == "cutbridge_beat_grid":
+        return beat_grid(path, cache, **options)
+    if name == "cutbridge_compare":
+        return compare(path, cache, reference=Path(options.pop("reference")), **options)
     return audio_levels(path, cache, **options)

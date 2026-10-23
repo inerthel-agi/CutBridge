@@ -24,6 +24,14 @@ exists but was not executed. Re-check after a VEGAS update.
 - A 16:9 clip in a 1080x1920 project is fitted with bars by default, not
   stretched or filled. A 9:16 crop rectangle matched an FFmpeg reference
   (SSIM 0.978). Live.
+- `VideoTrack.TrackMotion` works only while an undo block is open. VEGAS runs
+  every script inside one (`ScriptHost.RunScript` opens an `UndoBlock` after
+  `OnEnterScript`), so scripts never see the problem; an extension's panel
+  timer is outside one, and `ITrackCOM.TrackMotionInitialize` throws
+  E_UNEXPECTED ("Catastrophic failure"). The same read 1.5 s after a script
+  ended failed plainly and succeeded inside a cancelled `UndoBlock`. The
+  connector reads track motion inside its write guard, or inside a cancelled
+  block. Probe (`work/Probe-Phase5c.cs`).
 
 ## Speed
 
@@ -31,8 +39,8 @@ exists but was not executed. Re-check after a VEGAS update.
   in event time: the source position is the offset multiplied by the rate.
   Keeping the offset unchanged at rate 0.5 rendered the wrong source second;
   CutBridge rewrites the offset as source / rate and reports source seconds.
-  Live (`vegas_set_event_speed`). Audio pitch when the rate changes: not
-  measured.
+  Live (`vegas_set_event_speed`). Audio pitch when the rate changes: kept
+  (live check 11 in verification.md: a 660 Hz tone stayed 660 Hz at rate 0.5).
 
 ## Overlays with alpha
 
@@ -50,9 +58,22 @@ exists but was not executed. Re-check after a VEGAS update.
 
 - A region render is addressed in project seconds. Check each render with
   `cutbridge_check_render` (black frames, duration, loudness, decode errors).
-- Text generators (Titles & Text OFX) and subtitles are not exposed.
-  Composite modes are read only. Effect presets and chroma keying were not
-  exercised.
+- A render can report Complete with an empty file: MAGIX HEVC 1920x1080-23.976p
+  wrote 0 bytes in 1 s (2026-10-22). The connector treats an empty output as a
+  failure. Templates may also write side files named after the output
+  (XAVC S: `<name>M01.xml`); the connector renames or removes them with it.
+- Generated media (Titles & Text, Solid Color) report a 1000 fps video stream;
+  the render frame-rate warning ignores them.
+- Composite mode multiply on a track: where that track has no event, everything
+  below goes black. Fill the gaps with white solids (multiply by white changes
+  nothing). Footage inside giant text: a Titles event with a black opaque
+  Background on a multiply track above the footage.
+- Two Titles events overlapping on one track crossfade, so one can vanish:
+  give simultaneous texts their own tracks. Titles `Location` is the text
+  centre; Cascadia Mono is about 3.17 px wide per size unit and glyph at 1920.
+- `vegas_snapshot` returned once, on a fresh project with 60 fps HEVC and
+  2560x1440 sources at 23.976, the frames of the previous batch and one Failed
+  shot; the retry was right. Re-take a snapshot that does not match the plan.
 
 ## Not verified
 

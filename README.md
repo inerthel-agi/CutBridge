@@ -101,7 +101,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | Variable or flag | Type | Default | Effect |
 |---|---|---|---|
 | `CUTBRIDGE_HOME` | Path | Project `work/bridge` | Shared mailbox. Use the same value for the agent and VEGAS, on a local disk outside AppData. |
-| `CUTBRIDGE_OUTPUT_ROOT` | Path | None | Confines every output path (render, save, download, frames), even with `overwrite=true`. |
+| `CUTBRIDGE_OUTPUT_ROOT` | Path | None | Confines every output path (render, save, download), even with `overwrite=true`. Frames and contact sheets are then generated in its `cutbridge-media-cache` folder. The mailbox (`CUTBRIDGE_HOME`) is not moved. |
 | `CUTBRIDGE_UNC_HOSTS` | Names, comma-separated | None | Network file servers allowed in paths. Other UNC and `\\?\` paths are refused. |
 | `CUTBRIDGE_VEGAS_APP` | Path | None | VEGAS application folder used by the scripts. |
 | `--home` | Path | `CUTBRIDGE_HOME` or default | Override the server mailbox. VEGAS must use that same path. |
@@ -127,13 +127,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 - Supports timing, cuts, audio gain and envelopes, fades, speed, pan/crop
   keyframes, video effects with parameters and keyframes, transitions, video
   dimensions/frame rate, save, render, render cancellation and render checks.
-  VEGAS text generators and subtitles are not exposed. No automatic highlight
-  recognition or speech transcription.
+  Burned-in subtitles (`vegas_add_subtitles`, from cues or an `.srt`) and
+  transcription (`cutbridge_transcribe`, FFmpeg's `whisper` filter) need a
+  ggml whisper model file that you supply; transcripts are machine output to
+  proofread. Neither is checked inside VEGAS yet. No automatic highlight
+  recognition.
 - Render cancellation (`vegas_cancel_render`) presses Cancel in the VEGAS
   render dialog during render progress; see `docs/verification.md`.
-- A render with `overwrite=true` that is cancelled or fails can leave the old
-  file truncated. Template choice decides CPU or GPU encoding: `(NVENC)`
-  templates use an NVIDIA GPU.
+- A render is written to a temporary `<name>.cutbridge-<job>.partial.<ext>`
+  file beside the output and moved onto the output path only when VEGAS reports
+  it complete. A cancelled or failed render deletes only that temporary file,
+  so an existing output stays untouched. Without `overwrite=true`, a file that
+  appears at the output path during the render is not replaced either: the job
+  fails and keeps the finished render under its temporary name. A connector
+  crash during a render can leave the temporary file until the next start.
+- Template choice decides CPU or GPU encoding: `(NVENC)` templates use an
+  NVIDIA GPU.
 - A region render that starts inside a shot sometimes comes out black after
   effects are added (cause unknown). Check renders with `cutbridge_check_render`.
 - Stock discovery uses the agent's own search tools. CutBridge downloads direct

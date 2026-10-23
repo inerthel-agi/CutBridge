@@ -4,11 +4,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 from cutbridge import media
-from cutbridge.bridge import Bridge
+from cutbridge.bridge import Bridge, write_json
 from cutbridge.schemas import ToolError, validate_tool
 
 FFMPEG = shutil.which("ffmpeg")
@@ -119,6 +120,71 @@ class MediaTests(unittest.TestCase):
         self.assertTrue(check["has_audio"])
         self.assertLess(check["integrated_lufs"], -5)
         self.assertLess(check["true_peak_dbfs"], 1)
+
+    # CB-06: the real FFmpeg builders, started together on an empty cache.
+    def test_concurrent_identical_frames_both_succeed_with_a_complete_image(self):
+        cache = Path(self.temp.name) / "concurrent-cache"
+        start = threading.Barrier(2)
+        results, errors = [], []
+
+        def client():
+            start.wait(10)
+            try:
+                results.append(media.frame(self.video, cache, 2.0, width=160))
+            except Exception as error:  # reported below
+                errors.append(error)
+
+        threads = [threading.Thread(target=client) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+        self.assertEqual(errors, [])
+        self.assertEqual(len({result["path"] for result in results}), 1)
+        reference = media.frame(self.video, Path(self.temp.name) / "reference-cache", 2.0, width=160)
+        self.assertEqual(Path(results[0]["path"]).read_bytes(), Path(reference["path"]).read_bytes(), "a complete image")
+        self.assertEqual([path.name for path in cache.iterdir() if path.name.startswith(".")], [], "no staging file left")
+
+    # CB-07: generated frames and sheets stay inside CUTBRIDGE_OUTPUT_ROOT, cold and cached; unset keeps the old place.
+    def test_generated_images_follow_the_output_root(self):
+        root = Path(self.temp.name) / "allowed-output"
+        root.mkdir(exist_ok=True)
+        for name, arguments in (("cutbridge_extract_frame", {"time": 1.5, "width": 120}),
+                                ("cutbridge_contact_sheet", {"count": 2, "columns": 2, "tile_width": 80})):
+            with self.subTest(name=name), patch.dict(os.environ, {"CUTBRIDGE_OUTPUT_ROOT": str(root)}):
+                cold, warm = self.call(name, **arguments), self.call(name, **arguments)
+                self.assertEqual((cold["cached"], warm["cached"]), (False, True))
+                for result in (cold, warm):
+                    self.assertTrue(Path(result["path"]).is_file())
+                    self.assertTrue(Path(result["path"]).is_relative_to(root), result["path"])
+        os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+        default = self.call("cutbridge_extract_frame", time=1.5, width=120)
+        self.assertEqual(Path(default["path"]).parent, self.bridge.home.parent / "media-cache")
+
+    def test_output_root_that_is_missing_or_redirected_is_refused(self):
+        base = Path(self.temp.name)
+        with patch.dict(os.environ, {"CUTBRIDGE_OUTPUT_ROOT": str(base / "no-such-root")}):
+            with self.assertRaises(ToolError):
+                self.call("cutbridge_extract_frame", time=1.0, width=100)
+            # The format check before import needs the cache too: refused, never silently skipped.
+            with self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+                self.bridge.call("vegas_add_clips", {"clips": [{"path": str(self.video), "start": 0, "duration": 1}]})
+        self.assertEqual(list((self.bridge.home / "requests").glob("*.json")), [], "nothing was queued")
+        self.assertFalse((base / "no-such-root").exists(), "a missing root is never created")
+        root, outside = base / "redirected-root", base / "outside"
+        root.mkdir(exist_ok=True)
+        outside.mkdir(exist_ok=True)
+        link = root / "cutbridge-media-cache"
+        try:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+            else:
+                os.symlink(outside, link)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("cannot create a link or junction here")
+        with patch.dict(os.environ, {"CUTBRIDGE_OUTPUT_ROOT": str(root)}), self.assertRaises(ToolError):
+            self.call("cutbridge_extract_frame", time=1.0, width=100)
+        self.assertEqual(list(outside.iterdir()), [], "nothing was written through the link")
 
     def test_corrupt_cache_entry_is_rebuilt(self):
         self.call("cutbridge_media_info")
@@ -358,6 +424,17 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(foreign.is_file() and lookalike.is_file() and (folder / "inner.txt").is_file())
         self.assertFalse((self.cache / ("a" * 24 + ".jpg")).exists())
 
+    def test_old_vegas_snapshots_and_previews_are_pruned_too(self):
+        snapshot, preview = self.cache / "snapshot-0123456789ab-00.png", self.cache / "preview-0123456789ab-03.png"
+        mine = self.cache / "snapshot-final.png"
+        for path in (snapshot, preview, mine):
+            path.write_bytes(b"x" * 1000)
+            os.utime(path, (1000, 1000))
+        with patch.object(media, "CACHE_LIMIT", 1500):
+            self.entry("a")
+        self.assertFalse(snapshot.exists() or preview.exists())
+        self.assertTrue(mine.exists(), "not a name the server chose")
+
     def test_vanishing_file_during_pruning_is_not_fatal(self):
         self.entry("a")
         real = os.unlink
@@ -383,6 +460,94 @@ class CacheTests(unittest.TestCase):
             self.entry("c")
         self.assertTrue((self.cache / ("a" * 24 + ".jpg")).is_file())
         self.assertFalse((self.cache / ("b" * 24 + ".jpg")).exists())
+
+    # CB-06: two clients (threads here; nothing in _cached is process-local) build the same uncached entry. Both finish
+    # their image, then both publish metadata together: the interleaving that made one of them fail.
+    def test_two_clients_building_the_same_entry_both_succeed(self):
+        key = "d" * 24
+        built, published = threading.Barrier(2), threading.Barrier(2)
+        real_replace = os.replace
+        order, first_done = [], threading.Event()
+
+        def build(base):
+            image = base.with_suffix(".jpg")
+            image.write_bytes(b"complete image")
+            built.wait(10)
+            return {"kind": "image", "path": str(image)}
+
+        def replace_together(source, target):
+            if Path(target).suffix != ".json":
+                return real_replace(source, target)
+            published.wait(10)  # both metadata files are written; the second rename starts after the first one ends
+            order.append(source)
+            if len(order) == 1:
+                try:
+                    return real_replace(source, target)
+                finally:
+                    first_done.set()
+            first_done.wait(10)
+            return real_replace(source, target)
+
+        results, errors = [], []
+
+        def client():
+            try:
+                results.append(media._cached(self.cache, key, build))
+            except Exception as error:  # reported below
+                errors.append(error)
+
+        with patch.object(media.os, "replace", replace_together):
+            threads = [threading.Thread(target=client) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+        self.assertEqual(errors, [])
+        self.assertEqual([result["path"] for result in results], [str(self.cache / f"{key}.jpg")] * 2)
+        self.assertEqual((self.cache / f"{key}.jpg").read_bytes(), b"complete image")
+        self.assertEqual(sorted(path.name for path in self.cache.iterdir()), [f"{key}.jpg", f"{key}.json"], "no staging file left")
+        self.assertTrue(media._cached(self.cache, key, build)["cached"])
+
+    def test_a_reader_never_sees_a_partial_image_or_its_metadata(self):
+        key = "e" * 24
+        seen = {}
+
+        def build(base):
+            image = base.with_suffix(".png")
+            with open(image, "wb") as handle:
+                handle.write(b"first half")
+                handle.flush()
+                seen["image"] = (self.cache / f"{key}.png").exists()
+                seen["metadata"] = (self.cache / f"{key}.json").exists()
+                handle.write(b" second half")
+            return {"kind": "image", "path": str(image)}
+
+        result = media._cached(self.cache, key, build)
+        self.assertEqual(seen, {"image": False, "metadata": False}, "nothing is published while the image is written")
+        self.assertEqual(Path(result["path"]).read_bytes(), b"first half second half")
+        self.assertEqual(result["bytes"], len(b"first half second half"))
+
+    def test_staging_images_left_by_a_crash_are_pruned_after_an_hour(self):
+        old = self.cache / f".{'1' * 24}-{'2' * 32}.jpg"
+        fresh = self.cache / f".{'3' * 24}-{'4' * 32}.png"
+        lookalike = self.cache / ".notes-old.jpg"
+        for path in (old, fresh, lookalike):
+            path.write_bytes(b"x")
+        os.utime(old, (1000, 1000))
+        os.utime(lookalike, (1000, 1000))
+        self.entry("a")
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists(), "a builder may still be writing it")
+        self.assertTrue(lookalike.exists(), "not a CutBridge staging name")
+
+    def test_a_failed_build_leaves_no_staging_file(self):
+        def build(base):
+            base.with_suffix(".jpg").write_bytes(b"partial")
+            raise ToolError("No frame was decoded at that time")
+
+        with self.assertRaises(ToolError):
+            media._cached(self.cache, "f" * 24, build)
+        self.assertEqual(list(self.cache.iterdir()), [])
 
 
 class ToolLookupTests(unittest.TestCase):
@@ -470,6 +635,16 @@ class ListMediaTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             media.list_media(str(link))
 
+    def test_projects_flag_lists_only_veg_files(self):
+        for name in ("a.veg", "B.VEG", "a.veg.bak", "clip.mp4", "notes.txt"):
+            (self.folder / name).touch()
+        (self.folder / "sub").mkdir()
+        (self.folder / "sub" / "c.veg").touch()
+        names = lambda result: sorted((Path(item["path"]).name for item in result["media"]), key=str.casefold)
+        self.assertEqual(names(media.list_media(str(self.folder), projects=True)), ["a.veg", "B.VEG"])
+        self.assertEqual(names(media.list_media(str(self.folder), recursive=True, projects=True)), ["a.veg", "B.VEG", "c.veg"])
+        self.assertEqual(names(media.list_media(str(self.folder))), ["clip.mp4"])
+
     def test_every_skip_has_a_reason(self):
         self.fill(2)
         with patch.object(media.os, "scandir", side_effect=PermissionError):
@@ -496,6 +671,219 @@ class WindowTests(unittest.TestCase):
             long_meta = {"duration": 100000.0, "streams": [{"type": "audio"}]}
             with patch.object(media, "info", return_value=long_meta), self.assertRaisesRegex(ToolError, "windows"):
                 media.audio_levels(source, Path(folder) / "cache")
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class AnalysisToolTests(unittest.TestCase):
+    """frame_sheet, detect, beat_grid and compare on generated media whose cuts, silences and tempo are known."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        base = Path(cls.temp.name)
+        cls.pattern = base / "pattern.mp4"  # moving test pattern: every frame differs
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=4", "-c:v", "mpeg4", "-q:v", "2", str(cls.pattern))
+        cls.square = base / "square.mp4"  # 4:3 at 25 fps
+        ffmpeg("-f", "lavfi", "-i", "testsrc=s=240x180:r=25:d=3", "-c:v", "mpeg4", "-q:v", "2", str(cls.square))
+        # Cuts at 2 s (pattern to red) and 4 s (red to two blue frames, then red again).
+        cls.cuts = base / "cuts.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=2",
+               "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=30:d=1", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=1",
+               "-filter_complex", "[2]trim=end_frame=2,setpts=PTS-STARTPTS[flash];[0][1][flash][3]concat=n=4:v=1[v]", "-map", "[v]",
+               "-c:v", "mpeg4", "-q:v", "2", str(cls.cuts))
+        cls.gray = base / "gray.mp4"
+        ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=2", "-c:v", "mpeg4", "-q:v", "2", str(cls.gray))
+        cls.pauses = base / "pauses.wav"  # tone, silence from 1 s to 2.5 s, tone
+        ffmpeg("-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*(lt(t,1)+gte(t,2.5))':s=48000:d=4", str(cls.pauses))
+        # 128 BPM: decaying 60 Hz kicks from 0.25 s, with noise hi-hats between them.
+        beat = 60 / 128
+        cls.kicks = base / "kicks.wav"
+        ffmpeg("-f", "lavfi", "-i", f"aevalsrc='0.8*sin(2*PI*60*t)*exp(-40*mod(t-0.25+{beat}*100,{beat}))*gte(t,0.25)"
+               f"+0.1*random(0)*exp(-200*mod(t-0.25+{beat}*100.5,{beat}))':s=44100:d=40:c=stereo", str(cls.kicks))
+        cls.bridge = Bridge(base / "bridge")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_frame_sheet_lines_up_files_of_any_size(self):
+        sheet = self.bridge.call("cutbridge_frame_sheet", {"columns": 2, "items": [
+            {"path": str(self.pattern), "time": 1}, {"path": str(self.square), "time": 2, "label": "it's 50% : a\\b"},
+            {"path": str(self.pattern), "time": 3, "crop": {"x": 0.5, "y": 0, "width": 0.5, "height": 0.5}}]})
+        self.assertEqual((sheet["width"], sheet["height"]), (640, 360))  # two 16:9 cells of 320 per row, two rows
+        self.assertEqual([tile["observed_time"] for tile in sheet["tiles"]], [1.0, 2.0, 3.0])
+        self.assertTrue(Path(sheet["path"]).is_file())
+        with self.assertRaisesRegex(ToolError, "not before the end"):
+            self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.square), "time": 5}]})
+
+    def test_detect_finds_cuts_flash_frames_and_silences(self):
+        scenes = self.bridge.call("cutbridge_detect", {"path": str(self.cuts), "kind": "scenes"})
+        times = [change["time"] for change in scenes["changes"]]
+        self.assertEqual(len(times), 3, scenes["changes"])
+        for found, expected in zip(times, (2.0, 4.0, 4.067)):
+            self.assertAlmostEqual(found, expected, delta=0.04)
+        self.assertEqual(len(scenes["short_shots"]), 1)
+        self.assertLessEqual(scenes["short_shots"][0]["frames"], 2)
+        later = self.bridge.call("cutbridge_detect", {"path": str(self.cuts), "kind": "scenes", "start": 3})
+        self.assertAlmostEqual(later["changes"][0]["time"], 4.0, delta=0.04)  # times stay absolute with start
+        silences = self.bridge.call("cutbridge_detect", {"path": str(self.pauses), "kind": "silence"})["silences"]
+        self.assertEqual(len(silences), 1)
+        self.assertAlmostEqual(silences[0]["start"], 1.0, delta=0.02)
+        self.assertAlmostEqual(silences[0]["end"], 2.5, delta=0.02)
+
+    def test_beat_grid_finds_tempo_phase_and_snaps_times(self):
+        grid = self.bridge.call("cutbridge_beat_grid", {"path": str(self.kicks), "snap": [10.0]})
+        self.assertAlmostEqual(grid["bpm"], 128, delta=0.05)
+        self.assertAlmostEqual(grid["first_beat"], 0.25, delta=0.01)
+        self.assertGreater(grid["score"], 5 * grid["baseline"])
+        self.assertLess(grid["alternatives"]["double"], grid["score"])  # the hi-hats between beats are weaker
+        self.assertEqual(grid["snapped"][0]["beat_index"], 21)
+        self.assertAlmostEqual(grid["snapped"][0]["offset"], 10.0 - (grid["first_beat"] + 21 * grid["beat_seconds"]), delta=0.002)
+        with self.assertRaisesRegex(ToolError, "at least 10 s"):
+            self.bridge.call("cutbridge_beat_grid", {"path": str(self.kicks), "start": 35})
+
+    def test_compare_finds_the_matching_frame_and_flags_static_shots(self):
+        moving = self.bridge.call("cutbridge_compare", {"path": str(self.pattern), "time": 1.4, "reference": str(self.pattern),
+                                                         "reference_time": 1.5, "search": 0.3})
+        self.assertAlmostEqual(moving["best_time"], 1.5, delta=0.001)
+        self.assertAlmostEqual(moving["offset"], 0.1, delta=0.001)
+        self.assertFalse(moving["weak"])
+        static = self.bridge.call("cutbridge_compare", {"path": str(self.gray), "time": 1, "reference": str(self.gray), "reference_time": 0.5})
+        self.assertTrue(static["weak"])  # every frame matches equally
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class QualityToolTests(unittest.TestCase):
+    """frame_stats, loudness and master_audio on generated clips whose levels are known."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        base = Path(cls.temp.name)
+        # Luma steps by 25 every second (0 = black, 225 = white after the TV-to-full-range conversion).
+        cls.steps = base / "steps.mp4"
+        ffmpeg("-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=10,geq=lum='25*floor(T)':cb=128:cr=128,format=yuv420p",
+               "-f", "lavfi", "-i", "sine=f=440:r=48000:d=10", "-af", "volume='if(lt(t,3),0.5,0)':eval=frame",
+               "-c:v", "mpeg4", "-q:v", "2", "-g", "30", "-c:a", "aac", "-shortest", str(cls.steps))
+        cls.pattern = base / "pattern.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-c:v", "mpeg4", "-q:v", "2", str(cls.pattern))
+        # A 1 kHz tone at half scale in one channel reads -9.03 LUFS (BS.1770) with a -6.02 dBFS peak.
+        cls.tone = base / "tone.wav"  # lossless: AAC would add about 0.8 dB to the true peak
+        ffmpeg("-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*1000*t):s=48000:d=4", "-c:a", "pcm_s16le", str(cls.tone))
+        # Quiet sound with 10 ms bursts near full scale: reaching -14 LUFS forces the limiter to work.
+        cls.quiet = base / "quiet.mp4"
+        ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=160x90:r=30:d=6", "-f", "lavfi",
+               "-i", "aevalsrc='0.03*sin(2*PI*440*t)+if(lt(mod(t,1),0.01),0.9*sin(2*PI*3000*t),0)':s=48000:d=6",
+               "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-b:a", "192k", "-shortest", str(cls.quiet))
+        cls.bridge = Bridge(base / "bridge")
+        cls.base = base
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_check_render_compares_loudness_cuts_and_frames_with_expectations(self):
+        cut = self.base / "cut.mp4"  # one hard cut at 2 s, from the test pattern to flat red (full-range luma 54)
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2", "-f", "lavfi", "-i", "color=c=red:s=320x180:r=30:d=2",
+               "-filter_complex", "[0][1]concat=n=2:v=1[v]", "-map", "[v]", "-c:v", "mpeg4", "-q:v", "2", str(cut))
+        passed = self.bridge.call("cutbridge_check_render", {"path": str(cut), "expect": {"cuts": [2.0], "frames": [{"time": 3, "min_luma": 40, "max_luma": 70}]}})
+        self.assertTrue(passed["ok"], passed["problems"])
+        self.assertAlmostEqual(passed["cuts"][0]["found"]["time"], 2.0, delta=0.04)
+        failed = self.bridge.call("cutbridge_check_render", {"path": str(cut), "expect": {"cuts": [1.0], "frames": [{"time": 3, "max_luma": 30}],
+                                                                                         "lufs_min": -20}})
+        self.assertFalse(failed["ok"])
+        self.assertIsNone(failed["cuts"][0]["found"])
+        self.assertEqual(len(failed["problems"]), 3, failed["problems"])  # missing cut, too bright, no audio to meet lufs_min
+        loud = self.bridge.call("cutbridge_check_render", {"path": str(self.tone), "expect": {"lufs_min": -10, "lufs_max": -8, "true_peak_max": -7}})
+        self.assertEqual(loud["problems"], [f"true peak is {loud['true_peak_dbfs']} dBFS, above -7"])  # -9.03 LUFS, peak about -6
+
+    def test_preview_comparison_rates_each_preset_against_the_reference(self):
+        cache = self.bridge.media_cache()
+        cache.mkdir(parents=True, exist_ok=True)
+        def still(name, source):
+            ffmpeg("-f", "lavfi", "-i", source, "-frames:v", "1", str(cache / name))
+            return {"time": 1, "path": str(cache / name), "exists": True}
+        reference = [still("preview-0123456789ab-00.png", "testsrc2=s=320x180:r=1")]
+        same = still("preview-0123456789ab-01.png", "testsrc2=s=320x180:r=1")
+        bright = still("preview-0123456789ab-02.png", "testsrc2=s=320x180:r=1,eq=brightness=0.3")
+        job = "a" * 32
+        (self.bridge.home / "responses").mkdir(parents=True, exist_ok=True)
+        write_json(self.bridge.home / "responses" / f"{job}.json", {"id": job, "state": "completed", "result": {
+            "plugin": "Brightness and Contrast", "reference": reference,
+            "variants": [{"preset": "Default", "shots": [same]}, {"preset": "Bright", "shots": [bright]}]}})
+        rows = self.bridge.job_status(job)["result"]["comparison"]["rows"]
+        self.assertTrue(rows[0]["identical"])
+        self.assertFalse(rows[1]["identical"])
+        self.assertGreater(rows[1]["strength"], 0.05)
+        self.assertGreater(rows[1]["luma_mean_change"], 30)
+        outside = dict(bright, path=str(self.base / "preview-0123456789ab-03.png"))
+        write_json(self.bridge.home / "responses" / f"{job}.json", {"id": job, "state": "completed", "result": {
+            "plugin": "x", "reference": reference, "variants": [{"preset": None, "shots": [outside]}]}})
+        self.assertIn("Unexpected preview path", self.bridge.job_status(job)["result"]["comparison_error"])
+
+    def test_frame_stats_measures_known_levels(self):
+        stats = self.bridge.call("cutbridge_frame_stats", {"path": str(self.steps), "times": [0.5, 4.5, 9.5]})
+        black, middle, white = stats["frames"]
+        self.assertGreater(black["black_percent"], 99)
+        self.assertAlmostEqual(middle["luma_mean"], 98, delta=6)  # Y 100 in TV range is about 98 in full-range RGB
+        self.assertLess(middle["luma_spread"], 4)
+        self.assertGreater(white["white_percent"], 90)
+        for frame in stats["frames"]:
+            self.assertLess(frame["saturation_percent"], 3)
+            self.assertLess(frame["sharpness"], 2)
+            self.assertAlmostEqual(frame["observed_time"], frame["requested_time"], delta=0.04)
+
+    def test_frame_stats_sees_detail_colour_and_crop(self):
+        flat = self.bridge.call("cutbridge_frame_stats", {"path": str(self.steps), "times": [4.5]})["frames"][0]
+        busy = self.bridge.call("cutbridge_frame_stats", {"path": str(self.pattern), "times": [1.0]})["frames"][0]
+        self.assertGreater(busy["sharpness"], 5 * max(1.0, flat["sharpness"]))
+        self.assertGreater(busy["saturation_percent"], 20)
+        whole = self.bridge.call("cutbridge_frame_stats", {"path": str(self.pattern), "times": [1.0],
+                                                           "crop": {"x": 0, "y": 0, "width": 1, "height": 1}})["frames"][0]
+        corner = self.bridge.call("cutbridge_frame_stats", {"path": str(self.pattern), "times": [1.0],
+                                                            "crop": {"x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5}})["frames"][0]
+        self.assertAlmostEqual(whole["luma_mean"], busy["luma_mean"], delta=0.5)
+        self.assertNotAlmostEqual(corner["luma_mean"], busy["luma_mean"], delta=1)
+
+    def test_frame_stats_refusals(self):
+        with self.assertRaisesRegex(ToolError, "before the end"):
+            self.bridge.call("cutbridge_frame_stats", {"path": str(self.steps), "times": [12.0]})
+        with self.assertRaisesRegex(ToolError, "inside the frame"):
+            validate_tool("cutbridge_frame_stats", {"path": str(self.steps), "times": [1.0],
+                                                    "crop": {"x": 0.6, "y": 0, "width": 0.5, "height": 1}})
+        with self.assertRaises(ToolError):
+            validate_tool("cutbridge_frame_stats", {"path": str(self.steps), "times": [1.0] * 65})
+
+    def test_loudness_of_a_known_tone(self):
+        result = self.bridge.call("cutbridge_loudness", {"path": str(self.tone)})["ranges"][0]
+        self.assertAlmostEqual(result["integrated_lufs"], -9.0, delta=0.6)
+        self.assertAlmostEqual(result["true_peak_dbfs"], -6.0, delta=0.6)
+
+    def test_loudness_per_range_reports_silence_as_null(self):
+        sound, silence = self.bridge.call("cutbridge_loudness", {"path": str(self.steps),
+                                                                 "ranges": [{"start": 0, "end": 3}, {"start": 4, "end": 9}]})["ranges"]
+        self.assertIsNotNone(sound["integrated_lufs"])
+        self.assertIsNone(silence["integrated_lufs"])
+
+    def test_master_audio_meets_target_and_ceiling_and_copies_video(self):
+        before = self.quiet.stat()
+        output = self.base / "quiet-master.mp4"
+        result = self.bridge.call("cutbridge_master_audio", {"path": str(self.quiet), "output": str(output)})
+        self.assertTrue(result["ok"], result)
+        self.assertAlmostEqual(result["result"]["integrated_lufs"], -14, delta=0.5)
+        self.assertLessEqual(result["result"]["true_peak_dbfs"], -1)
+        self.assertEqual((self.quiet.stat().st_size, self.quiet.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        meta = self.bridge.call("cutbridge_media_info", {"path": str(output)})
+        self.assertEqual(next(s["codec"] for s in meta["streams"] if s["type"] == "video"), "mpeg4")
+        self.assertEqual([p.name for p in self.base.glob("*cutbridge-master*")], [])  # no staging file left
+        with self.assertRaisesRegex(ToolError, "file exists"):
+            self.bridge.call("cutbridge_master_audio", {"path": str(self.quiet), "output": str(output)})
+
+    def test_master_audio_refusals(self):
+        with self.assertRaisesRegex(ToolError, "must differ"):
+            validate_tool("cutbridge_master_audio", {"path": str(self.quiet), "output": str(self.quiet), "overwrite": True})
+        with self.assertRaisesRegex(ToolError, "AAC"):
+            validate_tool("cutbridge_master_audio", {"path": str(self.quiet), "output": str(self.base / "out.wav")})
 
 
 if __name__ == "__main__":

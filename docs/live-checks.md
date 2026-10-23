@@ -64,6 +64,45 @@ Re-run these five first; each failed or was not verified on 2026-10-05.
 | Render receipt | Render a region of a project that has a 60 fps clip outside it, with an NVENC and with a CPU template. | No 60 fps warning; `elapsed_seconds` and `realtime_factor` present; the CPU template carries the "probably encodes on the CPU" note. |
 | Keyboard | Tab, Shift+Tab, Space, Enter in the CutBridge window. | Focus moves hero, agent list, Raw, Warnings and errors, Open folder. The log shows "Keyboard: the window receives key presses". |
 
+## Re-check session (after the 2026-10-12 corrections)
+
+These corrections passed offline tests only. Run them on a disposable empty
+project with the rebuilt connector.
+
+| Check | How | Expected |
+|---|---|---|
+| Output created during a render (CB-01) | Start a long render with `overwrite=false` to a new name; while it runs, create a small file at that output path. | The job fails; the small file is unchanged; the finished render is kept at the `.partial` path named in the error. With `overwrite=true`, `replaced_existing` is `true` only when a file was replaced. |
+| Normal undo (CB-03) | `add_clips`, then `edit_event` (J1), `get_project`, `undo_last(J1)`. | `restored: null` with `expected_revision`; the next `get_project` shows that revision. A repeated `undo_last(J1)` is refused. Repeat with the Video FX window of the event open: no freeze. |
+| Manual edit after a job (CB-03) | J1 = `add_effect`; in VEGAS, change a parameter of that effect, then the preset, then an event name; after each change call `undo_last(J1)`. | Refused each time; the manual change survives. Record which edits produced the "VEGAS reported a project change" log line. |
+| Deferred undo (CB-03) | Repeat the REL-11 sequence (failed mutation, then `undo_last`). | `undo_last(J1)` accepted (`restored: null`), the next `get_project` shows the revision before J1; a repeat is refused, never a second entry undone. |
+| Cancel with the timer active and starved (CB-04) | Cancel a long render twice: once with the CutBridge window visible, once while VEGAS keeps its UI busy (for example a heavy preview). | The render stops both times. The log shows the path (Tick or handler thread), the press or a bounded "nothing confirmed" line, and no VEGAS freeze. Heartbeats continue during the render. |
+
+## Checks for connector 0.6.0 (project merge, glass window)
+
+Offline tests only so far. Use a disposable empty project and two saved test
+projects A and B (each with a clip, a fade, an event effect and pan/crop).
+
+| Check | How | Expected |
+|---|---|---|
+| Merge two projects | File > New; `merge_project` A, poll; `get_project`; `merge_project` B, poll; `get_project`. Note the SHA-256 of A.veg and B.veg before. | B's events start at A's end on the same typed tracks; every clip is a separate event with its effect, fade and pan/crop; video and audio stay grouped; warnings list what was not copied. |
+| Merge undo and save | One Ctrl+Z in VEGAS; then merge again and `save_project` to a new path; `save_project` onto A.veg and B.veg with `overwrite=true`. | Ctrl+Z removes the whole merge. The new file is written; A.veg and B.veg are refused and their SHA-256 is unchanged. |
+| Merge refusals | `merge_project` on a copy of B whose media file was renamed; on the open project's own file. | Clean refusals, nothing changed, no dialog left open, VEGAS responsive. |
+| Window look | Open the window with Windows "Transparency effects" off, then on; switch on high contrast; turn "Animation effects" off during a render; Tab through the window. | Opaque graphite header, then a blurred (Acrylic) header; the log says which. High contrast uses the system colours. No stripe or arc motion with animations off; the timecode still advances. A blue focus ring on each control. |
+
+## Checks for connector 0.7.0 (subtitles, transcription)
+
+Offline tests only so far. Use a disposable 1920x1080 project with one talking
+clip on video track 0, Keep media open on, and a ggml whisper model file the
+user supplied.
+
+| Check | How | Expected |
+|---|---|---|
+| Transcribe | `cutbridge_transcribe` on the clip with `language: fr`, then with `start` 10. | Cues in file seconds; the second run's times start near 10 s, not 0. A missing model file is refused before FFmpeg runs. |
+| Subtitles on a new top track | `vegas_add_subtitles` with three cues, `style: clean`; `get_project detail`; `vegas_snapshot` at each cue. | One job; a "CutBridge Subtitles" track at index 0, the clip's track moved to 1; white text over the clip in each snapshot. Record whether `position: bottom` (Location y 0.15) drew at the bottom or the top, and the Titles & Text parameter names in the receipt (outline, shadow). |
+| Styles, groups, wrap | `style: bold`, `words_per_cue: 3`, a 70-character cue with the default `max_line_chars`. | Yellow Arial Black; groups of three words one after another; the long cue on two centred lines. |
+| Refusals and undo | `video_track: 0` (the clip's track) with a cue over the clip; then one Ctrl+Z after a successful batch. | Refused, nothing changed; Ctrl+Z removes every subtitle and the track. |
+| Render | Render 10 s and run `cutbridge_check_render`. | Subtitles in the frames, `ok` true, no black interval. |
+
 ## After the session
 
 - Reset VEGAS to File > New; do not leave the test project saved.

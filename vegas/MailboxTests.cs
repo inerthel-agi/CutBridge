@@ -35,6 +35,9 @@ namespace CutBridge.VegasConnector
             string prior = Environment.GetEnvironmentVariable("CUTBRIDGE_HOME");
             string home = Path.Combine(Path.GetTempPath(), "CutBridge-mailbox-tests-" + Guid.NewGuid().ToString("N"));
             Environment.SetEnvironmentVariable("CUTBRIDGE_HOME", home);
+            Assert(Actions.Changes("merge_project") && Actions.Writes("merge_project"), "merge_project is a recorded, guarded mutation");
+            Session merged = new Session(); merged.MergedSources.Add("D:\\Out\\b.veg"); merged.ProjectChanged();
+            Assert(merged.MergedSources.Count == 0, "opening another project forgets the merged sources");
             Bridge first = new Bridge(null, delegate { });
             Bridge second = new Bridge(null, delegate { });
             try
@@ -185,7 +188,135 @@ namespace CutBridge.VegasConnector
 
         private static int Count(string home, string folder) { return Directory.GetFiles(Path.Combine(home, folder), "*.json").Length; }
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CreateWindowEx(uint exStyle, string className, string title, uint style, int x, int y, int width, int height,
+            IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+        [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr window);
+
+        private static IntPtr StaticWindow(string title)
+        {
+            return CreateWindowEx(0, "STATIC", title, 0, 0, 0, 10, 10, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        // CB-04: the render progress fallback reads window text with a bound. On the owner's thread the text is read directly;
+        // a window whose thread does not pump messages (VEGAS busy during a render) cannot hold the calling thread.
+        private static void BoundedWindowMessages()
+        {
+            IntPtr own = StaticWindow("Cancel");
+            Assert(own != IntPtr.Zero && Bridge.WindowText(own, 64) == "Cancel", "window text read directly on the owner thread");
+            DestroyWindow(own);
+            IntPtr stuck = IntPtr.Zero;
+            using (System.Threading.ManualResetEvent created = new System.Threading.ManualResetEvent(false), release = new System.Threading.ManualResetEvent(false))
+            {
+                // An MTA thread waiting on an event does not pump messages.
+                System.Threading.Thread owner = new System.Threading.Thread(delegate() { stuck = StaticWindow("Cancel"); created.Set(); release.WaitOne(15000); });
+                owner.Start();
+                Assert(created.WaitOne(10000) && stuck != IntPtr.Zero, "window created on a thread that stops pumping");
+                System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+                string text = Bridge.WindowText(stuck, 64);
+                watch.Stop();
+                release.Set(); owner.Join(15000);
+                Assert(text == null && watch.ElapsedMilliseconds < 2000, "a window whose thread does not answer is not waited for (" + watch.ElapsedMilliseconds + " ms)");
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
+        // Auto export off (the default): a render is held until the panel answers, and never runs before it.
+        private static void Approval()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "CutBridge-approval-" + NewId());
+            string home = Path.Combine(root, "mailbox"), docs = Path.Combine(root, "docs");
+            Directory.CreateDirectory(home); Directory.CreateDirectory(docs);
+            Bridge bridge = new Bridge(null, delegate { }, home, false, docs);
+            int executed = 0;
+            Dictionary<string, object> card = new Dictionary<string, object> { { "file_name", "clip.mp4" }, { "encoder", "gpu" }, { "requested_start", 2.0 }, { "requested_duration", 10.5 } };
+            Dictionary<string, object> none = new Dictionary<string, object>(), ran = null;
+            bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline) { executed++; ran = p; return new Dictionary<string, object> { { "ok", true } }; };
+            bridge.SummaryReader = delegate(Dictionary<string, object> p) { return card; };
+            try
+            {
+                bridge.Start();
+                Dictionary<string, object> beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert(!bridge.AutoExport && Protocol.String(beat, "export_mode") == "approval" && Protocol.String(beat, "encoder_preference") == "gpu",
+                    "defaults at start: every render waits for approval, GPU preferred");
+                Assert(bridge.Interpolation == 0 && (beat["interpolation"] as string) == "off", "frame interpolation is Off at start");
+                Assert(beat.ContainsKey("close_media_on_focus_loss") && beat["close_media_on_focus_loss"] == null && bridge.CloseMediaOnFocusLoss == null,
+                    "the close-media preference is published, null without VEGAS");
+                Assert(!bridge.KeepMediaAlwaysOpen && beat["keep_media_open"] is bool && !(bool)beat["keep_media_open"], "Keep media open is off until the user turns it on");
+                bridge.KeepMediaAlwaysOpen = true;
+                Assert((bool)Protocol.ReadObject(Path.Combine(home, "settings.json"))["keep_media_open"], "the choice is saved in the mailbox");
+                object[] published = beat["actions"] as object[];
+                Assert(published != null && Array.IndexOf(published, "replace_media") >= 0 && Array.IndexOf(published, "open_project") >= 0
+                    && published.Length == Actions.Supported.Length, "the supported actions are published for the server");
+
+                string held = Submit(home, "render", none, 0, 120);
+                bridge.Tick();
+                Dictionary<string, object> reply = Response(home, held), result = Protocol.Object(reply["result"], "result");
+                Assert(Protocol.String(reply, "state") == "running" && Protocol.Boolean(result, "awaiting_approval", false) && executed == 0 && bridge.AwaitingRender == card,
+                    "render held: running reply says awaiting_approval, nothing executed");
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert(Protocol.String(beat, "state") == "awaiting_approval" && Protocol.Boolean(beat, "busy", false)
+                    && Protocol.String(Protocol.Object(beat["approval"], "approval"), "file_name") == "clip.mp4", "heartbeat shows the waiting render and its card");
+                string queued = Submit(home, "get_project", none, 0, 120);
+                bridge.Tick(); bridge.Tick();
+                Assert(executed == 0 && Count(home, "requests") == 1, "other requests stay queued behind the held render");
+                bridge.Decide(true); bridge.Tick();
+                Assert(Protocol.String(Response(home, held), "state") == "completed" && executed == 1 && bridge.AwaitingRender == null, "approved render runs once");
+                Assert(ran != null && Convert.ToDouble(ran["start"]) == 2.0 && Convert.ToDouble(ran["duration"]) == 10.5, "the approved region is the one shown on the card");
+                bridge.Tick();
+                Assert(Protocol.String(Response(home, queued), "state") == "completed" && executed == 2, "queued request runs after the answer");
+
+                string refused = Submit(home, "render", none, 0, 120);
+                bridge.Tick(); bridge.Decide(false); bridge.Decide(true); bridge.Tick();
+                reply = Response(home, refused);
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(reply, "error").Contains("refused") && executed == 2
+                    && Protocol.String(Protocol.Object(reply["result"], "result"), "approval") == "refused", "refused render fails without running; a later click does not change the answer");
+                JobRecord last = bridge.History[bridge.History.Count - 1];
+                Assert(bridge.DeclinedJobs == 1 && bridge.FailedJobs == 0 && last.Declined == "refused" && !last.Ok, "the panel counts a refused render as declined, not failed");
+
+                string cancelled = Submit(home, "render", none, 0, 120);
+                bridge.Tick();
+                File.WriteAllText(Path.Combine(home, "cancel", cancelled), "");
+                bridge.Tick();
+                reply = Response(home, cancelled);
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(reply, "error").Contains("Cancelled by the agent") && executed == 2
+                    && !File.Exists(Path.Combine(home, "cancel", cancelled)), "agent cancel ends the wait; the signal is cleared");
+                Assert(bridge.DeclinedJobs == 2 && bridge.FailedJobs == 0, "a render cancelled before approval is declined too");
+
+                bridge.SummaryReader = delegate(Dictionary<string, object> p) { throw new ArgumentException("Exact installed renderer/template not found; call list_renderers."); };
+                string invalid = Submit(home, "render", none, 0, 120);
+                bridge.Tick();
+                Assert(Protocol.String(Response(home, invalid), "state") == "failed" && Protocol.String(Response(home, invalid), "error").Contains("list_renderers")
+                    && bridge.AwaitingRender == null && executed == 2, "an invalid render fails at once instead of asking the user");
+                Assert(bridge.FailedJobs == 1 && bridge.DeclinedJobs == 2, "an invalid render is a real failure");
+                bridge.SummaryReader = delegate(Dictionary<string, object> p) { return card; };
+
+                string stopped = Submit(home, "render", none, 0, 120);
+                bridge.Tick(); bridge.Stop();
+                Assert(!bridge.IsRunning && Protocol.String(Response(home, stopped), "state") == "failed" && Protocol.String(Response(home, stopped), "error").Contains("stopped")
+                    && Count(home, "processing") == 0 && executed == 2, "stopping CutBridge refuses the waiting render");
+
+                bridge.Start();
+                bridge.AutoExport = true; bridge.EncoderPreference = "cpu"; bridge.EncoderPreference = "other";
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert(Protocol.String(beat, "export_mode") == "auto" && Protocol.String(beat, "encoder_preference") == "cpu", "panel settings published; an unknown preference is ignored");
+                bridge.Interpolation = 4; bridge.Interpolation = 5; bridge.Interpolation = 3;
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert(bridge.Interpolation == 3 && !(beat["interpolation"] is string) && Convert.ToInt32(beat["interpolation"]) == 3, "the frame-rate multiplier is published; an unknown one is ignored");
+                bridge.Interpolation = 0;
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert((beat["interpolation"] as string) == "off", "Off is published as off");
+                string auto = Submit(home, "render", none, 0, 120);
+                bridge.Tick();
+                Assert(Protocol.String(Response(home, auto), "state") == "completed" && executed == 3, "auto export runs the render without asking");
+            }
+            finally
+            {
+                bridge.Stop();
+                try { Directory.Delete(root, true); } catch (IOException) { }
+            }
+        }
+
         private static void Seams()
         {
             string root = Path.Combine(Path.GetTempPath(), "CutBridge-seams-" + Guid.NewGuid().ToString("N"));
@@ -234,6 +365,7 @@ namespace CutBridge.VegasConnector
                 Assert(!Bridge.HandlerMustAct(10000, 9000, true, true), "recent Tick service: handler does not act");
                 Assert(Bridge.HandlerMustAct(10000, 8000, true, false) && Bridge.HandlerMustAct(10000, 8000, false, true), "silent Tick with a cancel or heartbeat due: handler acts");
                 Assert(!Bridge.HandlerMustAct(10000, 8000, false, false), "nothing due: handler does nothing");
+                BoundedWindowMessages();
 
                 // REL-16: VEGAS busy outside CutBridge (main window title shows progress): state says so, nothing is claimed.
                 string uiTitle = "37% - lot3-test.veg - VEGAS Pro 23.0";
@@ -318,6 +450,25 @@ namespace CutBridge.VegasConnector
                 bridge.Tick();
                 Assert(Protocol.String(Response(home, queuedUi), "state") == "completed", "queued request runs after the pending reply");
 
+                // CB-03: VEGAS change notifications. One delivered after a mutation ends but before the next Tick is that
+                // mutation's own (measured live: 8 ms after a failed add_effect); a later one, or one after a read job, revokes.
+                string edit = Submit(home, "edit_event", none, 0, 120);
+                bridge.Tick();
+                Assert(Protocol.String(Response(home, edit), "state") == "completed", "seam mutation completed");
+                bridge.State.LastJobId = edit; bridge.State.UndoRevoked = false; // as Actions.Execute records a completed mutation
+                bridge.OnHostChange(null, EventArgs.Empty);
+                Assert(!bridge.State.UndoRevoked, "a notification delivered right after the mutation, before the next Tick, is its own");
+                bridge.Tick();
+                bridge.OnHostChange(null, EventArgs.Empty);
+                Assert(bridge.State.UndoRevoked, "a notification after the next Tick revokes undo_last");
+                bridge.State.UndoRevoked = false;
+                string afterRead = Submit(home, "get_project", none, 0, 120);
+                bridge.Tick();
+                Assert(Protocol.String(Response(home, afterRead), "state") == "completed", "seam read completed");
+                bridge.OnHostChange(null, EventArgs.Empty);
+                Assert(bridge.State.UndoRevoked, "a notification right after a read job is not a mutation's own: it revokes");
+                bridge.State.LastJobId = null;
+
                 // REL-01 recovery (simulated): an interrupted render reports its output and drops the orphan partial.
                 bridge.Stop();
                 string outDir = Path.Combine(root, "out"); Directory.CreateDirectory(outDir);
@@ -387,6 +538,7 @@ namespace CutBridge.VegasConnector
                 Assert(fromSidecar.HomeMismatch != null && fromSidecar.HomeMismatch.Contains("other"), "sidecar naming another folder is exposed");
                 fromSidecar.Stop();
                 Assert(lines.Count > 0, "bridge logged its activity");
+                Approval();
             }
             finally
             {

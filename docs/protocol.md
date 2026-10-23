@@ -33,6 +33,17 @@ claim. A request created before the connector's latest start is refused ("connec
 restarted before this request was claimed; it was not executed"). A request left in processing after a crash is reported failed
 with unknown effects on restart and never replayed automatically.
 
+A poll that finds a request still queued after its `expires_utc` does not trust
+that snapshot: the connector may have claimed it meanwhile. Python renames
+`requests/<id>.json` to `requests/<id>.expired`. The connector claims by
+renaming the same file and refuses an expired request when it claims it, so
+the rename succeeds only for a request that never ran and now never can.
+Python then writes a failed reply ("no VEGAS action was started") without
+replacing an existing reply, and deletes the marker. A marker left by a crash
+is settled by the next poll. When the rename fails because the connector moved
+the file, the poll follows it to `processing` or `responses`. When another
+reader holds the file, the reply stays `pending`, never a terminal guess.
+
 Responses: `{ "id": "...", "state": "running|completed|failed", "result": {},
 "error": "..." }`. The Python server adds `pending` (queued, not yet claimed) and
 `cancel_requested` for a render whose cancel signal was written, and
@@ -40,7 +51,19 @@ Responses: `{ "id": "...", "state": "running|completed|failed", "result": {},
 `connector_state`, `heartbeat_age_seconds` and `detail`. `connector_state:
 interrupted` means stop polling: the job has unknown effects. A terminal state
 never changes. Python also writes `kind: asset_download` replies for
-`cutbridge_download_asset`. Terminal replies persist for seven days: the
+`cutbridge_download_asset`. Their terminal reply is compared and published
+under `responses/download.lock` (one locked byte), so the downloading thread
+and a poller in any process cannot store opposite outcomes, and a poll returns
+the outcome actually stored. When a poller cannot store its failure, it serves
+the job still `running`, with `settlement` saying why: a terminal state is
+served only once it is stored. `cutbridge_interpolate`
+runs the same way as `kind: frame_interpolation` (one at a time, a longer
+deadline of 15 minutes plus 40 s per source second at 4x, the same lock and
+settlement), and a running reply carries `progress` `{stage, fraction}` from
+the server process that owns the job (a poll through another process sees
+`running` without it). A lost job is reported `failed` and never replayed; the
+output file exists only when the job completed: the owner publishes it and
+stores `completed` under the same lock, and publishes nothing once a failure is stored. Terminal replies persist for seven days: the
 connector removes older terminal replies when it starts, never running ones.
 A reply that would exceed 1 MiB becomes a small `failed` reply with `oversize`
 (for an edit it says the edit was applied). A terminal reply that cannot be
@@ -62,13 +85,83 @@ window whose class starts with `Vegas.Class` and whose title starts with
 window) and logs whether it found one. The render progress handler runs on a
 VEGAS worker thread: it only records the percent; the connector's UI-thread
 timer writes the heartbeat and presses Cancel (a fallback does it from the
-handler thread if the timer is silent for 1.5 s, and the log says which path ran). Signals are removed
+handler thread if the timer is silent for 1.5 s, and the log says which path ran).
+The connector no longer sets `RenderArgs.CancelRender`. The fallback touches no
+VEGAS object: it uses the main window handle the UI thread cached, and every
+window message it sends is bounded (250 ms per text read, 2 s for the click,
+1.5 s for the whole button search; the next attempt follows 2 s later). Signals are removed
 when the job finishes and on start.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "0.5.0", "updated_utc":
-"...", "busy": false, "state": "ready|busy|rendering", "job_id", "action",
+### Render approval and encoder preference
+
+The panel's EXPORT bar holds two settings that only the person at VEGAS can
+change (they are not in the mailbox, which agents can write) and that return to
+their defaults each time VEGAS starts: **Auto export** (off) and the encoder
+preference (**GPU**). The heartbeat publishes them as `export_mode`
+(`approval` or `auto`) and `encoder_preference` (`gpu` or `cpu`), and
+`cutbridge_status` copies both.
+
+The FRAME RATE bar holds a third setting of the same kind: **Off** (the default),
+2x, 3x, 4x or 6x. It tells agents whether to run `cutbridge_interpolate` on a
+finished render and by how much. The heartbeat publishes it as `interpolation`
+(`off`, or the multiplier as a number) and `cutbridge_status` copies it. It
+changes nothing in VEGAS by itself: the interpolation is a Python job that reads
+the setting when `cutbridge_interpolate` is called without `factor`.
+
+With Auto export off, a claimed `render` is validated and described first
+(`RenderSummary`: the same renderer, template, path and region checks as the
+render), then held. A request that would be refused fails at once instead of
+asking anyone. A held render keeps the job claimed, so nothing else runs. Its
+running reply carries `awaiting_approval: true` and `render`, the card shown in
+the panel: `file_name`, `template`, `width`, `height`, `fps`, `resolution`
+("4K UHD", "2K QHD 1440p", "Full HD 1080p"...), `encoder` (`gpu` when the
+template name carries NVENC, QSV, AMF, VCE or Quick Sync), `matches_preference`,
+`bitrate_bps` (the template's `TotalBitrate`), `bitrate_level` (bits per pixel
+and frame: under 0.06 low, under 0.12 medium, else high), `duration`,
+`estimated_bytes` (bitrate x duration, an average: VBR files differ),
+`free_bytes` on the output drive and `replaces_existing`. The heartbeat state
+is `awaiting_approval`, with the same card in `approval`.
+
+The wait ends when the user presses Export (the render runs, with a running
+reply that has `approved_utc`; its execution budget starts then), Refuse (failed,
+`approval: refused`), when the agent drops `cancel/<job_id>` (failed,
+`approval: cancelled`), when the connector is stopped programmatically
+(`stopped`; the panel's Stop button stays disabled while a render waits, so the
+user answers with Refuse), or after 30 minutes (`timed_out`). The region
+shown on the card is the one rendered: Hold writes the validated region
+(`requested_start`, `requested_duration`; the card shows them snapped to frames
+as `start` and `duration`) into the request, so a timeline made longer while the
+card waits does not render more. The card is checked like the render itself
+(`project_token`, `expected_revision`, template, region, output extension). Nothing is rendered in the failed cases. The project
+checks still apply after the approval: a render whose project was closed or
+replaced while it waited is refused. The encoder preference is advice: a
+template that does not match it adds a receipt warning and is marked on the
+card, never refused. `estimated_bytes` is the template's average bitrate times
+the duration, multiplied by 1.2 for GPU templates (measured: a 2 s UHD NVENC
+render was 24.1 MB for a 20.1 MB average estimate); CPU templates are not
+calibrated yet.
+
+`close_media_on_focus_loss` is VEGAS's preference "Close media files when not
+the active application", read on the UI thread every 5 s (null without VEGAS or
+when it cannot be read). On, VEGAS puts pooled media offline while another
+window is active, and edits fail with "VEGAS cannot read media" (measured
+2026-10-18); the refusal then names the preference. `cutbridge_status` adds a
+`media_warning`. The panel's **Keep media open** toggle (off by default, only the
+user can switch it, saved in the mailbox as `settings.json`) calls
+`SetPreference(TPT_fCloseMediaOnLossOfFocus, false)` and reads it back, now, when
+the connector starts and whenever the preference comes back on (VEGAS turns it on
+again at every start). Its caption is orange while the preference is on. The
+heartbeat reports the toggle as `keep_media_open`.
+
+For the agent these endings are ordinary `failed` replies (the `approval` field
+says which); the panel's job track counts them apart, as **declined** (a hollow
+orange clip with a dash), and keeps **failed** for real errors.
+
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "0.7.0", "updated_utc":
+"...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
-"process_id": 123 }`, plus diagnostic fields (`home`, `last_scan_utc`,
+"export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
+"close_media_on_focus_loss": true|false|null, "process_id": 123 }`, plus diagnostic fields (`home`, `last_scan_utc`,
 `request_count`, `last_request_id`, `last_claim_error`, `all_files`,
 `all_entries`, `requests_directory_exists`, `request_probe_exists`, `home_source`,
 `sidecar_home`, `build_sha256`, `reply_pending`, `interrupted_detail`). The
@@ -85,6 +178,7 @@ can fail transiently while a reader is open.
 | `ready` | Fresh heartbeat, no job. |
 | `busy` | Fresh heartbeat, a job is queued or running, or VEGAS is loading a project or running its own operation (heartbeat `action: vegas_operation`). While VEGAS is busy outside CutBridge the connector claims nothing: queued requests wait, and new submissions are refused with "VEGAS is busy with its own render or operation". |
 | `rendering` | A render runs: a CutBridge job, or one started from the VEGAS UI (heartbeat `action: vegas_ui`, `render_percent` read from the VEGAS title bar, no `job_id`). A stale heartbeat here is not evidence of failure. |
+| `awaiting_approval` | A render job waits for the user to press Export or Refuse in the CutBridge panel; `approval` holds its card. Nothing has been rendered. |
 | `uncertain` | Stale heartbeat while VEGAS still holds `connector.lock` (modal dialog, freeze, long operation), or an unreadable heartbeat or undeterminable lock. Do not resubmit. |
 | `interrupted` | The connector stopped (lock free or heartbeat removed) with a job queued or running. |
 | `disconnected` | No connector. |
@@ -101,7 +195,10 @@ elsewhere than the server's mailbox (skipped when `CUTBRIDGE_HOME` is set).
 one. Mutations, `save_project` and `render` are refused when the connector is
 older than 0.5.0, missing or unreadable; read actions still run and carry
 `version_mismatch` in their receipt. Python's `EXPECTED_CONNECTOR` and
-`Protocol.Version` must match; a test enforces it.
+`Protocol.Version` must match; a test enforces it. The heartbeat's `actions`
+lists every action the connector build accepts; the server refuses any other
+before queueing it ("does not have ... Nothing was queued"). A build without the
+list answers an unknown action with "Unsupported action" after queueing.
 
 ## Targets, guards and recovery
 
@@ -112,9 +209,14 @@ older than 0.5.0, missing or unreadable; read actions still run and carry
   gives the right part a new one.
 - `project_token`: random per connector start (so Stop then Start issues a new
   one), renewed on VEGAS `ProjectOpened` and `ProjectClosed`. Nothing is written into the project.
-- `revision`: 16 hex characters of SHA-256 over video settings, tracks and each
-  event's ID, timing, source, offset, mute, fades and playback rate. Computed
-  read-only.
+- `revision`: 16 hex characters of SHA-256 over video settings, tracks (name,
+  video composite mode and level) and each event's ID, name, timing, source,
+  offset, mute, fades and playback rate, plus every track, event and transition
+  effect's plug-in, bypass and OFX parameter values (keyframes of animated
+  Double parameters included; secret plug-in state excluded). Computed
+  read-only. A plug-in that recomputes its own parameters changes it too:
+  opening the Video FX window of a Brightness and Contrast event did (its
+  automatic contrast analysis), so re-read `get_project` after such a refusal.
 - Actions that read or change the timeline accept optional `project_token` and
   `expected_revision` (`list_renderers`, `probe_media`, `list_effects` and
   `undo_last` take `project_token` at most; `cancel_render` takes neither). A
@@ -132,10 +234,32 @@ older than 0.5.0, missing or unreadable; read actions still run and carry
   `revision_before`; it is never replayed.
 - `undo_last {job_id}` calls `Project.Undo()` for the most recent completed
   CutBridge timeline mutation only if the current revision equals that job's
-  resulting revision. It reports `restored: true`, or `restored: null` with
-  `expected_revision` when the undo is not yet visible; then compare with
-  `get_project`. A `null` result leaves the job undoable, so the call can be
-  repeated. A failed mutation that changed nothing cancels its undo block, so it
+  resulting revision and VEGAS reported no project change since that job.
+  `Project.Undo()` reverts whatever entry is on top of the VEGAS undo stack,
+  and VEGAS 23 exposes no undo history to check it. The connector therefore
+  listens to the VEGAS change events (track and event count, state, time and
+  data; project properties; markers; media pool). An event raised while a
+  CutBridge mutation runs, or delivered after it ends but before the
+  connector's next tick (350 ms timer), is that job's own. Any later event
+  refuses a later `undo_last` of the job, so a manual change that VEGAS
+  reports is not undone in its place. Measured on 2026-10-17: a failed
+  `add_effect` delivered its own event 8 ms after it ended (kept as its own);
+  `add_clips` of a 600 s clip delivered one 1.9 s later, and selecting a clip
+  in VEGAS raised one too, so `undo_last` is refused after those. Neither the
+  scripting API, the Win32 menu nor UI Automation exposes the VEGAS undo
+  history. A parameter changed in the Video FX window raised no event
+  (measured), but it changes the revision, so `undo_last` is refused before
+  `Project.Undo()` runs. A manual change that raises no event and that the
+  revision does not cover stays undetected. The reply always has
+  `restored: null`, `revision: null` and the `expected_revision` to check:
+  VEGAS applies the undo after the job returns to its message loop, and
+  nothing is read or awaited before that. Measured on 2026-10-17 with a Video
+  FX window open: `Project.Undo()` returned in 29 ms, then both
+  `WaitForIdle()` and reading the revision (effect parameters) never returned
+  and VEGAS hung. Call `get_project` next and compare its revision with
+  `expected_revision`. The job stays undoable, so the call can be repeated
+  when nothing was undone (an empty entry was consumed); once the undo lands
+  the revision differs and a repeat is refused. A failed mutation that changed nothing cancels its undo block, so it
   leaves no empty entry that a later `undo_last` could consume (to re-measure
   live: see `docs/live-checks.md`).
 
@@ -200,11 +324,16 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   VEGAS keeps after `Clear` is overwritten; when the first requested point is
   later, the 0 s point takes its level. A failed call removes an envelope it
   created. The reply is read back from VEGAS.
-- `set_event_speed`: `{event_id|indices, rate}`, 0.1..4. Keeps the event's
-  start, length and first source frame. `Take.Offset` is stored in event time:
-  the source position is `Take.Offset x PlaybackRate` (measured), so the tool
-  rewrites the offset as `source / rate`. `get_project` `offset` and
-  `edit_event` `offset` are source seconds for any rate.
+- `set_event_speed`: `{event_id|indices, rate, include_group?}`, 0.1..4. Keeps
+  the event's start, length and first source frame. `Take.Offset` is stored in
+  event time: the source position is `Take.Offset x PlaybackRate` (measured), so
+  the tool rewrites the offset as `source / rate`. `get_project` `offset` and
+  `edit_event` `offset` are source seconds for any rate. `include_group: true`
+  also sets every event grouped with it (the sound added with a clip) in the same
+  undo entry; every target is checked before any change. The receipt's `events`
+  lists each changed event with its rate and source offset, and for audio events
+  the `stretch_method` and `pitch_lock` read back from VEGAS (VEGAS keeps the
+  pitch: live check 11).
 - `set_event_motion`: `{event_id|indices, keyframes:[{time, x, y, width,
   height, interpolation?}], replace?}`. Source-pixel rectangles, origin top-left,
   times from the event start, first at 0, up to 16. Refuses to replace a
@@ -222,25 +351,195 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   names; `parameters` stays null. Parameters exist only on an attached effect
   (an unattached `Effect` has no OFX object), so `add_effect` replies with them
   (`added_index` is the chain length before the add).
+- Audio effects: `add_effect`, `set_effect`, `remove_effect` and `list_effects kind=audio` accept audio events and audio
+  tracks (`track_index` alone). Audio plug-ins are DirectX/VST, not OFX (probe 2026-10-22: 51 installed; Track
+  Compressor on a track and on an event took a preset, read it back as the current preset, bypassed and was removed), so
+  `parameters` are refused for them: presets only. A new audio track already holds Track Noise Gate, Track EQ and Track
+  Compressor. The revision covers audio event chains and, for effects whose parameters cannot be read, the current
+  preset name. `get_project detail` lists the chains of audio events and audio tracks.
 - `add_effect`: `{event_id|indices | track_index alone, plugin, preset?,
   parameters?:[{name, number|boolean|choice|color|point|keyframes}]}`. Appends
-  the plug-in to the event's or the video track's chain, applies the exact
+  the plug-in to the event's or the track's chain, applies the exact
   preset, then OFX parameters; `keyframes` `[{time, number, interpolation?}]`
   animate Double parameters, times in seconds from the event start (measured).
   The connector works through the effect VEGAS stored last in the chain: on a
   track, the object `AddEffect` returns took a preset but failed later reads
   with `E_FAIL`. A failure inside the undo block removes the effect it added.
+  Parameters also take `text` (string parameters, such as a file path).
+  `allow_heavy?: false`: above 1080p, Denoise, AI Dehaze and Motion Blur are
+  refused unless it is true (measured in UHD: 1 % of 4 s in 5 min 40 s; 57 % of
+  2 s after 90 s; Motion Blur gave no frame and no progress for 6 minutes, so
+  `cancel_render` could not stop it). The approval card lists such effects
+  (`heavy_effects`).
 - `remove_effect`: `{event_id|indices | track_index alone, index, plugin}`.
   Removes effect `index` only if it is still the named plug-in.
+- `edit_event` also takes `fade_in_curve`/`fade_out_curve` (`linear|fast|slow|smooth|sharp`),
+  `resample_mode` for video events (`project|smart|force|disable|optical_flow`; `disable` shows each source frame as is,
+  without blended ghost frames on slowed or rate-mismatched footage) and, for audio events, `gain_db` (-60..0: VEGAS refuses a positive event gain, measured 2026-10-22; raise a quiet clip with `normalize`; the
+  event's own gain: VEGAS stores one value for `FadeIn.Gain` and `FadeOut.Gain`, measured) and `normalize`. The receipt
+  reads every one of them back. The revision covers curves, gain, resample mode and normalize.
+- `set_project` also takes `render_quality: draft|preview|good|best` (VEGAS's scaling quality for footage resized to
+  the project; read back and covered by the revision). `get_project` reports it under `video`, with `markers`
+  (counts, bpm, beats per measure; with `detail`, up to 500 markers and regions).
+- `set_markers`: `{markers?:[{time, label?}], regions?:[{start, duration, label?}], replace?, bpm?, beats_per_measure?}`.
+  `replace` clears every marker and region first. Markers, regions and the ruler tempo are covered by the revision.
+- `add_generated`: `{kind: text|solid, start, duration, video_track?, name?, text?, font?, size?, preset?,
+  parameters?}`. Creates VEGAS's own Titles & Text or Solid Color media and an event on the typed video track (counted
+  like `add_clips`, new tracks below the existing ones). Titles & Text stores its text as RTF: plain text was accepted but
+  rendered nothing (probe 2026-10-21), so `text` is written as RTF with `font` (default Verdana) and `size` in points
+  (default 48), braces and backslashes escaped and non-ASCII characters as `\uN?`. The size is not in pixels: at
+  3840x2160, 120 gave letters about 980 px tall (45% of the frame), so 24 is about 9% (measured 2026-10-22, one
+  resolution only). `parameters` (same kinds as
+  `add_effect`) style the generator: TextColor, Location, Alignment, Scale, Outline*, Shadow* for titles. The
+  generator's settings are covered by the revision.
+- `add_generated`, `snapshot` and `preview_effect` are refused, with nothing changed, while VEGAS's preference "Close media
+  files when not the active application" is on (read at the call). Measured 2026-10-22 with VEGAS in the background:
+  snapshots failed after about 20 s each, and `add_generated` in an empty project left VEGAS spinning one core and
+  unresponsive until it was killed. The panel's Keep media open turns the preference off.
+- `snapshot`: `{shots:[{time, path}]}` (at most 16; the server chooses new `.png` paths in the media cache). Each is
+  `Vegas.SaveSnapshot` at the project size, without a render. Read-only for the timeline; the play cursor is put
+  back. Measured: frames came out entirely black unless `vegas.UpdateUI()` ran after the timeline changed, so it runs
+  first and a uniform image (luma spread under 1 on a 32x18 grid) is retaken once; `uniform` reports what is left.
+  Measured 2026-10-22: with VEGAS's preference "Close media files when not the active application" on and VEGAS in
+  the background, every shot blocked the UI for about 20 s and returned `Failed` without a file, even with only a
+  title on screen; with the preference off, two 4K shots took 1.2 s. The first shot without a file ends the job: the
+  reply gives `skipped` (times not tried) and a `hint` naming the preference when it is on.
+- `open_project`: `{path, discard_changes?}`, a `.veg` other than the open one. `ReadProject` reads it first without
+  opening it (267 ms in the probe) and the job is refused when any of its media is missing or unreadable, because VEGAS
+  would stop on its modal missing-media dialog. Unsaved changes are refused unless `discard_changes` (only the user can
+  ask; they are dropped with `NewProject(false, false)`). `Vegas.OpenProject` then opened the probe project in 315 ms
+  without a dialog. The project token is renewed; the reply gives the path, video settings, duration, counts and the new
+  revision. Not recorded: `undo_last` cannot revert it.
+- `replace_media`: `{items:[{event_id, path, offset?}]}` (at most 256; `offset` in source seconds, default the event's
+  current one). Each event gets the file as a new take, which VEGAS makes active; the source offset is set (a new take
+  starts at 0) and the old take is removed. Probe 2026-10-22: VEGAS rescaled the pan/crop box to the new source size
+  (640,360-1920,1080 on 2560x1440 became 960,540-2880,1620 on 3840x2160), so the framing is kept, and another event on
+  the old media was left alone. `Media.ReplaceWith` is not used (E_UNEXPECTED on a shared media). Every item is checked
+  first (media readable, the event's stream type present, source long enough); a failure while adding takes puts every
+  event back on its old take; an old take that cannot be removed stays inactive and is listed in `old_takes_kept`. The
+  receipt gives each event's old and new path, offset and pan/crop box before and after.
+- `set_event_velocity`: `{event_id|indices, points:[{time, speed, curve?}], replace?}`, a speed ramp (VEGAS's velocity
+  envelope) on a video event whose playback rate is 1. `speed` is -1..10 (1 normal, 0.25 slow, -1 reverse), `time` from the
+  event start, the first point at 0. Probe 2026-10-22: a new envelope holds one point (0 s, 1, smooth); the source position
+  follows the integral of the speed (four snapshots of a 1 / linear 0.25 / smooth 2 ramp matched it within one source
+  frame). After setting, the connector samples VEGAS's curve every 1/120 s and refuses (and undoes) a ramp that would read
+  before the file's start or past its end. The receipt gives the points, `source_end` and `source_seconds_used`, and warns
+  that grouped audio keeps its speed. `preflight` checks ramped events the same way; the revision covers the points.
+- `set_track_motion`: `{track_index, keyframes?:[{time, x, y, width, height, interpolation?}], replace?, composite_mode?,
+  composite_level?}` on a video track. Keyframe times are timeline seconds, the first at 0; x and y are project pixels from
+  the centre with y up, width and height project pixels (the full frame is the project size): measured, 640x360 at x 500,
+  y 250 drew a picture in the top right of a 1920x1080 project. `composite_mode`: normal, add, subtract, multiply, screen,
+  overlay, hard_light, dodge, burn, darken, lighten, difference, cut. The revision covers the track motion keyframes.
+  VEGAS gives track motion only inside an open undo block, so the connector reads it inside the action's guard, and
+  `get_project` and the revision read it inside a cancelled block that leaves no undo entry (probe 2026-10-22).
+- `add_adjustment_track`: `{name?}`. VEGAS puts it at index 0 (measured), so every other track index moves down by one;
+  effects added to it with `add_effect` (`track_index`) apply to every track below (measured: Brightness and Contrast
+  "Very Bright" raised the picture's mean luma from 80 to 143). `get_project detail` marks it `adjustment`.
+- `set_captions`: `{captions?:[{time, text, kind?}], replace?}`, closed captions as command markers: `cea608` (CEA-608
+  CC1, default), `windows_media` (both measured: added and read back) or `text` (VEGAS's Text command marker, not probed). They are carried by formats that support
+  them and are not drawn in the picture. `replace` clears every command marker first. `get_project` reports
+  `caption_count`, and with `detail` the captions; the revision covers them.
+- `add_subtitles`: `{cues:[{start, duration, text}], video_track?, font?, size?, parameters?, name?}` (at most 500 cues;
+  the server builds them from `vegas_add_subtitles`: SRT, shift, within, word groups, wrapping, style). One Titles & Text
+  event per cue, made like `add_generated` (RTF text, then `parameters` on each generator), in one undo block. Without
+  `video_track`, a new video track named "CutBridge Subtitles" is created at index 0 so the titles draw over the footage
+  (typed tracks are otherwise added below the others) and every other track index moves down by one. `video_track`
+  names an existing non-adjustment video track instead; it is refused before any change when one of its events
+  overlaps a cue. Cues must be in order and must not overlap (two titles overlapping on one track crossfade); the
+  server shortens overlaps first. A failure removes the events added and the track created. Refused while "Close
+  media files when not the active application" is on, like `add_generated`. The receipt gives `track_index`,
+  `created_track`, `added`, each event's `event_id`, `start` and `duration`, and the first title's parameters read
+  back. Not yet checked in VEGAS: the track position (index 0), and which way the `Location` y axis goes (the
+  styles put `bottom` at y 0.15).
+- `generate_proxies`: `{paths}`, video files already in the project. `Media.GenerateVideoProxy` returned in 19 ms and
+  VEGAS wrote `<file>.sfvp0` next to the source in the background (3.9 MB for a 0.5 s 4K clip). Renders use the originals.
+  It is a write (the files appear next to the sources) but not a timeline change.
+- `new_project`: `{discard_changes?}`. `Vegas.NewProject(false, false)`: no dialog (measured, about 0.1 s). Refused
+  when the open project has unsaved changes unless `discard_changes` is true, which only the user can ask for. The
+  project token is renewed; the new project has VEGAS's defaults (1920x1080 at 29.97 in the probe), so call
+  `set_project` next. It is not recorded: `undo_last` cannot revert it.
+- `preflight`: `{}`, read-only. Findings `{severity: problem|warning, code, message, track_index?, event_id?, start?, end?}`
+  (at most 200; `problems` and `warnings` count all of them), with `ok` false on any problem. Problems: `gap` (no visible
+  video event, on unmuted non-adjustment tracks, covers a stretch longer than half a frame: the render is black there),
+  `media_offline`, `source_overrun` (the event needs more source than the file holds; speed-ramped events are skipped).
+  Warnings: `transition_without_overlap` (the phase 0 rule, for every fade with a transition), `blended_frames`
+  (resample mode project, smart or force with a speed other than 1 or a source frame rate more than 0.2 % from the
+  project's; 60 fps footage in a 59.94 fps project is not flagged), `foreign_size_box`
+  (a pan/crop keyframe box anchored at 0,0 of exactly 1280x720, 1920x1080, 2560x1440, 3840x2160 or 7680x4320 on a source
+  of another size: the full frame of another source, the signature of keyframes written for another file; a centred box
+  of a standard size is a chosen zoom and is not reported), `heavy_effect`, `close_media_preference`. The approval
+  card shows the problem count and the first problem; the waiting `render` reply carries the same summary under
+  `render.preflight`. Audio is not checked.
+- `preview_effect`: `{event_id|indices, plugin, presets?, parameters?, times, paths}` (server side: 1 to 3 times inside
+  the event, at most 6 presets, one new `.png` path per time for the reference and then for each preset, or once for the
+  plug-in's defaults without presets). Reference snapshots first; then, for each preset, the plug-in is added at the end
+  of the event's chain, configured, snapshotted at the same times and removed. Nothing is committed: the undo block is
+  cancelled once the timeline is back to its revision (`timeline_unchanged` reads it again). A failed snapshot stops the
+  job with the snapshot `hint`; heavy plug-ins are refused above 1080p (a frame may never come while VEGAS is held).
+  It is a write (refused after a project open or close, and an interruption is reported as an unknown effect) but not a
+  recorded mutation: `undo_last` ignores it, and the change events it raises make `undo_last` of the previous job refused.
+  When the job is completed, `cutbridge_job_status` adds `comparison.rows`: per preset the mean SSIM against the reference
+  at 960x540, `strength` (1 - SSIM), `identical` (SSIM at least 0.9995) and the mean change of luma, saturation and
+  sharpness (frame_stats). The server reads only its own `preview-*.png` files from the media cache.
+- `set_effect`: `{event_id|indices | track_index alone, index, plugin, preset?,
+  parameters?}`. Changes an effect already in the chain, guarded like
+  `remove_effect` (index plus the plug-in name read from `get_project`
+  `detail=true`). Applies the exact preset, then the parameters (same kinds as
+  `add_effect`). A parameter that fails leaves the earlier ones applied; the
+  failure reports `revision_after`. The receipt lists the chain and the
+  effect's parameters read back.
 - `set_transition`: `{event_id|indices, side: in|out, plugin, preset?,
   duration}`. Sets that fade's length and attaches the transition. Between two
   shots the events must overlap by `duration` (lengthen the outgoing one with
-  `edit_event`); without overlap it blends with the tracks below.
+  `edit_event`); without overlap it blends with the tracks below. The receipt's
+  `warnings` says so when no other event on the track covers the whole fade.
 - `get_project` `detail` also lists event and video-track `effects` (plug-in,
   preset, bypass) and `transition_in`/`transition_out`. The revision covers
-  effect plug-ins, bypass and transitions, not parameter values.
+  effect plug-ins, bypass, parameter values and transitions, not preset names.
 - `save_project`: `{path,overwrite?:false}`. Require an absolute `.veg` path,
-  refuse an existing file unless overwrite is explicitly true.
+  refuse an existing file unless overwrite is explicitly true. A project file
+  read by `merge_project`, and the file the open project had when it was merged
+  into, are refused even with `overwrite=true` until another project is opened.
+- `merge_project`: `{path}`, an existing absolute `.veg` other than the open
+  project. VEGAS reads it in the background (`Vegas.ReadProject`, about 0.1 s,
+  no dialog even when media is missing); it is never saved and is closed at the
+  end of the job. Measured on 2026-10-18: `TrackEvent.Copy` and moving an event
+  between projects fail with `E_UNEXPECTED`, with or without
+  `CreateBackgroundProjectActiveState`, and with the source active the open
+  project cannot be edited. So each event is rebuilt after the end of the open
+  project, video track n of the source onto video track n here and audio
+  likewise (missing tracks are created), keeping the source's gaps, in one undo
+  block: takes (same file and stream, offset, name, active take), start,
+  length, name, mute, loop, rate, fades (length, curves, gain, transition with
+  its parameters), pan/crop keyframes, video event options, audio event options
+  (normalize, phase, channels, stretch and pitch), event effects (plug-in,
+  bypass, preset, every OFX parameter value and keyframe), generated media
+  (titles, solid colours) recreated from their generator, and video/audio
+  groups. A file new to the open project also gets the source's alpha mode and
+  media effects. Refused before any edit: missing or unreadable source media
+  (relink and save the source in VEGAS first), more than 32 video or audio
+  tracks, or more than 2000 events. A failure removes every event, group and
+  track the job added. What is not rebuilt is counted in `warnings`: track
+  envelopes, compositing and effect chains that differ, adjustment tracks,
+  track groups, markers, regions, command markers, event envelopes, settings
+  of non-OFX effects without a named preset, and any parameter or option that
+  differs and VEGAS refused (a setting is written only when it differs: VEGAS
+  23 refuses some setters even for the current value). A source setting VEGAS
+  refuses to read has no value to carry and is skipped silently (measured:
+  `FormantLock` and `FormantShift` of an Elastique "Efficient" audio event,
+  `ClassicAttribute` of an Elastique event). A different frame size
+  or frame rate is also a warning. Fade envelopes are not carried over and not
+  reported: VEGAS 23 refuses to read `Fade.Envelopes` (`E_FAIL`).
+  Measured in VEGAS on 2026-10-18 with two saved projects (7 then 5 events):
+  names, times, gaps, source offsets, rate, fades and curves, pan/crop
+  keyframes, effect parameter values and groups matched the source; one
+  Ctrl+Z removed the second merge entirely; both source files were refused as
+  save targets and kept their SHA-256.
+  The receipt has `source`, `offset` (seconds), `created_tracks`,
+  `added_events` (`event_id`, indices, type) and `source_video`. Like
+  `add_clips`, it opens media in the pool before editing, so VEGAS reports a
+  change after the job and `undo_last` is then usually refused; Ctrl+Z in VEGAS
+  removes the whole merge.
 - `render`: `{path,renderer,template,start?:0,duration?,overwrite?:false}`.
   Require an absolute output path and exact installed renderer/template.
   Render `[start, start+duration)` or the project. `RenderArgs.UseSelection`
@@ -250,8 +549,15 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   the project, or video sources faster than the render (a 60 fps capture
   rendered at 29.97). The render is written to
   `<name>.cutbridge-<job>.partial.<ext>` beside the output and moved to the
-  final path (`File.Replace` when it exists) only when VEGAS reports Complete;
-  the receipt keeps `path` as the final path and adds `replaced_existing`,
+  final path only when VEGAS reports Complete and the file is not empty (a 0-byte
+  Complete fails the job: MAGIX HEVC did that, measured 2026-10-22). Side files
+  the template wrote under the temporary name (XAVC S `...partialM01.xml`) are
+  renamed after the output on success and removed on failure. Without `overwrite`, the move
+  refuses an existing file on every attempt: a file created at the final path
+  during the render or between retries is not replaced, the job fails, and the
+  finished render stays at the `.partial` path. With `overwrite=true`, an
+  existing file is replaced with `File.Replace`. `replaced_existing` reports
+  whether a file was actually replaced. The receipt keeps `path` as the final path and adds `replaced_existing`,
   `elapsed_seconds` and `realtime_factor` (rendered seconds per wall-clock
   second). The frame-rate warning only counts video that overlaps the rendered
   region, and a template with no hardware-encoder marker (NVENC, QSV, AMF) gets a
@@ -265,7 +571,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
 Use VEGAS undo blocks for timeline edits. Failure does not guarantee rollback:
 report possible partial effects, inspect the timeline before continuing.
 Output parents must already exist. No shell commands, project replacement or
-input deletion is exposed. `cutbridge_download_asset` writes new files only: its
+input deletion is exposed (`merge_project` reads another project and adds to
+the open one). `cutbridge_download_asset` writes new files only: its
 destination must have an allowed media, subtitle, font or LUT suffix (never
 `.exe`, `.dll`, `.cmd`, `.json`, `.zip`, a name with `:` or no suffix), and the
 destination and its sidecar must not exist.
@@ -277,7 +584,16 @@ destination and its sidecar must not exist.
   paths are refused before any disk access, except UNC hosts listed in
   `CUTBRIDGE_UNC_HOSTS` (comma-separated names; no `host@port`, `@SSL` or
   `DavWWWRoot`). `CUTBRIDGE_OUTPUT_ROOT`, when set, confines every output path
-  (render, save, download, frames) even with `overwrite=true`.
+  (render, save, download) even with `overwrite=true`. Media tools then keep
+  their cache, frames and contact sheets included, in
+  `<root>\cutbridge-media-cache`, on cache hits too. The root must exist; a
+  cache folder that resolves outside it (a link) is refused. Unset, the cache
+  stays in `media-cache` next to the mailbox. Mailbox and session files are
+  operational data and stay in `CUTBRIDGE_HOME`.
+- Media cache: each build writes under its own staging name. An image gets its
+  cache name only when complete (a hard link that never replaces a concurrent
+  builder's image), then its metadata by an atomic replace. Two processes
+  building the same entry both succeed; a reader never sees a partial image.
 - Transport: one JSON-RPC message per line, up to 1 MiB; JSON-RPC batches are
   accepted; output is ASCII-escaped. Request files stay under 256 KiB. Every
   tool carries MCP annotations; media tools are not read-only because they write
@@ -288,7 +604,24 @@ destination and its sidecar must not exist.
 - Media inspection: `check_render` reports `container_duration`,
   `decoded_seconds`, `decode_errors`, black intervals (default threshold: half a
   frame), loudness, `problems`, `warnings` and `ok`. A render is clean only when
-  `ok` is true and there are no black intervals.
+  `ok` is true and there are no black intervals. `expect` adds problems for
+  `lufs_min`/`lufs_max`/`true_peak_max`, for `cuts` (hard cuts expected at those
+  times: FFmpeg `scdet` at threshold 6, one frame either way; each appears under
+  `cuts` with the change found or null) and for `frames` (`{time, min_luma?,
+  max_luma?, max_white_percent?}` measured like `frame_stats`, listed under
+  `frames`). Thresholds come from the caller.
+- Analysis tools (Python only, no VEGAS job): `frame_sheet` (chosen frames from
+  several files, 16:9 cells, labels drawn from a text file with expansion off),
+  `detect` (`scdet` scene changes and one- or two-frame shots, or `silencedetect`
+  silences), `beat_grid` (standard-library port of the montage scripts'
+  `beat_grid.py`: 8 kHz mono, 40-160 Hz and 40-4000 Hz onsets from 40 ms windows
+  every 5 ms mixed 0.6/0.4, autocorrelation for the period, folding for tempo and
+  phase, beat times shifted 35 ms for the window: 2 ms off on synthetic kicks) and
+  `compare` (per-frame SSIM against one reference frame, with a margin) and
+  `transcribe` (FFmpeg `whisper` filter on 16 kHz mono, `format=srt` written
+  under the cache's staging name, parsed, `start` added back; the model path
+  must exist and contain no quote, and its size and date are part of the cache
+  key). Their results are cached like the other media tools.
 - Formats known to open a modal VEGAS dialog (PNG in MOV, QuickTime Animation,
   VP9 with alpha) are refused before import by `add_clips` and `probe_media`
   when ffprobe is available.

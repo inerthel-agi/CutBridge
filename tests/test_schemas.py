@@ -159,16 +159,27 @@ class SchemaTests(unittest.TestCase):
         mutating = {"vegas_add_clips", "vegas_edit_event", "vegas_split_event", "vegas_delete_event", "vegas_set_audio",
                     "vegas_set_event_speed", "vegas_set_event_motion", "vegas_add_effect", "vegas_remove_effect",
                     "vegas_set_transition", "vegas_undo_last", "vegas_save_project", "vegas_render", "vegas_cancel_render",
-                    "vegas_set_project", "vegas_probe_media", "cutbridge_download_asset", "cutbridge_report_session"}
+                    "vegas_set_project", "vegas_probe_media", "cutbridge_download_asset", "cutbridge_report_session",
+                    "vegas_merge_project"}
         read_only = {entry["name"] for entry in TOOLS if entry["annotations"]["readOnlyHint"]}
         self.assertEqual(read_only, frozen)
         self.assertFalse(read_only & mutating)
         self.assertEqual({entry["name"] for entry in TOOLS if entry["annotations"].get("destructiveHint")},
-                         {"vegas_delete_event", "vegas_undo_last", "vegas_render", "vegas_save_project", "vegas_cancel_render"})
+                         {"vegas_delete_event", "vegas_undo_last", "vegas_render", "vegas_save_project", "vegas_cancel_render",
+                          "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project"})
         for entry in TOOLS:
             if entry["annotations"]["readOnlyHint"]:
                 self.assertNotIn("destructiveHint", entry["annotations"])
             self.assertEqual(entry["annotations"]["openWorldHint"], entry["name"] == "cutbridge_download_asset")
+
+    def test_merge_project_needs_an_existing_absolute_veg(self):
+        source = self.dir / "b.veg"
+        source.write_bytes(b"x")
+        self.assertEqual(validate_tool("vegas_merge_project", {"path": str(source)})["path"], str(source))
+        for arguments in ({"path": "b.veg"}, {"path": str(self.clip)}, {"path": str(self.dir / "missing.veg")},
+                          {"path": str(self.dir)}, {"path": str(source), "overwrite": True}, {}):
+            with self.subTest(arguments=arguments), self.assertRaises(ToolError):
+                validate_tool("vegas_merge_project", arguments)
 
     # PROTO-11
     def test_index_only_targeting_needs_expected_revision(self):
@@ -239,10 +250,123 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             validate_tool("vegas_edit_event", {"event_id": "1", "duration": 1, "fade_out": 1.5})
 
+    def test_set_effect_and_new_flags_are_validated(self):
+        token = {"expected_revision": "a" * 16}
+        validate_tool("vegas_set_effect", {"event_id": "1", "index": 0, "plugin": "Brightness and Contrast", "preset": "Brighter"})
+        validate_tool("vegas_set_effect", {"track_index": 3, "index": 1, "plugin": "LUT Filter", **token,
+                                           "parameters": [{"name": "Path", "text": "D:/luts/film.cube"}]})
+        with self.assertRaisesRegex(ToolError, "preset and/or parameters"):
+            validate_tool("vegas_set_effect", {"event_id": "1", "index": 0, "plugin": "Glow"})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_set_effect", {"track_index": 3, "index": 0, "plugin": "Glow", "preset": "Soft"})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_set_effect", {"event_id": "1", "index": 0, "plugin": "Glow",
+                                               "parameters": [{"name": "Size", "keyframes": [{"time": 1, "number": 1}, {"time": 1, "number": 2}]}]})
+        validate_tool("vegas_add_effect", {"event_id": "1", "plugin": "Denoise", "allow_heavy": True})
+        validate_tool("vegas_set_event_speed", {"event_id": "1", "rate": 0.5, "include_group": True})
+
+    def test_phase_two_tools_are_validated(self):
+        validate_tool("vegas_add_generated", {"kind": "text", "start": 0, "duration": 3, "text": "FRAG 03", "size": 64,
+                                              "parameters": [{"name": "TextColor", "color": [1, 1, 1, 1]}]})
+        validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 3})
+        with self.assertRaisesRegex(ToolError, "needs text"):
+            validate_tool("vegas_add_generated", {"kind": "text", "start": 0, "duration": 3})
+        with self.assertRaisesRegex(ToolError, "kind text only"):
+            validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 3, "text": "x"})
+        with self.assertRaisesRegex(ToolError, "unexpected fields"):  # shared parameter items keep their full validation
+            validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 3, "parameters": [{"name": "Color", "colour": [1, 0, 0]}]})
+        with self.assertRaisesRegex(ToolError, "unexpected fields"):
+            validate_tool("vegas_set_effect", {"event_id": "1", "index": 0, "plugin": "Glow", "parameters": [{"name": "Size", "value": 2}]})
+        validate_tool("vegas_set_markers", {"markers": [{"time": 1.5, "label": "kick"}], "regions": [{"start": 2, "duration": 4}], "bpm": 128})
+        validate_tool("vegas_set_markers", {"replace": True})
+        with self.assertRaisesRegex(ToolError, "Supply markers"):
+            validate_tool("vegas_set_markers", {})
+        validate_tool("vegas_snapshot", {"times": [0, 1.5]})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_snapshot", {"times": [1] * 17})
+        validate_tool("vegas_new_project", {"discard_changes": False})
+        validate_tool("vegas_set_project", {"render_quality": "best"})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_set_project", {"render_quality": "ultra"})
+        validate_tool("vegas_edit_event", {"event_id": "1", "fade_in_curve": "smooth", "resample_mode": "disable", "gain_db": -3, "normalize": True})
+        with self.assertRaises(ToolError):      # VEGAS refuses a positive event gain
+            validate_tool("vegas_edit_event", {"event_id": "1", "gain_db": 3})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_edit_event", {"event_id": "1", "resample_mode": "blend"})
+
+    def test_optional_editing_tools_are_validated(self):
+        validate_tool("vegas_set_event_velocity", {"event_id": "1", "points": [{"time": 0, "speed": 1}, {"time": 1, "speed": 0.25, "curve": "smooth"}]})
+        with self.assertRaisesRegex(ToolError, "start at 0"):
+            validate_tool("vegas_set_event_velocity", {"event_id": "1", "points": [{"time": 0.5, "speed": 1}]})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_set_event_velocity", {"event_id": "1", "points": [{"time": 0, "speed": 11}]})
+        revision = {"expected_revision": "0123456789abcdef"}
+        validate_tool("vegas_set_track_motion", {"track_index": 0, "keyframes": [{"time": 0, "x": 500, "y": 250, "width": 640, "height": 360}],
+                                                 "composite_mode": "screen", "composite_level": 0.5, **revision})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):  # an adjustment track shifts track indices
+            validate_tool("vegas_set_track_motion", {"track_index": 0, "composite_mode": "screen"})
+        with self.assertRaisesRegex(ToolError, "Supply keyframes"):
+            validate_tool("vegas_set_track_motion", {"track_index": 0, **revision})
+        validate_tool("vegas_add_adjustment_track", {})
+        validate_tool("vegas_set_captions", {"captions": [{"time": 1, "text": "Hello"}, {"time": 2, "text": "Bye", "kind": "windows_media"}]})
+        with self.assertRaisesRegex(ToolError, "Supply captions"):
+            validate_tool("vegas_set_captions", {})
+        validate_tool("vegas_generate_proxies", {"paths": [str(Path(__file__).resolve())]})
+
+    def test_open_and_replace_are_validated(self):
+        here = str(Path(__file__).resolve())
+        with self.assertRaisesRegex(ToolError, "must be a .veg"):
+            validate_tool("vegas_open_project", {"path": here})
+        validate_tool("vegas_replace_media", {"items": [{"event_id": "1", "path": here}, {"event_id": "2", "path": here, "offset": 3.5}]})
+        with self.assertRaisesRegex(ToolError, "twice"):
+            validate_tool("vegas_replace_media", {"items": [{"event_id": "1", "path": here}, {"event_id": "1", "path": here}]})
+        validate_tool("vegas_list_effects", {"kind": "audio"})
+        self.assertIn("vegas_open_project", schemas.DESTRUCTIVE_TOOLS)
+
+    def test_analysis_tools_are_validated(self):
+        here = str(Path(__file__).resolve())
+        with self.assertRaisesRegex(ToolError, "inside the frame"):
+            validate_tool("cutbridge_frame_sheet", {"items": [{"path": here, "time": 0, "crop": {"x": 0.6, "y": 0, "width": 0.5, "height": 1}}]})
+        with self.assertRaises(ToolError):
+            validate_tool("cutbridge_frame_sheet", {"items": [{"path": here, "time": 0}] * 37})
+        with self.assertRaisesRegex(ToolError, "no min_duration"):
+            validate_tool("cutbridge_detect", {"path": here, "kind": "scenes", "min_duration": 1})
+        validate_tool("cutbridge_detect", {"path": here, "kind": "silence", "threshold": -45, "min_duration": 1})
+        with self.assertRaisesRegex(ToolError, "below 0"):
+            validate_tool("cutbridge_detect", {"path": here, "kind": "silence", "threshold": 0})
+        with self.assertRaisesRegex(ToolError, "bpm_max"):
+            validate_tool("cutbridge_beat_grid", {"path": here, "bpm_min": 120, "bpm_max": 100})
+        with self.assertRaisesRegex(ToolError, "reference"):
+            validate_tool("cutbridge_compare", {"path": here, "time": 0, "reference": here + ".missing", "reference_time": 0})
+
+    def test_phase_three_tools_are_validated(self):
+        validate_tool("vegas_preflight", {})
+        validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "presets": ["Default"], "times": [1, 2],
+                                               "parameters": [{"name": "Intensity", "number": 0.5}]})
+        with self.assertRaisesRegex(ToolError, "event_id"):
+            validate_tool("vegas_preview_effect", {"plugin": "Glow", "times": [1]})
+        with self.assertRaisesRegex(ToolError, "unexpected fields"):
+            validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1], "parameters": [{"name": "Size", "value": 2}]})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1, 2, 3, 4]})
+        with self.assertRaises(ToolError):
+            validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1], "presets": ["a"] * 7})
+
     # PROTO-15
     def test_tool_list_stays_within_its_size_budget(self):
-        # Measured 26.1 KB with annotations; every tools/list turn pays for this in client context.
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 27000)
+        # Every tools/list turn pays for this in client context. Measured 27557 bytes with vegas_merge_project and
+        # the projects flag (2026-10-18), after shortening vegas_render; raise only for a new capability.
+        # 30077 bytes with cutbridge_frame_stats, cutbridge_loudness and cutbridge_master_audio (2026-10-21).
+        # 32534 with vegas_set_effect (it repeats the effect parameter schema, about 1.6 kB), allow_heavy and include_group.
+        # 35627 with vegas_set_markers, vegas_add_generated, vegas_snapshot, vegas_new_project and the new edit_event fields; the
+        # effect parameter schema is advertised once (vegas_add_effect) and validated server-side for the other tools.
+        # 38384 with vegas_preflight, vegas_preview_effect and the check_render loudness, cut and frame expectations.
+        # 42222 with cutbridge_frame_sheet, cutbridge_detect, cutbridge_beat_grid and cutbridge_compare (about 1 kB each).
+        # 44037 with vegas_open_project, vegas_replace_media and audio effects in list/add/remove_effect.
+        # 49169 with speed ramps, track motion, adjustment tracks, captions and proxies (five tools, about 1 kB each).
+        # 52302 with cutbridge_transcribe and vegas_add_subtitles (about 1 kB and 2 kB).
+        # 53425 with cutbridge_interpolate (about 1.1 kB).
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 53700)
 
 
 if __name__ == "__main__":

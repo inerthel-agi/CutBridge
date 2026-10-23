@@ -45,14 +45,93 @@ unknown. Never guess a model from an application name or subscription.
    with `vegas_render`. Match the template to the project size and frame rate,
    and set the project frame rate to the sources first (a new VEGAS project is
    29.97 fps; a 60 fps capture needs 59.94). Templates ending in `(NVENC)`
-   encode on an NVIDIA GPU and are much faster than the CPU ones. Read the
-   receipt's `warnings`. To stop a render, call `vegas_cancel_render` with its
-   job ID, then poll the job. Poll the job to completion.
+   encode on an NVIDIA GPU and are much faster than the CPU ones. Follow the
+   user's `encoder_preference` from `cutbridge_status` (`gpu`: a template marked
+   NVENC, QSV or AMF; `cpu`: one without). Read the receipt's `warnings`. To stop
+   a render, call `vegas_cancel_render` with its job ID, then poll the job. Poll
+   the job to completion.
+   Start a montage with `vegas_new_project` (it refuses unsaved changes: save first, or ask the user before
+   `discard_changes`), then `vegas_set_project` with the sources' size and frame rate and `render_quality: best`
+   for finals. Put the beat grid and the planned sequences on the timeline with `vegas_set_markers` so the user can
+   follow the plan in VEGAS. Make titles and counters with `vegas_add_generated` (native text, no PNG needed).
+   Title `size` is relative to the frame, not pixels: 24 is about 9% of the frame height, 120 about 45%.
+   Check framing, grade and titles with `vegas_snapshot` (a PNG of the timeline frame, no render) and measure it
+   with `cutbridge_frame_stats` at time 0. `vegas_snapshot`, `vegas_preview_effect` and `vegas_add_generated` are
+   refused while `close_media_on_focus_loss` is true in `cutbridge_status` (with it, VEGAS once froze on a title): ask
+   the user to turn on Keep media open in the panel; it then stays on across VEGAS restarts. On slowed clips, `vegas_edit_event resample_mode: disable` avoids
+   blended ghost frames.
+   Audio effects go on audio events or audio tracks with `vegas_add_effect`
+   (names from `vegas_list_effects kind=audio`), presets only. To swap footage
+   for another version of it (an upscaled or re-encoded file), use
+   `vegas_replace_media`: the pan/crop framing follows the new size; pass
+   `offset` when the new file starts at another source time (a cut segment).
+   `vegas_open_project` opens a saved `.veg` (save or ask before discarding).
+   For a speed ramp (slow on the kill, fast after), use `vegas_set_event_velocity`
+   on a clip at speed 1; its sound does not follow, so mute it or cover it with
+   music. Picture in picture and blend modes are `vegas_set_track_motion` on a
+   whole track. A grade over several tracks goes on an adjustment track
+   (`vegas_add_adjustment_track`, then `vegas_add_effect` with its index).
+   Burned-in subtitles are `vegas_add_subtitles` (all cues in one job; see
+   "Vlog montage"); `vegas_set_captions` only adds closed captions.
+   Use `vegas_set_effect` to change a preset or parameters of an effect already
+   placed (index and plug-in name from `get_project` `detail=true`) instead of
+   removing and re-adding it. Above 1080p, Denoise, AI Dehaze and Motion Blur
+   are refused unless the user accepts `allow_heavy=true`: they stalled renders.
+   For slow motion, pass `include_group: true` to `vegas_set_event_speed` so the
+   clip's sound follows in the same undo entry.
+   Clip `fade_in`/`fade_out` in `vegas_add_clips` apply to the picture too: a
+   0.04 s de-click fade darkens one frame per cut at 24 fps. Set the video
+   event's fades back to 0 with `vegas_edit_event` and keep them on the audio.
+   `gain_db` only attenuates (VEGAS refuses a positive event gain): raise a quiet
+   clip with `normalize: true`, then attenuate it to the level you want.
+   For a 23.976 fps film look on the GPU (no 1080p 23.976 NVENC template is
+   installed; the XAVC S and MAGIX HEVC 23.976 templates failed here with a
+   misleading "low memory" dialog): render the 23.976 project with
+   `Internet HD 1080p 59.94 fps (NVENC)` (each frame repeated in 2:3), then
+   `ffmpeg -i in.mp4 -vf fps=24000/1001 -c:v h264_nvenc -cq 18 -b:v 0 -c:a copy out.mp4`
+   and level the sound with `cutbridge_master_audio`. Measured 2026-10-22: 1090
+   frames for 45.46 s, every planned cut found.
+   For a vertical 1080x1920 clip at 60 fps (no such template is installed: the
+   portrait ones are 29.97 and 23.976 fps, and the "Default Template" of AVC,
+   Sony AVC/MVC, Video for Windows and XAVCS render audio only, an unreadable
+   file or fail): render `Internet UHD 2160p 59.94 fps (NVENC)`. VEGAS fits the 9:16
+   frame to the 2160 height, 1215 px wide, centred; crop it back with
+   `ffmpeg -i in.mp4 -vf crop=1214:2160:1313:0,scale=1080:1920:flags=lanczos,fps=60 -c:v h264_nvenc -cq 17 -b:v 0 -c:a copy out.mp4`
+   (measured 2026-10-23: 31 s in 23 s). A 1080p template would shrink the picture to 608x1080.
+   With `export_mode: approval` (the default each time VEGAS starts) the job
+   first reports `awaiting_approval: true` and the card the user sees
+   (resolution, encoder, bitrate level, estimated size). Tell the user a render
+   is waiting in the CutBridge panel and poll slowly; it may wait up to 30
+   minutes. A refused render fails with nothing written: ask the user what to
+   change, never resubmit it unchanged.
+   Before every render, run `vegas_preflight` and fix its problems (black gaps,
+   offline media, events past their source); read its warnings (blended frames,
+   transitions over black, pan/crop boxes sized for another source).
 9. Run `cutbridge_check_render` on the output: black intervals, loudness and
-   true peak, decoded duration, decode errors, size and frame rate. Call a render
+   true peak, decoded duration, decode errors, size and frame rate. Pass `expect`
+   with the plan's values: `lufs_min`/`lufs_max` around the target, `true_peak_max`,
+   the planned hard `cuts`, and `frames` checks at key moments (`min_luma` where
+   a frame must not be dark). Call a render
    clean only when `ok` is true and there are no black intervals. Report those
    measurements, not a viewing you did not do. It decodes the whole file, so a
    long render can take minutes and may exceed a short client tool timeout.
+10. Audit the render against the plan before calling it done:
+   - Cuts: `cutbridge_detect kind=scenes` on the render. Every planned cut should
+     appear within a frame; `short_shots` are flash frames to fix.
+   - Content: for each key moment (a kill, a title, the first frame of each
+     shot), `cutbridge_compare` the render at that time with the source at the
+     planned source time. For an event, source time = offset + (T - event start)
+     x rate, where T = render time + the render region's start and offset is
+     the event's source offset from `get_project` (measured: render 0.5 s of a
+     region from 5.005 s, offset 600, rate 0.5 gave source 602.75 s). A
+     match has `offset` within a frame and `weak` false; a reframed (pan/crop)
+     or graded shot scores lower SSIM but still peaks at the right frame. A weak
+     margin (under 0.03, static or repetitive shots) is no proof either way.
+   - Board: one `cutbridge_frame_sheet` with, per key moment, the render frame
+     next to its source frame, labelled; look at it before reporting.
+   - Sound: `cutbridge_detect kind=silence` for unplanned holes, and the
+     loudness expectations of step 9.
+   Report each check with its numbers, and the ones you could not make.
 
 Never describe an enqueued operation as a completed montage. Read the `state`
 of `cutbridge_status`: `rendering` and `uncertain` are not failures, so poll the
@@ -62,6 +141,75 @@ effects.
 After failure or interruption, read the project and compare its `revision` with
 the failed job's `revision_before` and `revision_after`. Partial changes may
 remain. Do not retry a mutation automatically.
+
+## Merging two projects into one montage
+
+To join project B after project A as one timeline of separate clips:
+
+1. Find the projects with `cutbridge_list_media` and `projects: true`.
+2. Ask the user to open an empty project in VEGAS (File > New). CutBridge
+   cannot create or replace the open project. If A is already open and the user
+   wants it as the base, skip this and step 3.
+3. `vegas_get_project`, then `vegas_merge_project` with A's path; poll the job.
+4. `vegas_get_project` again, then `vegas_merge_project` with B's path; poll.
+   B's events start where A's last event ends, on the same video and audio
+   track numbers.
+5. Read the receipt's `warnings`: track effects, envelopes, markers and
+   regions are not copied, and a different frame size or rate is reported.
+6. Save with `vegas_save_project` to a new path. The merged source files and the
+   project file that was open are refused as save targets: never overwrite them.
+
+A source with missing media is refused; ask the user to relink it in VEGAS and
+save it first. A source over 32 tracks of one type or 2000 events is refused;
+the user merges it in VEGAS.
+
+## Vlog montage
+
+A vlog is a person talking to the camera, with cuts, music and subtitles. The
+taste is the user's: ask before planning, unless the brief already says it.
+
+1. **Ask**: tone (calm, energetic, funny), target length and format (16:9 or
+   9:16), music (a file the user supplies, or none), subtitle style (`clean`,
+   `bold` or `minimal`, whole lines or 2 to 4 words at a time), language, and
+   what must stay (a joke, a place, a name). Never invent the story.
+2. **Look and listen**: `cutbridge_contact_sheet` per rush, `cutbridge_detect
+   kind=silence` (threshold about -40 dBFS, `min_duration` 0.4 s for talk) to
+   find pauses, `cutbridge_loudness` per rush.
+3. **Transcribe** (optional): `cutbridge_transcribe` with a ggml whisper model
+   file the user supplied (CutBridge downloads none). Show the transcript to the
+   user or proofread it: names, slang and numbers are often wrong. Without a
+   model, use an `.srt` the user supplies.
+4. **Cut**: keep the speech, drop long pauses and retakes ("jump cuts"). Leave
+   about 0.1 s before and after each phrase so words are not clipped. Build the
+   timeline with `vegas_add_clips` (one clip per kept phrase, source `offset`
+   from the silence map).
+5. **Music**: on its own audio track, under the voice. Duck it with
+   `vegas_set_audio` envelope points (about -18 dB under speech, back up in
+   pauses and at the end). Master the render with `cutbridge_master_audio`
+   (default -14 LUFS).
+6. **Subtitles**: `vegas_add_subtitles` with the transcript cues. For each kept
+   clip, `shift` = event start - event source offset and `within` = the event's
+   span, so only the words of that clip appear, at the right time. One call per
+   clip is fine, or one call for the whole timeline if the cues are already in
+   timeline time. Check the result with `vegas_snapshot` at two or three cue
+   times: size, position and readability on bright and dark shots.
+7. **Check and render**: `vegas_preflight`, then the render (it waits for the
+   user's approval in the panel), then `cutbridge_check_render` and
+   `cutbridge_detect kind=silence` on the render. Report the numbers.
+
+Subtitle details: styles set the font, the size (Titles & Text points: 24 is
+about 9% of the frame height) and `TextColor`; `position` sets `Location`.
+`max_line_chars` (default 42) wraps long cues; `words_per_cue` splits each cue
+into short groups timed by their length. Cues that overlap the next one are
+shortened (the receipt's `warnings` counts them). By default the cues go on a
+new video track at the top, so every other track index moves down by one:
+read `vegas_get_project` again before targeting tracks by index. Ctrl+Z in
+VEGAS, or `vegas_undo_last`, removes the whole batch. Add an outline or a
+shadow through `parameters`, with the names read from the receipt's
+`parameters` (the Titles & Text names were not recorded yet).
+
+What stays human: choosing the best take, the humour and the story. Propose a
+cut list and let the user correct it before building the timeline.
 
 ## Missing media and user-selected music
 
@@ -109,27 +257,94 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   returned) and the eight loudest windows. `audio_stream` is the audio rank
   (default 0); the reply says how many audio streams exist. It shows where sound
   peaks or drops out; it cannot tell speech from game noise.
+- `cutbridge_frame_stats {path,times[≤64],crop?}`: numbers per frame, in one
+  FFmpeg call: `luma_mean` and `luma_spread` (0-255), `black_percent` (luma ≤ 16),
+  `white_percent` (≥ 240), `saturation_percent` and `sharpness` (mean absolute
+  Laplacian at 320x180: compare it only between frames measured the same way).
+  `crop` is a fraction of the frame (`{x,y,width,height}` in 0..1), so it stays
+  right when a source is replaced by a larger copy. Use it to compare a render
+  with its source, to check that a grade does not crush shadows or clip
+  highlights, and to reject dark (death or menu) frames. About 0.5 s per frame on
+  4K H.264, mostly decoding.
+- `cutbridge_loudness {path,ranges?[≤50]}`: EBU R128 integrated loudness,
+  loudness range and true peak of the first audio stream, for the file or per
+  `[start, end)` range. `null` means silence (FFmpeg's -70 LUFS gate) or a range
+  too short to measure. Use it to level game sound per clip before mixing.
+- `cutbridge_master_audio {path,output,target_lufs?=-14,true_peak_max?=-1,overwrite?}`:
+  writes a new file whose first audio stream meets the target, with the video
+  copied (not re-encoded). Each pass applies gain and a limiter, encodes AAC and
+  measures the encoded file, because AAC overshoots the limiter (measured on game
+  sound: a -1 dB ceiling still read 0 dBTP after encoding). It starts with a
+  ceiling 3 dB under `true_peak_max` and corrects gain and ceiling for up to four
+  passes. Read `ok`, `problems`, `result` and `passes`. The source is never
+  written; only the first audio stream is kept.
+- `cutbridge_interpolate {path,output,factor?,overwrite?,codec?}`: frame generation. Writes a
+  new file at `factor` x the frame rate (2, 3, 4 or 6: 60 fps becomes 120, 180, 240
+  or 360) with RIFE on the graphics card; the audio is copied, the source is never
+  written. A background job: poll `cutbridge_job_status` slowly (`progress` while it
+  runs; about a second per source second at 2x, 3.4 s at 4x on an RTX 5070 Ti).
+  Leave `factor` out to use the user's FRAME RATE choice from the panel
+  (`cutbridge_status interpolation`: `off`, 2, 3, 4 or 6; Off refuses). Run it on a
+  finished and checked render, after `cutbridge_master_audio`, never on the project.
+  It needs RIFE (see Setup below) and refuses before any work when it is missing,
+  when disk space is short or when the frame rate is variable. The report names the
+  `encoder` (a warning means the processor encoded) and the cuts it held across.
+  Tell the user that most players and platforms cap playback at 60 fps, and that
+  generated frames can smear fast motion, text and interface elements. `codec`
+  is `auto` (HEVC first, smallest and best for the user's own screen), `h264`
+  (a file more devices and chat apps can open; use it for anything to be shared;
+  120 fps is the safest high rate) or `hevc`. The report warns when the result
+  is HEVC above 60 fps or H.264 above 120 fps. Platform behaviour above 60 fps
+  is not verified.
+- `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?}`:
+  one JPEG of chosen frames, from one or several files, each in a 16:9 cell
+  (grey bars keep its shape) with its label (default: number, file, time). Use it
+  for an audit board: the planned moment of each shot next to the render's, or a
+  kill banner crop across clips. Labels are drawn as written, nothing interpreted.
+- `cutbridge_detect {path,kind: scenes|silence,start?,end?,threshold?,min_duration?}`:
+  `scenes` lists scene changes (FFmpeg `scdet`; `threshold` 0-100, default 10;
+  fast motion and flashes score too) and `short_shots`, shots of one or two
+  frames between two changes, which in a render are usually cut mistakes.
+  `silence` lists silences below `threshold` dBFS (default -50) lasting at least
+  `min_duration` s (default 0.5). Times are absolute even with `start`.
+- `cutbridge_beat_grid {path,start?,end?,bpm_min?=70,bpm_max?=200,snap?[≤200]}`:
+  constant-tempo grid of music: `bpm`, `first_beat`, `beats`, `score` (mean onset
+  strength on the beats, 0-1) against `baseline`, one score per third (a low
+  third suggests a tempo change) and `alternatives` (half and double tempo). When
+  every beat is equally strong, `half` scores about as high as `chosen`; a
+  `double` close to `chosen` suggests the double tempo. `snap` puts times on the
+  nearest beat (`offset` = time - beat). Needs at least 10 s.
+- `cutbridge_compare {path,time,reference,reference_time,search?=0.5}`: which
+  frame of `path` within `search` s of `time` matches the frame of `reference`
+  at `reference_time` (SSIM at 480x270 in luma, every frame): `best_time`,
+  `offset` (best_time - time), `best_ssim` and `margin` over the best frame two
+  or more frames away. `weak` is true under 0.03: static or repetitive shots do
+  not prove a match. Use it to check that a render shows the planned source
+  moment, or to measure a slow-motion offset.
+- `cutbridge_transcribe {path,model,language?=auto,start?,end?,max_len?=42,use_gpu?=true}`:
+  speech to cues `{start, end, text}` in file seconds, with FFmpeg's `whisper`
+  filter (whisper.cpp) and a ggml model file (`ggml-base.bin`, `ggml-small.bin`...)
+  the user supplies. `max_len` limits the characters per cue (0 = whole
+  segments). Cached like the other tools; a long file can take minutes.
 
 Images and levels are cached in the `media-cache` folder next to the mailbox
-folder, by file path, size, modification time and parameters (`cached: true` on
+folder (in `cutbridge-media-cache` inside `CUTBRIDGE_OUTPUT_ROOT` when that is
+set), by file path, size, modification time and parameters (`cached: true` on
 a hit; 512 MiB cap, least recently used removed first; only CutBridge's own
 files are deleted). Calls run synchronously and block this MCP session until
 FFmpeg returns: normally a second or a few, but `cutbridge_check_render` decodes
 the whole file and can take minutes. FFmpeg and FFprobe must be on PATH.
 
 These are samples and measurements, not understanding. CutBridge does not
-recognize highlights or emotions, transcribe speech, or listen to music. Do not
+recognize highlights or emotions, or listen to music; its transcripts are
+machine output to proofread. Do not
 claim to have seen or understood content you did not open. Frames come from a
 decoded-timestamp seek, never from the `fps` filter: on a 60 fps screen
 recording that filter labelled frames about one second off.
 
-Transcription is not available. FFmpeg 8.1 here has a `whisper` filter, but no
-whisper.cpp model file was found in the usual folders (a full disk search did
-not finish) and none was downloaded. Enabling
-it needs a user decision to download a model (for example a ggml `base` or
-`small` file, from 140 MB to 470 MB) and then
-`ffmpeg -i media -vn -af "whisper=model=<file>:language=fr:format=srt:destination=out.srt" -f null -`.
-Until then, use a transcript the user supplies.
+Transcription needs a whisper.cpp model file that the user downloads and
+chooses (CutBridge downloads none; ggml `base` is about 140 MB, `small` about
+470 MB). Without one, use a transcript or an `.srt` the user supplies.
 
 This version supports clips, audio, timing, fades, video settings, project save,
 and render, plus:
@@ -165,10 +380,14 @@ Measured cautions: a region render that starts inside a shot sometimes came out
 all black after effects were added, and a render from 0 did not; check every
 render for black frames with `cutbridge_check_render`. Presets can be far stronger
 than their names suggest (Vignette "Edges" darkened most of the frame). Look at
-rendered frames before keeping an effect.
+rendered frames before keeping an effect. To choose a preset, run
+`vegas_preview_effect` with the candidates at one to three representative times
+of the clip, then read `comparison.rows` in the completed `cutbridge_job_status`:
+`strength` near 0 changes little, `identical` changed nothing visible. Open the
+strongest and the chosen preview images before deciding; it keeps nothing in the
+project.
 
-It does not expose VEGAS text generators, subtitles, or a finished-montage
-quality assessment. Check each result on a rendered file with
+It does not provide a finished-montage quality assessment. Check each result on a rendered file with
 `cutbridge_extract_frame` and `cutbridge_audio_levels`.
 
 ## Sources
@@ -177,3 +396,15 @@ quality assessment. Check each result on a rendered file with
 - [VEGAS 23 scripting and command-line launch](https://help.magix-hub.com/video/vegas/23/en/content/topics/11-autoscript/scripting_vegas.htm)
 - [Creative Commons license conditions](https://creativecommons.org/share-your-work/use-remix/cc-licenses/)
 - [Pixabay music and Content ID](https://pixabay.com/service/faq/)
+
+## Setup: frame generation (RIFE)
+
+`cutbridge_interpolate` runs RIFE, a separate program CutBridge does not install or
+download. The user installs it once: unpack the Windows release of
+`nihui/rife-ncnn-vulkan` (a folder with `rife-ncnn-vulkan.exe` and the model folders,
+about 430 MB) and either set `CUTBRIDGE_RIFE` to the `.exe` (or its folder) or unpack
+it under `<CutBridge>/work/tools/rife`. The tool looks there, then on `PATH`. It
+uses the `rife-v4.6` model (`CUTBRIDGE_RIFE_MODEL` to change it) on GPU 0
+(`CUTBRIDGE_RIFE_GPU`). `CUTBRIDGE_INTERPOLATION_ENCODER` forces one FFmpeg encoder
+(`hevc_nvenc`, `h264_nvenc` or `libx264`); by default the first that works wins.
+Ask the user before suggesting a download: it is their decision and their disk.

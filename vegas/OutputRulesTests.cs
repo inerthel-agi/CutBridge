@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -47,6 +48,7 @@ namespace CutBridge.VegasConnector
                 Directory.CreateDirectory(directory);
                 Naming();
                 Promotion(directory);
+                Sidecars(directory);
                 FailureMessages();
                 Paths(directory);
                 OutputProblems();
@@ -55,7 +57,13 @@ namespace CutBridge.VegasConnector
                 Advice();
                 FrameRates();
                 RenderReceipt();
+                ExportCard();
+                PhaseZero();
+                Titles();
+                Preflight();
                 UndoBlocks();
+                Palette();
+                Merge();
                 Console.WriteLine("OutputRules checks passed: " + checks);
                 return 0;
             }
@@ -84,18 +92,62 @@ namespace CutBridge.VegasConnector
                 && !OutputRules.IsRenderPartial("C:\\Out\\a.cutbridge-abc.partial.mp4") && !OutputRules.IsRenderPartial(null), "other files are not orphans");
         }
 
+        // Side files a template writes next to the temporary render (XAVC S wrote "<stem>.partialM01.xml", measured 2026-10-22).
+        private static void Sidecars(string directory)
+        {
+            string job = new string('c', 32), target = Path.Combine(directory, "clip.mp4"), temp = OutputRules.RenderPartialPath(target, job);
+            string xml = Path.Combine(directory, Path.GetFileNameWithoutExtension(temp) + "M01.xml"), stranger = Path.Combine(directory, "clipM01.xml");
+            File.WriteAllText(temp, "v"); File.WriteAllText(xml, "x"); File.WriteAllText(stranger, "s");
+            List<string> found = OutputRules.RenderSidecars(temp);
+            Assert(found.Count == 1 && found[0] == xml, "only the side file named after this job's temporary file");
+            Equal(Path.Combine(directory, "clipM01.xml"), OutputRules.SidecarFinalPath(xml, temp, target), "side file renamed after the final output");
+            Assert(OutputRules.RenderSidecars(target).Count == 0, "a final path has no side files of its own");
+            File.Delete(temp); File.Delete(xml); File.Delete(stranger);
+        }
+
         private static void Promotion(string directory)
         {
             string target = Path.Combine(directory, "final.mp4"), temp = OutputRules.RenderPartialPath(target, "j1");
+            bool replaced;
             File.WriteAllText(temp, "new");
-            Assert(OutputRules.Promote(temp, target, 3) == null && File.ReadAllText(target) == "new" && !File.Exists(temp), "move onto an absent path");
+            Assert(OutputRules.Promote(temp, target, 3, false, out replaced) == null && File.ReadAllText(target) == "new" && !File.Exists(temp) && !replaced,
+                "move onto an absent path");
             File.WriteAllText(temp, "newer");
-            Assert(OutputRules.Promote(temp, target, 3) == null && File.ReadAllText(target) == "newer" && !File.Exists(temp), "replace an existing file");
+            Assert(OutputRules.Promote(temp, target, 3, true, out replaced) == null && File.ReadAllText(target) == "newer" && !File.Exists(temp) && replaced,
+                "overwrite=true replaces an existing file and says so");
             // A held target: the previous file stays and the finished temporary file is kept.
             File.WriteAllText(temp, "kept");
             using (new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.None))
-                Assert(OutputRules.Promote(temp, target, 2) != null, "a held target is reported");
+                Assert(OutputRules.Promote(temp, target, 2, true, out replaced) != null && !replaced, "a held target is reported");
             Assert(File.ReadAllText(target) == "newer" && File.ReadAllText(temp) == "kept", "failed promotion keeps both files");
+
+            // CB-01: overwrite=false passed preflight, then another process created the output during the render.
+            string racing = Path.Combine(directory, "racing.mp4"), racingTemp = OutputRules.RenderPartialPath(racing, "j2");
+            File.WriteAllText(racingTemp, "finished render");
+            File.WriteAllText(racing, "file created during rendering");
+            string conflict = OutputRules.Promote(racingTemp, racing, 3, false, out replaced);
+            Assert(conflict != null && conflict.Contains("overwrite is false") && !replaced, "overwrite=false refuses a destination created during the render");
+            Assert(File.ReadAllText(racing) == "file created during rendering" && File.ReadAllText(racingTemp) == "finished render",
+                "the racing file is unchanged and the finished render stays recoverable");
+
+            // CB-01: the destination appears between promotion retries (the temporary file is held, so the first attempts fail).
+            string late = Path.Combine(directory, "late.mp4"), lateTemp = OutputRules.RenderPartialPath(late, "j3");
+            File.WriteAllText(lateTemp, "finished render");
+            string lateResult = null; bool lateReplaced = true;
+            FileStream holder = new FileStream(lateTemp, FileMode.Open, FileAccess.Read, FileShare.Read);
+            Thread promoter = new Thread(delegate() { lateResult = OutputRules.Promote(lateTemp, late, 400, false, out lateReplaced); });
+            try
+            {
+                promoter.Start();
+                Thread.Sleep(100);
+                // Created before the hold ends: whatever attempt succeeds next must see it.
+                File.WriteAllText(late, "file created between retries");
+            }
+            finally { holder.Dispose(); }
+            Assert(promoter.Join(30000), "promotion finishes");
+            Assert(lateResult != null && lateResult.Contains("overwrite is false") && !lateReplaced, "overwrite=false refuses a destination created between retries");
+            Assert(File.ReadAllText(late) == "file created between retries" && File.ReadAllText(lateTemp) == "finished render",
+                "retry conflict: both files kept");
         }
 
         private static void FailureMessages()
@@ -176,6 +228,40 @@ namespace CutBridge.VegasConnector
             string range = OutputRules.SourceRangeMessage("video", 4.5, 5.5004, 1, 10.0004, "C:\\a.mp4");
             Equal("Clip extends beyond source duration: offset 4.5 s + 5.5004 s x rate 1 needs 10.0004 s, the video stream has 10.0004 s: C:\\a.mp4", range, "range message");
             Assert(!OutputRules.KeyframeTimeProblem(1, 7.25, 0, 5).Contains(","), "keyframe message under fr-FR");
+            // Measured 2026-10-23: millisecond arguments rounded up past a 2.566667 s stream and a 17.999917 s wav were refused.
+            Assert(!OutputRules.SourceRangeExceeded(0, 2.567, 1, 2.566667), "2.567 s on a 2.566667 s stream is rounding");
+            Assert(!OutputRules.SourceRangeExceeded(0, 18, 1, 17.999917), "18 s on a 17.999917 s wav is rounding");
+            Assert(!OutputRules.SourceRangeExceeded(4.5, 5.5, 1, 10), "exact end");
+            Assert(OutputRules.SourceRangeExceeded(0, 2.568, 1, 2.566667), "1.3 ms over is a bad range");
+            Assert(OutputRules.SourceRangeExceeded(0, 5, 2, 9), "rate counts");
+            Assert(OutputRules.AudioTrackMessage(new List<int> { 10, 11 }).EndsWith("the audio tracks are 10, 11."), "audio tracks listed");
+            Assert(OutputRules.AudioTrackMessage(new List<int>()).EndsWith("has no audio track."), "no audio track");
+            string mp4 = Path.Combine(Path.GetTempPath(), "cutbridge-mp4-" + Guid.NewGuid().ToString("N") + ".mp4");
+            try
+            {
+                byte[] ftyp = new byte[] { 0, 0, 0, 12, (byte)'f', (byte)'t', (byte)'y', (byte)'p', 0, 0, 0, 0 };
+                byte[] mdat = new byte[] { 0, 0, 0, 12, (byte)'m', (byte)'d', (byte)'a', (byte)'t', 1, 2, 3, 4 };
+                byte[] moov = new byte[] { 0, 0, 0, 8, (byte)'m', (byte)'o', (byte)'o', (byte)'v' };
+                File.WriteAllBytes(mp4, ftyp.Concat(mdat).ToArray());
+                Assert(OutputRules.Mp4Problem(mp4, ".mp4") != null, "mp4 without moov is unreadable");
+                File.WriteAllBytes(mp4, ftyp.Concat(mdat).Concat(moov).ToArray());
+                Assert(OutputRules.Mp4Problem(mp4, ".mp4") == null, "moov after mdat is fine");
+                File.WriteAllBytes(mp4, ftyp.Concat(moov).Concat(mdat).ToArray());
+                Assert(OutputRules.Mp4Problem(mp4, ".MOV") == null, "moov first is fine");
+                File.WriteAllBytes(mp4, new byte[] { 0, 0, 0, 4, 1, 2, 3, 4 });
+                Assert(OutputRules.Mp4Problem(mp4, ".mp4").Contains("atom of 4 bytes"), "malformed atom named");
+                Assert(OutputRules.Mp4Problem(mp4, ".wav") == null && OutputRules.Mp4Problem(mp4, ".avi") == null, "other containers are not judged");
+                Assert(OutputRules.Mp4Problem(mp4 + ".missing", ".mp4") == null, "unreadable file is left to the other checks");
+            }
+            finally { try { File.Delete(mp4); } catch (IOException) { } }
+            // CB-03: effect parameter values enter the fingerprint culture-free and unambiguous.
+            Equal("0.25", OutputRules.FingerprintValue(0.25), "double under fr-FR");
+            Equal("[1.5,2]", OutputRules.FingerprintValue(new double[] { 1.5, 2 }), "vector under fr-FR");
+            Equal("7", OutputRules.FingerprintValue(7), "integer");
+            Equal("True", OutputRules.FingerprintValue(true), "boolean");
+            Equal("~", OutputRules.FingerprintValue(null), "no value");
+            Assert(OutputRules.FingerprintValue("a,b") != OutputRules.FingerprintValue("a") + "," + OutputRules.FingerprintValue("b"), "a string cannot imitate two values");
+            Assert(OutputRules.FingerprintValue(0.1) != OutputRules.FingerprintValue(0.1000001), "a small parameter change changes the fingerprint");
             Assert(!OutputRules.EnvelopeProblem(1, 0, 2, new List<double[]> { new double[] { 1.5, 6.5 } }).Contains(","), "envelope message under fr-FR");
             Assert(OutputRules.FrameRateVerdict(59.94, 60) == 1, "frame rate verdict under fr-FR");
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture; Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
@@ -210,6 +296,129 @@ namespace CutBridge.VegasConnector
                 Assert(OutputRules.ShouldCancelUndoBlock((bool)row[0], (string)row[1], (string)row[2]) == (bool)row[3],
                     "undo block cancel for " + row[0] + "/" + row[1] + "/" + row[2]);
             Assert(OutputRules.UndoNotVisibleMessage.Contains("empty undo entry") && OutputRules.UndoNotVisibleMessage.Contains("undo_last again"), "undo verify text names the cause");
+
+            // CB-03: VEGAS has no readable undo history, so undo_last proceeds only for the latest job, an unchanged
+            // fingerprint and no project change reported by VEGAS since the job (a manual effect, preset or name edit).
+            Assert(OutputRules.UndoRefusal("j1", "j1", "r2", "r2", false) == null, "normal undo of the latest job is allowed");
+            Assert(OutputRules.UndoRefusal("j1", null, "r2", "r2", false).Contains("most recent"), "no recorded job");
+            Assert(OutputRules.UndoRefusal("j0", "j1", "r2", "r2", false).Contains("most recent"), "an older job");
+            Assert(OutputRules.UndoRefusal("j1", "j1", "r3", "r2", false).Contains("timeline changed"), "fingerprint changed since the job");
+            string reported = OutputRules.UndoRefusal("j1", "j1", "r2", "r2", true);
+            Assert(reported != null && reported.Contains("VEGAS reported a project change") && reported.Contains("nothing was changed"),
+                "a change outside the fingerprint that VEGAS reported refuses the undo instead of consuming another entry");
+        }
+
+        // Preflight rules: black gaps, source overrun, blended frames, boxes sized for another source.
+        private static void Preflight()
+        {
+            List<double[]> gaps = OutputRules.Gaps(new List<double[]> { new double[] { 2, 5 }, new double[] { 0, 2 }, new double[] { 5.5, 9 } }, 10, 0.5 / 30);
+            Assert(gaps.Count == 2 && gaps[0][0] == 5 && gaps[0][1] == 5.5 && gaps[1][0] == 9 && gaps[1][1] == 10, "holes between and after events, any order");
+            Assert(OutputRules.Gaps(new List<double[]> { new double[] { 0, 3 }, new double[] { 3.01, 6 } }, 6, 0.5 / 30).Count == 0, "a gap under half a frame is snapping, not a hole");
+            Assert(OutputRules.Gaps(new List<double[]> { new double[] { 0, 6 }, new double[] { 1, 2 } }, 6, 0.5 / 30).Count == 0, "a nested event does not open a gap");
+            Assert(OutputRules.Gaps(new List<double[]>(), 4, 0.01).Count == 1, "no video at all is one gap");
+            Assert(OutputRules.SourceOverrun(10, 5, 1, 20, 0.02) == null && OutputRules.SourceOverrun(10, 10, 1, 20, 0.02) == null, "inside the source");
+            string overrun = OutputRules.SourceOverrun(16, 4, 2, 20, 0.02);
+            Assert(overrun != null && overrun.Contains("24") && overrun.Contains("20") && overrun.Contains(" 2 s"), "2x speed needs 8 s of source from 16 s: 2 s of the event past the end");
+            Assert(OutputRules.BlendedFramesWarning("smart", 59.94, 59.94, 1) == null && OutputRules.BlendedFramesWarning("disable", 30, 60, 0.5) == null, "aligned frames or disabled resampling");
+            Assert(OutputRules.BlendedFramesWarning("project", 59.94, 59.94, 0.5).Contains("speed 0.5x"), "slow motion under the project setting blends");
+            Assert(OutputRules.BlendedFramesWarning("smart", 30, 59.94, 1).Contains("30 fps source"), "another source frame rate blends");
+            Assert(OutputRules.BlendedFramesWarning("smart", 60.0001, 59.94, 1) == null, "60 fps footage in a 59.94 project is close enough");
+            double[] reach = OutputRules.VelocityReach(new double[] { 1, 1, 1, 1, 1 }, 0.5);
+            Assert(Math.Abs(reach[2] - 2) < 1e-9 && reach[0] == 0 && Math.Abs(reach[1] - 2) < 1e-9, "constant speed 1 for 2 s uses 2 s of source");
+            reach = OutputRules.VelocityReach(new double[] { 1, 0.25, -1, -1 }, 1);
+            Assert(Math.Abs(reach[1] - 0.625) < 1e-9 && Math.Abs(reach[2] - (-0.75)) < 1e-9 && Math.Abs(reach[0] - (-0.75)) < 1e-9, "a reverse ramp goes back below its start");
+            Assert(OutputRules.VelocityProblem(600, 0, 3.75, 654, 0.02) == null, "inside the source");
+            Assert(OutputRules.VelocityProblem(1, -2, 0, 654, 0.02).Contains("backwards") && OutputRules.VelocityProblem(650, 0, 6, 654, 0.02).Contains("656"),
+                "before the start or past the end is refused, with the needed time");
+            Assert(OutputRules.CloseMediaRefusal("snapshot", false) == null && OutputRules.CloseMediaRefusal("snapshot", null) == null, "preference off or unreadable: allowed");
+            string closing = OutputRules.CloseMediaRefusal("add_generated", true);
+            Assert(closing != null && closing.StartsWith("add_generated is refused") && closing.Contains("Keep media open") && closing.Contains("Nothing was changed"),
+                "preference on: refused, naming the button and that nothing changed");
+            Assert(OutputRules.ForeignSizeBox(0, 0, 3840, 2160, 3840, 2160) == null && OutputRules.ForeignSizeBox(0, 0, 2000, 1125, 3840, 2160) == null, "own size or a free zoom");
+            string box = OutputRules.ForeignSizeBox(0, 0, 2560, 1440, 3840, 2160);
+            Assert(box != null && box.Contains("2560x1440") && box.Contains("1.5x"), "a full-frame 2560x1440 box on a 4K source is the 1.5x zoom signature");
+            Assert(OutputRules.ForeignSizeBox(960, 540, 1920, 1080, 3840, 2160) == null, "a centred 2x zoom is a choice, not a foreign box");
+        }
+
+        // Titles & Text needs RTF: escaping, non-ASCII, line breaks, font and size.
+        private static void Titles()
+        {
+            string plain = OutputRules.TitleRtf("FRAG 03", null, 48);
+            Assert(plain.StartsWith("{\\rtf1") && plain.EndsWith("\\par}") && plain.Contains("Verdana;") && plain.Contains("\\fs96 FRAG 03"), "plain text wrapped in RTF, 48 pt = fs96");
+            Assert(OutputRules.TitleRtf("a{b}c\\d", "Arial", 30).Contains("a\\{b\\}c\\\\d") && OutputRules.TitleRtf("x", "Arial", 30).Contains("Arial;")
+                && OutputRules.TitleRtf("x", "Arial", 30).Contains("\\fs60"), "braces and backslashes escaped; font and size used");
+            Assert(OutputRules.TitleRtf("\u00e9t\u00e9", null, 48).Contains("\\u233?t\\u233?"), "accents as RTF unicode escapes");
+            Assert(OutputRules.TitleRtf("one\ntwo", null, 48).Contains("one\\par two"), "line break becomes a paragraph");
+            Assert(OutputRules.TitleRtf("a\tb\rc", null, 48).Contains("a\\tab b\\par c"), "tab and a lone CR survive as RTF controls");
+            Assert(OutputRules.TitleRtf("x", "Bad{Font};", 48).Contains("BadFont;"), "font name cannot break the font table");
+
+            List<double[]> cues = new List<double[]> { new double[] { 0, 1 }, new double[] { 1, 2.5 } }, free = new List<double[]>();
+            Assert(OutputRules.SubtitleConflict(cues, free) == null, "touching cues on an empty track pass");
+            Assert(OutputRules.SubtitleConflict(new List<double[]> { new double[] { 0, 1.2 }, new double[] { 1, 2 } }, free).StartsWith("Cue 1"), "overlapping cues are refused");
+            Assert(OutputRules.SubtitleConflict(cues, new List<double[]> { new double[] { 2, 4 } }).Contains("already on that track"), "a clip under a cue is refused");
+            Assert(OutputRules.SubtitleConflict(cues, new List<double[]> { new double[] { 2.5, 4 } }) == null, "an event right after the last cue passes");
+        }
+
+        // Offline media message, heavy-effect guard, transition overlap and the calibrated size estimate.
+        private static void PhaseZero()
+        {
+            string clip = "C:\\m\\clip_a.mp4", prefix = "VEGAS cannot read media: " + clip;
+            Assert(OutputRules.MediaRefusal(clip, true, true, false, true) == null, "usable media is accepted whatever the preference");
+            string named = OutputRules.MediaRefusal(clip, true, true, true, true);
+            Assert(named.StartsWith(prefix) && named.Contains("media pool entry") && named.Contains("Close media files when not the active application")
+                && named.Contains("Keep media open"), "offline pool entry names the preference when it is on");
+            string plain = OutputRules.MediaRefusal(clip, false, true, true, false);
+            Assert(plain.Contains("offline") && !plain.Contains("Close media files"), "the preference is not blamed when it is off");
+            Assert(!OutputRules.MediaRefusal(clip, false, true, true, null).Contains("Close media files"), "unknown preference: not blamed");
+            Assert(OutputRules.MediaRefusal(clip, false, false, false, true).StartsWith(prefix + " (VEGAS returned no media object"), "media VEGAS did not create");
+
+            Assert(OutputRules.HeavyEffect("Motion Blur", 2160) != null && OutputRules.HeavyEffect("denoise", 1440) != null
+                && OutputRules.HeavyEffect("AI Dehaze", 2160).Contains("allow_heavy"), "measured-slow effects are flagged above 1080p");
+            Assert(OutputRules.HeavyEffect("Motion Blur", 1080) == null && OutputRules.HeavyEffect("Unsharp Mask", 2160) == null && OutputRules.HeavyEffect(null, 2160) == null,
+                "1080p and other effects pass");
+
+            List<double[]> none = new List<double[]>(), before = new List<double[]> { new double[] { 0, 10.5 } }, after = new List<double[]> { new double[] { 9.5, 20 } };
+            Assert(OutputRules.TransitionOverlapWarning("in", 10, 20, 0.5, none).Contains("black"), "no neighbour: dip to black is warned");
+            Assert(OutputRules.TransitionOverlapWarning("in", 10, 20, 0.5, before) == null, "previous clip overlaps the fade-in");
+            Assert(OutputRules.TransitionOverlapWarning("in", 10, 20, 1.0, before) != null, "overlap shorter than the fade is warned");
+            Assert(OutputRules.TransitionOverlapWarning("out", 0, 10, 0.5, after) == null, "next clip overlaps the fade-out");
+            Assert(OutputRules.TransitionOverlapWarning("out", 0, 10, 0.5, new List<double[]> { new double[] { 9.8, 20 } }) != null,
+                "a clip that starts inside the fade-out does not cover it");
+
+            Assert(OutputRules.EstimateRenderBytes(80000000, 2.002, true) == (long)Math.Round(20020000 * OutputRules.GpuSizeFactor), "GPU estimate is calibrated");
+            Assert(OutputRules.EstimateRenderBytes(80000000, 2.002, false) == 20020000L && OutputRules.EstimateRenderBytes(0, 2, true) == null, "CPU estimate is plain; unknown stays unknown");
+            long measured = 24145793L, estimate = OutputRules.EstimateRenderBytes(80192000, 2.002, true).Value;
+            Assert(Math.Abs(estimate - measured) < measured * 0.05, "the calibrated estimate is within 5 % of the measured NVENC render");
+        }
+
+        // The approval card's words and numbers, and the panel's GPU/CPU preference note.
+        private static void ExportCard()
+        {
+            Equal("4K UHD", OutputRules.ResolutionLabel(3840, 2160), "UHD label");
+            Equal("4K UHD", OutputRules.ResolutionLabel(4096, 2160), "DCI 4K label");
+            Equal("2K QHD 1440p", OutputRules.ResolutionLabel(2560, 1440), "1440p label");
+            Equal("Full HD 1080p", OutputRules.ResolutionLabel(1920, 1080), "1080p label");
+            Equal("Full HD 1080p (vertical)", OutputRules.ResolutionLabel(1080, 1920), "vertical 1080p label");
+            Equal("HD 720p", OutputRules.ResolutionLabel(1280, 720), "720p label");
+            Equal("Unknown size", OutputRules.ResolutionLabel(0, 0), "missing size");
+            Equal("high", OutputRules.BitrateLevel(80000000, 3840, 2160, 59.94), "80 Mbps UHD60 is high");
+            Equal("medium", OutputRules.BitrateLevel(12000000, 1920, 1080, 60), "12 Mbps 1080p60 is medium");
+            Equal("low", OutputRules.BitrateLevel(4000000, 1920, 1080, 60), "4 Mbps 1080p60 is low");
+            Assert(OutputRules.BitrateLevel(0, 1920, 1080, 60) == null, "unknown bitrate has no level");
+            Assert(OutputRules.EstimateBytes(80000000, 121.2) == 1212000000L, "80 Mbps for 121.2 s is 1.212 GB");
+            Assert(OutputRules.EstimateBytes(0, 10) == null && OutputRules.EstimateBytes(1000, 0) == null, "no estimate without bitrate or duration");
+            Equal("1.2 GB", OutputRules.Bytes(1212000000L), "GB");
+            Equal("640 MB", OutputRules.Bytes(640000000L), "MB");
+            Equal("412.0 GB", OutputRules.Bytes(412000000000L), "free space");
+            Equal("1.5 TB", OutputRules.Bytes(1500000000000L), "TB");
+            Equal("unknown", OutputRules.Bytes(null), "unknown size");
+            Assert(OutputRules.UsesGpu("Internet UHD 2160p 59.94 fps (NVENC)") && !OutputRules.UsesGpu("Internet HD 1080p 59.94 fps"), "NVENC marks the GPU");
+            Assert(OutputRules.PreferenceNote("gpu", "Internet UHD 2160p 59.94 fps (NVENC)") == null
+                && OutputRules.PreferenceNote("cpu", "Internet HD 1080p 59.94 fps") == null, "a template that matches the preference needs no note");
+            Assert(OutputRules.PreferenceNote("gpu", "Internet HD 1080p 59.94 fps").Contains("prefers GPU")
+                && OutputRules.PreferenceNote("cpu", "Internet UHD 2160p 59.94 fps (NVENC)").Contains("prefers CPU"), "a mismatch is stated");
+            Assert(OutputRules.GpuNote("AVC (H.264)", "Internet UHD 2160p 59.94 fps (NVENC)") == null
+                && OutputRules.GpuNote("AVC (H.264)", "Internet HD 1080p 59.94 fps") != null, "GPU note unchanged");
         }
 
         private static void RenderReceipt()
@@ -237,6 +446,48 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.FrameRateVerdict(30, 30) == 0, "30 vs 30: nothing");
             Assert(OutputRules.FrameRateVerdict(30, 60) == 0, "slower source: nothing");
             Assert(OutputRules.FrameRateVerdict(0, 30) == 0, "no source");
+            double ntsc = 30000.0 / 1001;
+            double[] r = OutputRules.FrameRegion(510.6, 2, ntsc, 1000);
+            Assert(Math.Abs(r[0] * ntsc - 15303) < 1e-6 && Math.Abs(r[1] * ntsc - 60) < 1e-6, "off-grid start moves to the next frame, 60 frames");
+            r = OutputRules.FrameRegion(510.6101, 2, ntsc, 1000);
+            Assert(Math.Abs(r[0] * ntsc - 15303) < 1e-6, "a start rounded near a frame stays on that frame");
+            Assert(Math.Abs(OutputRules.FrameRegion(510.6, 3.3, ntsc, 1000)[1] * ntsc - 99) < 1e-6, "3.3 s is 99 frames");
+            r = OutputRules.FrameRegion(1, 1, 30, 10);
+            Assert(r[0] == 1 && r[1] == 1, "an on-grid region is unchanged");
+            Assert(Math.Abs(OutputRules.FrameRegion(0, 0.01, 30, 10)[1] - 1 / 30.0) < 1e-12, "at least one frame");
+            Assert(Math.Abs(OutputRules.FrameRegion(9.9, 0.1, ntsc, 9.95)[1] * ntsc - 2) < 1e-6, "no frame starts after the project end");
+        }
+
+        private static void Merge()
+        {
+            Assert(OutputRules.MergeLimitProblem(32, 32, 2000) == null, "32 tracks and 2000 events are allowed");
+            Assert(OutputRules.MergeLimitProblem(33, 0, 1) != null && OutputRules.MergeLimitProblem(0, 33, 1) != null, "33 typed tracks are refused");
+            Assert(OutputRules.MergeLimitProblem(1, 1, 2001).Contains("2001 events"), "2001 events are refused with the count");
+            Dictionary<string, int> none = new Dictionary<string, int> { { "track effects", 0 }, { "markers", 0 } };
+            Assert(OutputRules.MergeWarnings(1920, 1080, 29.97002997, 1920, 1080, 30000.0 / 1001, none).Count == 0, "29.97 and 30000/1001 are equal");
+            List<string> warnings = OutputRules.MergeWarnings(1920, 1080, 30, 1280, 720, 29.97,
+                new Dictionary<string, int> { { "track effects", 2 }, { "markers", 1 }, { "regions", 0 } });
+            Assert(warnings.Count == 4, "size, fps, track effects and markers: " + string.Join(" | ", warnings.ToArray()));
+            Assert(warnings[0].Contains("1280x720") && warnings[1].Contains("29.97 fps"), "size and fps are named");
+            Assert(warnings[2].StartsWith("2 track effects", StringComparison.Ordinal) && warnings[3].StartsWith("1 markers", StringComparison.Ordinal), "counts lead");
+            // The open project and the merged source are refused as save targets, even with overwrite.
+            Predicate<string> dirs = delegate(string s) { return s == "D:\\Out"; };
+            Predicate<string> merged = delegate(string s) { return OutputRules.SamePath(s, "D:\\Out\\b.veg"); };
+            Equal("Output would overwrite a project media source.", OutputRules.OutputProblem("D:\\Out\\B.VEG", true, true, delegate { return true; }, dirs, merged, null), "merged source kept");
+        }
+
+        private static void Palette()
+        {
+            Assert(Math.Abs(Theme.Contrast(0xFFFFFF, 0x000000) - 21) < 1e-9, "white on black is 21:1");
+            Assert(Math.Abs(Theme.Contrast(0x777777, 0xFFFFFF) - 4.478) < 0.001, "#777 on white is 4.48:1");
+            foreach (int back in Theme.Surfaces)
+            {
+                foreach (int fore in Theme.Texts)
+                    Assert(Theme.Contrast(fore, back) >= 4.5, "text " + fore.ToString("X6") + " on " + back.ToString("X6") + " is below 4.5:1");
+                foreach (int mark in Theme.Marks)
+                    Assert(Theme.Contrast(mark, back) >= 3, "mark " + mark.ToString("X6") + " on " + back.ToString("X6") + " is below 3:1");
+            }
+            Assert(Theme.Contrast(Theme.Base, Theme.Ink) >= 4.5, "text of a checked chip (base on white)");
         }
     }
 }
