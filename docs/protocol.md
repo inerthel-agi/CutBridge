@@ -71,7 +71,7 @@ written is kept and retried on the next tick, and no new request is claimed
 meanwhile (`reply_pending` in the heartbeat). Temporary files older than an hour
 are pruned. They contain local file paths: do not attach them to a public issue. No
 automatic retry of mutations. Agents submit a job, poll its result, and finish one job before
-submitting the next.
+submitting the next. The server can do that poll inside the submitting call: see "Inline wait".
 
 `cancel/<job_id>` (empty file) is the only signal outside the queue: the
 connector cannot read requests while a synchronous render runs, so
@@ -91,6 +91,28 @@ VEGAS object: it uses the main window handle the UI thread cached, and every
 window message it sends is bounded (250 ms per text read, 2 s for the click,
 1.5 s for the whole button search; the next attempt follows 2 s later). Signals are removed
 when the job finishes and on start.
+
+### Inline wait
+
+Python only: the mailbox, the request files and the connector are unchanged.
+After the MCP server queues a VEGAS job (any `vegas_*` tool except
+`vegas_cancel_render`), it polls the job every 0.1 s for up to `--wait-default`
+seconds (20 by default, 0 to 50; 0 returns the receipt at once) and answers with
+the same reply as `cutbridge_job_status`, plus `job_id` (and the receipt's
+`warnings`, `cues` and `version_mismatch` when present). The wait ends on
+`completed` or `failed`, on `connector_state: interrupted`, when a render is
+held (`awaiting_approval: true`, so the agent can tell the user), or at the
+limit, where the reply is still `pending` or `running`: poll `job_id`.
+Nothing is resubmitted, and a reply that cannot be read during the wait returns
+the receipt with `wait_error`, never an error without the `job_id`.
+
+`cutbridge_job_status` takes `wait_seconds` (0 to 50) and waits the same way,
+except that it keeps waiting on a held render. The VEGAS tools take no such
+argument: the wait is a server setting, so the tool list does not grow. The
+command line (`--call`) and `Bridge.call` in scripts do not wait unless asked
+(`--wait`, or the `default_wait` argument). The limit is 50 s because the MCP
+server handles one request at a time: during a wait the session answers nothing
+else, including `vegas_cancel_render`.
 
 ### Render approval and encoder preference
 

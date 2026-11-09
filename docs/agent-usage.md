@@ -27,8 +27,12 @@ unknown. Never guess a model from an application name or subscription.
    if the brief specifies resolution or frame rate. Do not erase existing work.
 5. Call `vegas_add_clips` with absolute source paths and explicit timeline start,
    duration, and source offset for each clip. Audio-only clips use the audio
-   track index. Each tool submits a job; poll `cutbridge_job_status` until its
-   state is `completed` or `failed` before submitting the next editor operation.
+   track index. Each tool submits a job and waits for it (20 s unless the server
+   was started with another `--wait-default`): the reply is the job's state with
+   its `job_id`. When it is still `pending` or `running`, poll
+   `cutbridge_job_status` (with `wait_seconds`, up to 50) until `completed` or
+   `failed` before submitting the next editor operation. A waiting call blocks
+   this MCP session, `vegas_cancel_render` included.
 6. Use `vegas_edit_event`, `vegas_split_event`, or `vegas_delete_event` for changes.
    Target events by `event_id` and pass the `project_token` and
    `expected_revision` from your latest read: a command prepared on an older

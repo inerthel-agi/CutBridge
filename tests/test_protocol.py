@@ -99,7 +99,7 @@ class ProtocolTests(unittest.TestCase):
     def test_gemini_wait_for_previous_is_stripped_but_other_extras_still_refused(self):
         self.initialize()
         seen = []
-        with patch.object(Bridge, "call", side_effect=lambda name, arguments: seen.append(arguments) or {"ok": True}):
+        with patch.object(Bridge, "call", side_effect=lambda name, arguments, wait=0: seen.append(arguments) or {"ok": True}):
             for value in (True, False):
                 self.assertFalse(self.call("cutbridge_status", {"wait_for_previous": value})["result"]["isError"])
         self.assertEqual(seen, [{}, {}])

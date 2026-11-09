@@ -366,6 +366,7 @@ class SchemaTests(unittest.TestCase):
         # 49169 with speed ramps, track motion, adjustment tracks, captions and proxies (five tools, about 1 kB each).
         # 52302 with cutbridge_transcribe and vegas_add_subtitles (about 1 kB and 2 kB).
         # 53425 with cutbridge_interpolate (about 1.1 kB).
+        # 53693 with cutbridge_job_status wait_seconds; the VEGAS tools wait by a server setting instead of 43 more arguments (about 2.5 kB).
         self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 53700)
 
 

@@ -15,7 +15,8 @@ IMAGE_BYTES_CAP = 1048576  # larger stills are returned as a path only
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 IMAGE_TOOLS = ("cutbridge_extract_frame", "cutbridge_contact_sheet")
 INSTRUCTIONS = ("Inspect VEGAS before editing. If you know your current model identity, call cutbridge_report_session to label this session, and update it when switching models; never guess. "
-                "Submit one VEGAS job, poll cutbridge_job_status until terminal, then continue. If a polled job reports connector_state interrupted, stop polling and ask the user to restart VEGAS. "
+                "One VEGAS job at a time. A VEGAS tool waits a short time for its job and returns the job's reply with job_id in the same call; "
+                "if state is still pending or running, poll cutbridge_job_status (wait_seconds up to 50) until terminal, then continue.If a job reports connector_state interrupted, stop polling and ask the user to restart VEGAS. "
                 "Target events by event_id and pass project_token and expected_revision from your latest get_project so stale commands are refused. "
                 "Failed mutations can have partial effects; compare revision_before/revision_after, inspect, and never replay automatically. "
                 "If cutbridge_status says disconnected, ask the user to open Tools > Extensions > CutBridge in VEGAS; never queue edits into an offline editor. "
@@ -75,11 +76,12 @@ def failure_text(error):
 
 
 class MCPServer:
-    def __init__(self, bridge, model=None):
+    def __init__(self, bridge, model=None, wait_default=0.0):
         self.bridge = bridge
         self.initialized = False
         self.presence = None
         self.model = model
+        self.wait_default = wait_default  # seconds a VEGAS tool waits for its job before answering (--wait-default)
 
     def close(self):
         if self.presence is not None:
@@ -151,7 +153,7 @@ class MCPServer:
                     if params["name"] == "cutbridge_report_session":
                         value = self.presence.report(validate_tool(params["name"], arguments))
                     else:
-                        value = self.bridge.call(params["name"], arguments)
+                        value = self.bridge.call(params["name"], arguments, self.wait_default)
                     content = [{"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False)}]
                     image = image_block(value) if params["name"] in IMAGE_TOOLS else None
                     if image:

@@ -54,7 +54,11 @@ def main():
     parser.add_argument("--wait", action="store_true", help="With --call: poll the queued job; exit 0 completed, 1 failed, 2 unresolved")
     parser.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS", help="Longest --wait (default 120)")
     parser.add_argument("--model", help="Optional declared model label for this MCP process; not auto-detected")
+    parser.add_argument("--wait-default", type=float, default=20.0, metavar="SECONDS",
+                        help="MCP server: how long a VEGAS tool waits for its job before answering (0 to 50, default 20; 0 returns the receipt at once)")
     options = parser.parse_args()
+    if not 0 <= options.wait_default <= 50:
+        parser.error("--wait-default must be between 0 and 50")
     # Error text can contain any character; never let a legacy console code page raise while reporting.
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(errors="backslashreplace")
@@ -85,7 +89,7 @@ def main():
                 print(f"Job {result['job_id']} is queued, not finished. Poll it: --call cutbridge_job_status "
                       "--arguments-file FILE (with {\"job_id\": ...}), or rerun with --wait.", file=sys.stderr)
         else:
-            MCPServer(Bridge(options.home), model=options.model).serve()
+            MCPServer(Bridge(options.home), model=options.model, wait_default=options.wait_default).serve()
             return 0
         # ASCII escapes keep the output intact whatever the console code page or PowerShell decoding.
         sys.stdout.write(json.dumps(result, ensure_ascii=True, allow_nan=False, indent=2) + "\n")

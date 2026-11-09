@@ -107,7 +107,10 @@ TOOLS = [
               "client_label": {"type": "string", "maxLength": 160}}, minProperties=1)),
     tool("cutbridge_status", "Check the local VEGAS connector and bridge directory.", obj({})),
     tool("cutbridge_job_status", "Poll a submitted job. Never automatically retry a failed edit.",
-         obj({"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}, ("job_id",))),
+         # The cap keeps the single-threaded MCP session responsive (docs/protocol.md "Inline wait").
+         obj({"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+              "wait_seconds": {"type": "number", "minimum": 0, "maximum": 50, "description": "Wait this long for a terminal state before answering."}},
+             ("job_id",))),
     tool("cutbridge_list_media", "List media files, or .veg projects with projects=true, in a local directory without following symlinks. Results are bounded.",
          obj({"directory": PATH, "recursive": {**BOOL, "default": False}, "projects": {**BOOL, "default": False}}, ("directory",))),
     tool("cutbridge_download_asset", "Download a direct public HTTPS asset and record supplied source and rights metadata. This does not verify a license. Returns a job to poll.",

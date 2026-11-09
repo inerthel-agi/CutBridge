@@ -1,5 +1,25 @@
 # Verification record
 
+## Inline wait, live check 2026-11-09 (connector 2b7746e9, VEGAS Pro 23; server driven over stdio, not by an agent client)
+
+A fresh `python -m cutbridge` process, driven with JSON-RPC lines on its standard input, against the running extension and an empty
+untitled project: 21 calls (15 `vegas_set_markers`, 6 `vegas_get_project`) each returned `completed` with `job_id` in the call that
+submitted it, 7.99 s in total. Median 0.327 s per call for both tools (0.325 to 0.746 s), about one 350 ms connector tick. The last
+`set_markers replace` removed the 14 test markers and the final revision equalled the first. With `--wait-default 0` the same tool
+returned the `pending` receipt in 0.017 s, and `cutbridge_job_status` with `wait_seconds: 10` then returned `completed` in 0.465 s.
+The heartbeat showed no claim error afterwards; the extension does not count deferred claims, so their frequency stays unmeasured
+(one call took 0.746 s, two ticks). Not checked: a held render, an interrupted connector, and a real agent client's time limit.
+
+## Inline wait, 2026-11-09 (offline)
+
+`tests/test_wait.py`, with a thread that claims and answers requests like the extension: a waited call returns the terminal reply
+and its `job_id`; the request file is unchanged; a failed job is returned once and nothing is queued again; at the limit the job is
+still queued and named; a held render returns at once from the submitting call and an explicit poll waits to its own limit; a stale
+heartbeat without `connector.lock` ends the wait as `interrupted`; an unreadable reply keeps the `job_id`; the server waits by its
+`--wait-default` and 0 turns it off; only `cutbridge_job_status` takes `wait_seconds`. Not measured: the latency through a real MCP client, each client's
+tool-call time limit, and how often a 0.1 s poll makes the extension defer a claim to its next tick (the simulated connector met
+that sharing violation and retried, as `Bridge.cs` does).
+
 ## Interpolation blocks inside a long shot, 2026-10-23 (Python live with the real RIFE; not a VEGAS check)
 
 `rife-ncnn-vulkan` 20221029 (`rife-v4.6`) on an NVIDIA GeForce RTX 5070 Ti, FFmpeg 8.1 with `hevc_nvenc`: an 8 s, 1280x720, 30 fps

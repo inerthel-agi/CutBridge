@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Inline wait (Python server only; the connector stays 0.7.0): a VEGAS tool
+  called through the MCP server waits up to `--wait-default` seconds (20 by
+  default, 0 to 50) and returns the job's reply with its `job_id` in the same
+  call. `cutbridge_job_status` takes `wait_seconds` (0 to 50). `--call` and
+  scripts keep the immediate receipt. Restart the MCP connection to get it.
+  Checked in VEGAS on an empty project (21 calls, median 0.33 s each); a held
+  render and an interrupted connector are covered by simulated tests only.
+
 ## 0.7.0 (2026-10-23)
 
 First published version since 0.5.0. It includes the connector 0.6.0 work,

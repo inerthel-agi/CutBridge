@@ -111,6 +111,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `--arguments`, `--arguments-file` | JSON object, file | `{}` | Arguments for `--call`. |
 | `--wait`, `--timeout` | Boolean, seconds | Off | With `--call`, poll the job; exit 0 completed, 1 failed, 2 unresolved. |
 | `--model` | String | None | Declare a model label for this MCP process; it does not select the model. |
+| `--wait-default` | Seconds, 0 to 50 | 20 | MCP server: how long a VEGAS tool waits for its job before answering. 0 returns the receipt at once. |
 | `-VegasAppPath` | Path | Detected | VEGAS application folder for the install, build, test and start scripts. |
 | `-Agents` | String array | `codex`, `claude`, `gemini` | Clients to register. Missing ones only warn unless named. |
 | `-PythonPath` | Path | First `python` on `PATH` | Interpreter registered with the clients (3.10 or later). |

@@ -615,13 +615,18 @@ class Bridge:
             pass
         return self._job_response(job_id) or reply
 
-    def wait(self, job_id, timeout=120.0, interval=0.5):
-        """Poll until the job is terminal, the connector is gone, or the timeout passes; returns the last status."""
+    def wait(self, job_id, timeout=120.0, interval=0.5, stop_on_approval=False):
+        """Poll until the job is terminal, the connector is gone, or the timeout passes; returns the last status.
+
+        stop_on_approval also returns a render held for the user's approval, so the agent can tell them at once.
+        """
         deadline = time.monotonic() + timeout
         while True:
             status = self.job_status(job_id)
+            result = status.get("result")
+            held = stop_on_approval and isinstance(result, dict) and result.get("awaiting_approval") is True
             if (status["state"] in ("completed", "failed") or status.get("connector_state") == "interrupted"
-                    or time.monotonic() >= deadline):
+                    or held or time.monotonic() >= deadline):
                 return status
             time.sleep(interval)
 
@@ -764,8 +769,27 @@ class Bridge:
             return self.home.parent / "media-cache"
         return absolute_path(root, directory=True, trusted=True, label="CUTBRIDGE_OUTPUT_ROOT") / "cutbridge-media-cache"
 
-    def call(self, name, arguments):
+    def call(self, name, arguments, default_wait=0.0):
+        """Run one tool. A tool that queued a VEGAS job then waits up to default_wait seconds for its terminal reply.
+
+        default_wait is 0 here (scripts and the CLI get the receipt at once, as before); the MCP server passes its
+        own. Nothing is ever resubmitted.
+        """
         arguments = validate_tool(name, arguments)
+        if name == "cutbridge_job_status" and arguments.get("wait_seconds"):
+            return self.wait(arguments["job_id"], arguments["wait_seconds"], 0.1)
+        receipt = self._route(name, arguments)
+        if not default_wait or not name.startswith("vegas_") or receipt.get("state") != "pending":
+            return receipt
+        try:
+            status = self.wait(receipt["job_id"], default_wait, 0.1, stop_on_approval=True)
+        except (ToolError, OSError, ValueError, TypeError) as error:
+            # The job is queued: an unreadable reply must not cost the agent its job_id.
+            return {**receipt, "wait_error": str(error) if isinstance(error, ToolError) else type(error).__name__}
+        extra = {key: receipt[key] for key in ("warnings", "cues", "version_mismatch") if key in receipt}
+        return {"job_id": receipt["job_id"], **extra, **status}
+
+    def _route(self, name, arguments):
         if name in ("vegas_add_clips", "vegas_probe_media", "vegas_replace_media"):
             paths = ([clip["path"] for clip in arguments["clips"]] if name == "vegas_add_clips"
                      else [item["path"] for item in arguments["items"]] if name == "vegas_replace_media" else arguments["paths"])
