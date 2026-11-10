@@ -175,13 +175,19 @@ TOOLS = [
          obj({"path": PATH, "output": PATH, "factor": {"type": "integer", "minimum": 2, "maximum": 6, "description": "2, 3, 4 or 6"},
               "overwrite": {**BOOL, "default": False}, "codec": {"type": "string", "enum": ["auto", "h264", "hevc"], "default": "auto"}},
          ("path", "output"))),
-    tool("cutbridge_fx_preview", "Preview in-house effects (GLSL shaders FFmpeg runs on the graphics card) on a source range: one strip of frames in the media cache. "
-         "A shader that does not compile is reported with its line. Without arguments: the effects with their parameters and levels. The source is only read. A sample to look at, not an approval.",
+    tool("cutbridge_fx_preview", "Preview in-house effects (GLSL shaders FFmpeg runs on the graphics card) on a source range, in the media cache: a strip of frames (at most 36) "
+         "or, with output clip, an H.264 clip of every frame (at most 600). beside shows another range next to it. checks report black entering at the edges and "
+         "frames changed outside the effects' windows. A shader that does not compile is reported with its line. Without arguments: the effects with their "
+         "parameters and levels. The source is only read. A sample, not an approval.",
          obj({"source": PATH, "start": TIME, "chain": FX_CHAIN,
-              "frames": {"type": "integer", "minimum": 1, "maximum": 36, "default": 15},
+              "frames": {"type": "integer", "minimum": 1, "maximum": 600, "default": 15},
               "step": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
-              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 384}})),
+              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 384},
+              "output": {"type": "string", "enum": ["strip", "clip"], "default": "strip"},
+              "beside": obj({"path": PATH, "start": TIME}, ("path", "start")),
+              "audio": {**BOOL, "default": False, "description": "Clip only: the source's first audio stream."},
+              "roi": {"type": "array", "minItems": 1, "maxItems": 4, "items": CROP, "description": "Regions (fractions) whose readability is measured."}})),
     tool("cutbridge_fx_bake", "Write one new clip per source range with the effects applied (try them with cutbridge_fx_preview first): video only, the source's size and frame rate, "
          "in output_dir with a receipt. The source is never written; a clip already written for the same request is reused. A job on the graphics card: "
          "the reply usually comes in the call, else poll cutbridge_job_status. A failure keeps the clips already written and is never retried.",
@@ -545,6 +551,20 @@ def validate_tool(name, arguments):
             raise ToolError("Pass source, start and chain to preview, or no argument to list the effects")
         if arguments:
             absolute_path(arguments["source"], file=True, label="arguments.source")
+            if "beside" in arguments:
+                absolute_path(arguments["beside"]["path"], file=True, label="arguments.beside.path")
+            for index, crop in enumerate(arguments.get("roi", [])):
+                validate_crop(crop, f"arguments.roi[{index}]")
+                if min(crop["width"], crop["height"]) < 0.01:
+                    raise ToolError(f"arguments.roi[{index}] must be at least 0.01 wide and high")
+            if arguments.get("output") == "clip":
+                layout = sorted(key for key in ("columns", "tile_width") if key in arguments) + (["step"] if arguments.get("step", 1) != 1 else [])
+                if layout:
+                    raise ToolError(f"arguments.{layout[0]} applies to a strip; a clip shows every frame at the source's rate")
+            elif arguments.get("frames", 15) > 36:
+                raise ToolError(f"arguments.frames must be at most 36 for a strip (got {arguments['frames']}); output clip takes up to 600")
+            elif arguments.get("audio"):
+                raise ToolError("arguments.audio needs output clip: a strip has no sound")
     elif name == "cutbridge_fx_bake":
         target = absolute_path(arguments["output_dir"], directory=True, label="arguments.output_dir")
         if not within_output_root(target / "clip.mp4"):

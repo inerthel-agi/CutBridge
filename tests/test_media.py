@@ -616,6 +616,27 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(fresh.exists(), "a builder may still be writing it")
         self.assertTrue(lookalike.exists(), "not a CutBridge staging name")
 
+    def test_a_video_is_published_cached_and_pruned_like_an_image(self):
+        key = "c" * 24
+
+        def build(base):
+            clip = base.with_suffix(".mp4")
+            clip.write_bytes(b"v" * 1000)
+            return {"kind": "video", "path": str(clip)}
+
+        result = media._cached(self.cache, key, build)
+        self.assertEqual((result["path"], result["bytes"], result["cached"]), (str(self.cache / f"{key}.mp4"), 1000, False))
+        self.assertEqual(sorted(path.name for path in self.cache.iterdir()), [f"{key}.json", f"{key}.mp4"], "no staging file left")
+        self.assertTrue(media._cached(self.cache, key, build)["cached"])
+        old = self.cache / f".{'5' * 24}-{'6' * 32}.mp4"   # a staging clip a crash left
+        old.write_bytes(b"x")
+        os.utime(old, (1000, 1000))
+        for suffix in (".json", ".mp4"):
+            os.utime(self.cache / f"{key}{suffix}", (1000, 1000))
+        with patch.object(media, "CACHE_LIMIT", 1500):
+            self.entry("a")
+        self.assertFalse((self.cache / f"{key}.mp4").exists() or old.exists())
+
     def test_a_failed_build_leaves_no_staging_file(self):
         def build(base):
             base.with_suffix(".jpg").write_bytes(b"partial")

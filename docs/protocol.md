@@ -679,8 +679,13 @@ destination and its sidecar must not exist.
   FFmpeg's `libplacebo` in the cache folder, so the filter names the shader
   without a path. FFmpeg exits 0 when a shader does not compile: the call fails
   on libplacebo's log instead and publishes nothing. `cutbridge_fx_preview`
-  also returns an image block when the strip is 1 MiB or smaller. Format and
-  rules: `docs/effects.md`.
+  also returns an image block when the strip is 1 MiB or smaller. With `output:
+  clip` it writes an H.264 clip (`kind: video`, at most 600 frames) under the
+  cache's staging name, checks its frame count and publishes it like an image;
+  a clip is never sent as an image block. `beside.path` is checked like
+  `source` and only read. The checks and observations come from grey copies
+  and FFmpeg `psnr`/`ssim` statistics written under the same staging name and
+  deleted with it. Format and rules: `docs/effects.md`.
 - Effects bake: `cutbridge_fx_bake` checks every requested range before any
   work (effect, values, range inside the source, constant frame rate, free
   space, `output_dir` not the media cache), then writes one clip per range:

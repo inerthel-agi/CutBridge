@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from cutbridge.bridge import EXPECTED_CONNECTOR, Bridge, default_home, read_json, strict_json, timestamp, utc_now, write_json
 from cutbridge.schemas import TOOL_MAP, ToolError, validate_tool
-from cutbridge.server import MCPServer
+from cutbridge.server import MCPServer, image_block
 
 
 REV = "0123456789abcdef"
@@ -489,6 +489,13 @@ class ServerTests(unittest.TestCase):
         for value in ('{"a":1,"a":2}', '{"a":1e999}', '{"a":Infinity}'):
             with self.assertRaises(ValueError):
                 strict_json(value)
+
+    def test_a_preview_clip_is_returned_as_a_path_not_an_image_block(self):
+        clip, still = Path(self.temp.name) / "preview.mp4", Path(self.temp.name) / "strip.jpg"
+        clip.write_bytes(b"not an image")
+        still.write_bytes(b"\xff\xd8 small jpeg")
+        self.assertIsNone(image_block({"kind": "video", "path": str(clip)}))
+        self.assertEqual(image_block({"kind": "image", "path": str(still)})["mimeType"], "image/jpeg")
 
     def test_absolute_script_invocation_from_other_cwd(self):
         script = Path(__file__).resolve().parents[1] / "cutbridge" / "__main__.py"

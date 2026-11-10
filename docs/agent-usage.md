@@ -318,20 +318,29 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   120 fps is the safest high rate) or `hevc`. The report warns when the result
   is HEVC above 60 fps or H.264 above 120 fps. Platform behaviour above 60 fps
   is not verified.
-- `cutbridge_fx_preview {source,start,chain[≤8]{effect,level?,anchor_frame?,params?},frames?=15,step?,columns?,tile_width?}`:
+- `cutbridge_fx_preview {source,start,chain[≤8]{effect,level?,anchor_frame?,params?},frames?=15,step?,columns?,tile_width?,output?,beside?{path,start},audio?,roi?[≤4]}`:
   one strip of frames with in-house effects applied (GLSL shaders that FFmpeg runs
   on the graphics card), to judge an effect before anything touches the timeline.
+  `output: clip` writes an H.264 clip of every frame instead (up to 600 frames,
+  960 pixels wide at most, returned as a path), so the user can judge it in
+  motion; `audio: true` adds the source's sound to the clip. `beside` puts
+  another range next to the result: the source's own path and `start` for the
+  untouched picture, or a reference the user allowed, matched by elapsed time.
   Without arguments it lists the effects with their parameters and levels. The
   source is only read; a shader that does not compile fails with its line. To
   write an effect, and for what the strip proves, read `docs/effects.md`. The
   reply's `exposure` compares each frame with the same frame without the effect
   and names the frame where it adds the most near-white pixels; a `warnings`
   entry means it washes the picture out (impact_bloom `medium` on a bright snowy
-  sky: 56 % near-white against 0.7 %; `light` with threshold 0.85: 4.6 %). Show
-  the strip to the user: they accept an effect, not the tool. Built in:
+  sky: 56 % near-white against 0.7 %; `light` with threshold 0.85: 4.6 %).
+  `checks.edges` reports black entering at an edge and `checks.outside_window`
+  frames changed outside the effects' declared windows; `observations` gives
+  flicker and, for each `roi` region (a crosshair, a kill feed), its SSIM
+  against the source. They are measurements, not approval. Show the strip or
+  the clip to the user: they accept an effect, not the tool. Built in:
   `chroma_zoom`, `transform_blur` (punch, shake, whips, with motion blur and
-  mirrored edges) and `impact_bloom`, accepted from still strips, not yet seen
-  in motion or in VEGAS. Use a
+  mirrored edges) and `impact_bloom`, accepted from still strips; their review
+  in motion awaits the user's verdict. Use a
   baked effect when the picture must move, split its colours or change speed;
   keep VEGAS's own effects for what they do live (a flicker, a plain flash, a
   focus pull, a grade).

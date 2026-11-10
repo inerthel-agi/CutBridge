@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Effects preview in motion (Python server only, no connector change):
+  `cutbridge_fx_preview` takes `output: clip` (an H.264 clip of every frame,
+  up to 600, returned as a path), `audio` (the source's sound in the clip),
+  `beside` (another range next to the result, matched by elapsed time: the
+  source itself or a reference) and `roi` (regions whose readability is
+  measured). Every reply now has `checks` (black entering at the edges, frames
+  changed outside the effects' declared windows) and `observations` (flicker,
+  region SSIM); they report and refuse nothing. A strip asked without the new
+  arguments is the same picture as in 0.8.0 (17 reference strips compared by
+  decoded pixels). The media cache now also keeps `.mp4` clips. Checked with
+  the real FFmpeg on synthetic files and on one OBS game recording (every frame
+  of clips with `beside` matched to the source); not checked in VEGAS. The
+  built-in effects' review in motion awaits the user's verdict.
+
 ## 0.8.0 (2026-11-10)
 
 The server and the connector must both be 0.8.0. The connector's code is the

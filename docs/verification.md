@@ -1,5 +1,61 @@
 # Verification record
 
+## Effects preview on a real recording, 2026-11-10 (Python with the real FFmpeg; not in VEGAS)
+
+Source: a 2560x1440 60 fps OBS game recording (H.264, time base 1/90000, stamps in whole milliseconds), 150 frames from
+59.0 s, the five built-in impact chains and a whip, each as a clip with sound, two regions and the source beside.
+
+- Defect found and fixed: `beside` stamped frames with `setpts=N*1/(60*TB)`, which truncates on a 1/90000 time base (1499
+  ticks instead of 1500), so the two sides of `hstack` drifted apart: frames 1 to 4 doubled, the effect 2 frames (33 ms) behind
+  its sound, the beside side one frame more, the last 2 frames lost; strips with `beside` were affected the same way. Synthetic
+  sources on a 1/15360 time base hid it. Frames are now stamped in integer ticks (`settb=1/60,setpts=N`). New test: both
+  sides of a clip and of a strip of a 1/90000 source show frame 30 + k (it failed before the fix with the same doubling).
+- After the fix, every frame of both sides of the five 150-frame clips matched to the source by timestamp (decoded from the
+  start, without seeking): 0 mismatch; the same check finds 278 on a clip made before the fix. Sound within 0.25 ms of the
+  source. Without `beside`, clips were already exact before the fix.
+- 349 Python tests pass, 0 publication findings; the 17 reference strips are still identical to 0.8.0 (pixels, bytes,
+  `exposure`).
+- Observed on that recording: the `impact_bloom` flash lands on the kill frame; the edge check reports `whip_out` (+19.4 points
+  on the left) because the move carries dark scenery into the band, with no black border on the frame; region SSIM of the
+  kill feed falls to 0.11 to 0.13 with `punch`, `shake` and the three-effect chain (unreadable for about 5 frames), 0.40 with
+  `chroma_zoom` `strong`, 0.89 with `impact_bloom` `strong`.
+
+Pending, not covered by the checks above:
+
+- Artistic verdict, the user's: six clips in motion with sound and the source beside (`chroma_zoom` `strong`,
+  `impact_bloom` `strong`, `punch`, `shake`, the three-effect chain, a `whip_out` then `whip_in`). The technical checks do not
+  stand for it.
+- VEGAS: nothing in this step runs in VEGAS (a preview only reads files and writes the media cache), so none was run and none
+  is required to close it.
+- Not checked: a call through a real MCP client (the server must be restarted to load the new arguments; the clip-as-path
+  reply is covered by a unit test), a reference with another aspect ratio beside, and the `libx264` fallback's determinism.
+
+## Effects preview in motion, 2026-11-10 (Python with the real FFmpeg on synthetic files only; not in VEGAS, no recording)
+
+348 Python tests pass (13 new), 0 publication findings. Tool list 57565 bytes (limit raised to 57600). On an NVIDIA GeForce RTX
+5070 Ti with FFmpeg 8.1, sources generated with `testsrc2`:
+
+- Same picture as 0.8.0: 17 strips (every level of every built-in effect, and a chain with `step` 2 and another layout) rendered
+  by the 0.8.0 code before the change and by the new code: identical decoded pixels, identical files, identical `exposure`.
+- Strip of 15 frames at 2560x1440 60 fps, median of five runs after a first: identity 1.47 s before, 1.43 s after; three
+  effects chained 1.41 s before, 1.45 s after (+3 %). With `beside` and two regions: 1.59 s.
+- Clip at 2560x1440 60 fps, three effects chained, `h264_nvenc`: 84 frames in 2.0 s (0.96 MB, 960x540); with `beside` and two
+  regions 2.3 s (1.9 MB, 1920x540); 600 frames in 4.2 s (6.6 MB); with `beside` and two regions 5.5 s (13.2 MB).
+- Twenty consecutive previews (strips and clips of 15 to 84 frames, four chains, fresh caches): no error, 35.3 s in all, at
+  most 2.2 s each.
+- Rendering tests: a clip holds every frame from `start` at the source's rate (frame 89 then 90 of a luma-step file); its sound
+  lasts as long as the picture within a frame; a source without sound gives a silent clip and a warning; `beside` with the
+  source itself and with a 15 fps copy shows the picture at the same elapsed time; the edge check reports a black band from
+  its anchor frame and stays silent on identity and on every built-in level tried on white; the window check reports a frame
+  changed after the window and stays silent inside it and on identity; a box blur lowers region SSIM under 0.9 (identity over
+  0.98); an alternating gain gives four luma reversals (identity none); the same request in two empty caches gives the same
+  decoded frames and measurements, strip and clip; a clip is cached, and a shader that does not compile leaves nothing.
+- Simulated only: a run that passes its deadline (a shader that never ends was not run: it could reset the graphics driver)
+  leaves nothing in the cache, for a strip and for a clip with sound and regions.
+
+Not checked: a preview clip of a real recording, its playback by the user, the three built-in effects judged in motion, OBS
+recordings' millisecond timestamps in a clip, a reference with another aspect ratio beside, and anything in VEGAS.
+
 ## Review fixes, 2026-11-10 (Python tests only; not in VEGAS)
 
 335 Python tests pass (14 new). Tool list 56484 bytes. Covered by simulated tests: a lost `render_check` job is stored as

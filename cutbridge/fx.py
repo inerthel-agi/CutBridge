@@ -2,7 +2,8 @@
 
 An effect is a folder of data: effect.json (parameters, levels) and shader.hook (GLSL in mpv's hook format). Parameter values are
 checked against the effect's own schema and written into the shader by this module as #define lines and generated functions: a
-caller's text never reaches the shader. This module previews a chain of effects as a strip of frames and bakes it into a new clip;
+caller's text never reaches the shader. This module previews a chain of effects as a strip of frames or a short clip, measured
+against the source, and bakes it into a new clip;
 the source is only read and nothing here touches VEGAS. See docs/effects.md.
 """
 import hashlib
@@ -330,48 +331,249 @@ def _exposure(fx, source, columns, frames, step):
     return {"exposure": {"peak": peak, "added_white_points": added}, "warnings": warnings}
 
 
-def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, tile_width=384):
-    """One strip of `frames` frames, every `step`-th from `start`, with the chain applied; cached like the other media images."""
-    from .media import _cached, _key, _run, _size, _tool
+BLACK = 16                 # grey luma at or below which a pixel is black (full-range grey, as media.frame_stats)
+BLACK_TABLE = bytes(int(value <= BLACK) for value in range(256))
+EDGE_BAND = 0.02           # share of the width or height measured along each edge
+EDGE_ADDED = 10            # percentage points of black an edge band may gain over the source before it is reported
+UNCHANGED_DB = 40          # PSNR at or above which a frame counts as the source's own
+FLICKER_STEP = 2           # luma levels a frame-to-frame change must reach to count as a flicker step
+ROI_SIZE = (160, 90)       # a region is cropped at full size, then measured at this size
+STAT = re.compile(r"n:(\d+) .*?(?:psnr_avg|All):(\S+)")   # one line per frame of FFmpeg's psnr or ssim stats_file
+CLIP_WIDTH = 960
+MAX_CLIP_FRAMES = 600
+# A preview clip is for looking at: smaller than a bake (the media cache holds 512 MiB), same order of encoders.
+CLIP_ENCODERS = (("h264_nvenc", ["-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0"]), ("libx264", ["-crf", "20", "-preset", "veryfast"]))
+
+
+def _even(value):
+    return 2 * max(1, round(value / 2))
+
+
+def _scores(path, frames):
+    """Per-frame values of a psnr or ssim stats_file in frame order; None unless it holds one line per frame."""
+    try:
+        values = [float(value) for _, value in STAT.findall(path.read_text("utf-8"))]   # float("inf") for identical frames
+    except (OSError, ValueError):
+        return None
+    return values if len(values) == frames else None
+
+
+def _edges(fx, source, frames, step):
+    """Black entering along each edge: percent of black pixels in a band of each grey frame, with the effect against without it."""
+    from .media import STATS_SIZE
+    width, height = STATS_SIZE
+    size, across, down = width * height, max(2, round(width * EDGE_BAND)), max(2, round(height * EDGE_BAND))
+
+    def bands(data, index):
+        frame = data[index * size:(index + 1) * size]
+        rows = [frame[y * width:(y + 1) * width] for y in range(height)]
+        parts = {"left": b"".join(row[:across] for row in rows), "right": b"".join(row[-across:] for row in rows),
+                 "top": frame[:down * width], "bottom": frame[-down * width:]}
+        return {side: 100 * part.translate(BLACK_TABLE).count(1) / len(part) for side, part in parts.items()}
+
+    found = []
+    for index in range(frames):
+        mine, plain = bands(fx, index), bands(source, index)
+        found += [{"frame": index * step, "side": side, "added_black_percent": round(mine[side] - plain[side], 1)}
+                  for side in mine if mine[side] - plain[side] > EDGE_ADDED]
+    return {"ok": not found, "found": found[:20], "found_total": len(found)}
+
+
+def _outside(scores, windows, step):
+    """Frames outside every effect's declared window (anchor - pre_frames .. anchor + post_frames) that differ from the source.
+    `window` is information in effect.json, so this reports and refuses nothing; an effect without one declares no frame."""
+    spans = [[anchor - window.get("pre_frames", 0), anchor + window.get("post_frames", 0)] for name, window, anchor in windows if window]
+    changed = [{"frame": index * step, "psnr_db": round(score, 1)} for index, score in enumerate(scores)
+               if score < UNCHANGED_DB and not any(low <= index * step <= high for low, high in spans)]
+    return {"ok": not changed, "windows": spans, "no_window": [name for name, window, _ in windows if not window],
+            "changed": changed[:20], "changed_total": len(changed)}
+
+
+def _flicker(lumas):
+    """Direction reversals of the mean luma between frames (counting changes of FLICKER_STEP levels or more) and the largest change."""
+    deltas = [after - before for before, after in zip(lumas, lumas[1:])]
+    steps = [delta for delta in deltas if abs(delta) >= FLICKER_STEP]
+    return sum(1 for a, b in zip(steps, steps[1:]) if a * b < 0), round(max((abs(delta) for delta in deltas), default=0.0), 1)
+
+
+def _beside(cache, beside, span, fps):
+    """What showing `span` frames of another range next to the result needs. Its frames are counted at its own nominal rate,
+    then timed at the source's: the same elapsed time lands side by side."""
+    from .media import _need_video, info
+    path = Path(beside["path"])
+    meta = info(path, cache)
+    video = _need_video(meta)
+    if not video.get("fps") or video.get("variable_rate"):
+        raise ToolError("beside needs a video with a constant frame rate; render it at a constant rate first")
+    rate = Fraction(video.get("nominal_fps") or video["fps"]).limit_denominator(1001)
+    first = round(beside["start"] * float(rate))
+    if first / float(rate) + (span - 0.5) / fps > meta["duration"]:
+        raise ToolError(f"beside: {span} frames from {beside['start']}s run past the end of {path.name} ({meta['duration']:.3f}s)")
+    stat = path.stat()
+    return {"path": path, "rate": rate, "first": first, "key": [str(path), stat.st_size, stat.st_mtime_ns, first],
+            "seek": [] if first == 0 else ["-ss", f"{(first - 0.5) / float(rate) + (video.get('start_time') or 0):.6f}"]}
+
+
+def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, tile_width=384, output="strip", beside=None, audio=False, roi=None):
+    """`frames` frames from `start` with the chain applied, as one strip (every `step`-th frame) or, with output "clip", an H.264 clip
+    of every frame; each measured against the same frames without the chain. Cached like the other media images.
+
+    `beside` ({path, start}) shows another range next to the result (the source's own for the untouched picture); `audio` puts the
+    source's first audio stream in a clip; `roi` lists regions (fractions of the frame) whose readability is measured.
+    """
+    from .media import STATS_SIZE, _cached, _key, _run, _size, _tool
+    clip, roi = output == "clip", roi or []
+    if clip and (step != 1 or frames > MAX_CLIP_FRAMES):
+        raise ToolError(f"A clip shows every frame (step 1), at most {MAX_CLIP_FRAMES}")
     span = (frames - 1) * step + 1   # every frame in between is rendered: the frame counter drives the animation
     facts = _range(cache, home, source, start, span, chain)
-    first, fps, shader = facts["first"], facts["fps"], facts["shader"]
+    first, fps, shader, rate, video = facts["first"], facts["fps"], facts["shader"], facts["rate"], facts["video"]
+    windows = [(entry["effect"], load(entry["effect"], home)["window"], entry.get("anchor_frame", 0)) for entry in chain]
+    other = _beside(cache, beside, span, fps) if beside else None
+    with_audio = clip and audio and any(stream["type"] == "audio" for stream in facts["meta"]["streams"])
     columns = min(columns, frames)
     rows = math.ceil(frames / columns)
+    ratio = (video.get("height") or 9) / (video.get("width") or 16)
+    clip_width = min(CLIP_WIDTH, video.get("width") or CLIP_WIDTH) // 2 * 2
 
     def build(base):
-        out, hook = base.with_suffix(".jpg"), base.with_suffix(".hook")
-        grey = {"fx": base.with_suffix(".fx.gray"), "source": base.with_suffix(".src.gray")}
+        out, hook = base.with_suffix(".mp4" if clip else ".jpg"), base.with_suffix(".hook")
+        files = {name: base.with_suffix(f".{name}") for name in ("fx.gray", "src.gray", "fxm.gray", "srcm.gray", "psnr.txt")}
+        files.update({f"roi{index}.txt": base.with_suffix(f".roi{index}.txt") for index in range(len(roi))})
         hook.write_text(shader, "utf-8", newline="\n")
-        pick, small = f"select='not(mod(n\\,{step}))'", f"scale={EXPOSURE_TILE[0]}:{EXPOSURE_TILE[1]},format=gray,tile={columns}x{rows}"
+        pick = f"select='not(mod(n\\,{step}))'"
+        small, measure = f"scale={EXPOSURE_TILE[0]}:{EXPOSURE_TILE[1]},format=gray", f"scale={STATS_SIZE[0]}:{STATS_SIZE[1]},format=gray"
+        # By rank at the exact rate, in integer ticks: N*1/(60*TB) truncates on a 1/90000 time base, and hstack then doubled frames.
+        stamp = f"settb={rate.denominator}/{rate.numerator},setpts=N"
+        fx_out = ["shown", "fx", "fxm", *(f"fxr{index}" for index in range(len(roi)))]
+        src_out = ["srcg0", "srcm", *(f"srcr{index}" for index in range(len(roi)))]
         # The shader is named without its folder (FFmpeg runs in the cache): a Windows path would need escaping inside a filter.
-        # Small grey copies of the same frames with and without the effect measure what the effect does to the exposure.
-        graph = (f"[0:v]trim=end_frame={span},split[raw][plain];[raw]libplacebo=custom_shader_path={hook.name},{pick},split[shown][fx];"
-                 f"[shown]scale={tile_width}:-2,tile={columns}x{rows}[strip];[fx]{small}[fxg];[plain]{pick},{small}[srcg]")
-        clock = time.monotonic()
+        parts = [f"[0:v]trim=end_frame={span},split[raw][plain]",
+                 f"[raw]libplacebo=custom_shader_path={hook.name},{pick},split={len(fx_out)}" + "".join(f"[{label}]" for label in fx_out),
+                 f"[plain]{pick},split={len(src_out)}" + "".join(f"[{label}]" for label in src_out)]
+        height = _even((tile_width if not clip else clip_width) * ratio)
+        if other:
+            parts.append(f"[1:v]settb={other['rate'].denominator}/{other['rate'].numerator},setpts=N,fps={rate.numerator}/{rate.denominator},"
+                         f"trim=end_frame={span},{pick},{stamp},format=yuv420p,scale=-2:{height}[right]")
+            left = f"[shown]{stamp},scale={tile_width if not clip else clip_width}:{height}[left];[left][right]hstack"
+        else:
+            left = f"[shown]{stamp},scale={clip_width}:-2" if clip else f"[shown]scale={tile_width}:-2"
+        parts.append(left + ("[view]" if clip else f",tile={columns}x{rows}[view]"))
+        # Small grey copies of the same frames with and without the effect: exposure and flicker at 64x36, edges and the frames
+        # the effect leaves alone at 320x180, and each region cropped at full size.
+        parts += [f"[fx]{small}[fxg]", f"[srcg0]{small}[srcg]", f"[fxm]{measure}[fxm1]", f"[srcm]{measure},split[srcm1][srcm2]",
+                  f"[fxm1][srcm1]psnr=stats_file={files['psnr.txt'].name}[fxm2]"]
+        for index, region in enumerate(roi):
+            crop = (f"crop=iw*{_float(region['width'])}:ih*{_float(region['height'])}:iw*{_float(region['x'])}:ih*{_float(region['y'])},"
+                    f"scale={ROI_SIZE[0]}:{ROI_SIZE[1]},format=gray")
+            parts += [f"[fxr{index}]{crop}[ra{index}]", f"[srcr{index}]{crop}[rb{index}]",
+                      f"[ra{index}][rb{index}]ssim=stats_file={files[f'roi{index}.txt'].name}[ro{index}]"]
+        inputs = [*facts["seek"], "-i", str(source), *([*other["seek"], "-i", str(other["path"])] if other else [])]
+        # passthrough: one raw picture per frame (the default rate conversion repeated a frame of an 8-frame range: measured).
+        measures = [part for label, name in (("fxg", "fx.gray"), ("srcg", "src.gray"), ("fxm2", "fxm.gray"), ("srcm2", "srcm.gray"))
+                    for part in ("-map", f"[{label}]", "-fps_mode", "passthrough", "-f", "rawvideo", files[name].name)]
+        for index in range(len(roi)):
+            measures += ["-map", f"[ro{index}]", "-f", "null", "-"]
+        warnings = []
+        if clip and audio and not with_audio:
+            warnings.append("The source has no audio stream; the clip is silent.")
+        clock, used = time.monotonic(), None
         try:
-            done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *facts["seek"], "-i", str(source), "-an",
-                         "-filter_complex", graph, "-map", "[strip]", "-frames:v", "1", "-q:v", "4", str(out),
-                         "-map", "[fxg]", "-frames:v", "1", "-f", "rawvideo", grey["fx"].name,
-                         "-map", "[srcg]", "-frames:v", "1", "-f", "rawvideo", grey["source"].name], 300, cwd=cache)
+            if clip:
+                needed = frames * (2 * (EXPOSURE_TILE[0] * EXPOSURE_TILE[1] + STATS_SIZE[0] * STATS_SIZE[1]) + 2 * clip_width * height)
+                free = shutil.disk_usage(cache).free
+                if free < 2 * needed:
+                    raise ToolError(f"Not enough free space for the preview clip in {cache}: about {2 * needed / 1e6:.0f} MB needed, {free / 1e6:.0f} MB free")
+                colour, _ = _probe(source)
+                tags = [part for field, value in colour.items() for part in (COLOUR_OPTIONS[field], value)]
+                # Input seek starts the sound half a frame before frame `first`; trim it so picture and sound start together.
+                sound = (["-map", "0:a:0", *(["-af", f"atrim=start={0.5 / fps:.6f},asetpts=PTS-STARTPTS"] if facts["seek"] else []),
+                          "-c:a", "aac", "-b:a", "160k"] if with_audio else ["-an"])
+                errors = []
+                for encoder, options in CLIP_ENCODERS:
+                    try:
+                        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *inputs, "-filter_complex", ";".join(parts),
+                                     "-map", "[view]", *sound, "-c:v", encoder, *options, "-pix_fmt", "yuv420p", "-fps_mode", "cfr",
+                                     "-r", f"{rate.numerator}/{rate.denominator}", "-t", f"{frames / fps:.6f}", *tags, "-movflags", "+faststart",
+                                     str(out), *measures], 300, cwd=cache)
+                    except ToolError as error:
+                        errors.append(f"{encoder}: {error}")
+                        out.unlink(missing_ok=True)
+                        continue
+                    used = encoder
+                    break
+                if used is None:
+                    raise ToolError("No encoder worked: " + " | ".join(errors))
+                if used != CLIP_ENCODERS[0][0]:
+                    warnings.append(f"Encoded on the processor ({used}): {errors[0][:200]}")
+            else:
+                done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *inputs, "-an",
+                             "-filter_complex", ";".join(parts), "-map", "[view]", "-frames:v", "1", "-q:v", "4", str(out), *measures], 300, cwd=cache)
             problem = shader_error(done.stderr.decode("utf-8", "replace"))
             if problem:
                 raise ToolError(problem)
             if not out.is_file():
                 raise ToolError("No frame was produced in that range")
-            measured = grey["fx"].is_file() and grey["source"].is_file()
-            exposure = _exposure(grey["fx"].read_bytes(), grey["source"].read_bytes(), columns, frames, step) if measured else {}
+            if clip and _probe(out, count=True)[1] != frames:
+                raise ToolError(f"The preview clip does not hold {frames} frames; the source's timestamps are not regular enough")
+            found = {name: path.read_bytes() for name, path in files.items() if name.endswith(".gray") and path.is_file()}
+            measured = {}
+            small_size, measure_size = EXPOSURE_TILE[0] * EXPOSURE_TILE[1], STATS_SIZE[0] * STATS_SIZE[1]
+            if len(found.get("fx.gray", b"")) == len(found.get("src.gray", b"")) == frames * small_size:
+                measured.update(_exposure(found["fx.gray"], found["src.gray"], 1, frames, step))   # one frame after another: one column
+                lumas = [[sum(data[index * small_size:(index + 1) * small_size]) / small_size for index in range(frames)]
+                         for data in (found["fx.gray"], found["src.gray"])]
+                reversals, jump = _flicker(lumas[0])
+                source_reversals, source_jump = _flicker(lumas[1])
+                measured["observations"] = {"flicker": {"reversals": reversals, "largest_change": jump, "source_reversals": source_reversals,
+                                                        "source_largest_change": source_jump}}
+            checks = {}
+            if len(found.get("fxm.gray", b"")) == len(found.get("srcm.gray", b"")) == frames * measure_size:
+                checks["edges"] = _edges(found["fxm.gray"], found["srcm.gray"], frames, step)
+            scores = _scores(files["psnr.txt"], frames)
+            if scores is not None:
+                checks["outside_window"] = _outside(scores, windows, step)
+            regions = []
+            for index, region in enumerate(roi):
+                values = _scores(files[f"roi{index}.txt"], frames)
+                if values is not None:
+                    low = min(range(frames), key=values.__getitem__)
+                    regions.append({**region, "ssim_min": round(values[low], 4), "frame": low * step, "ssim_mean": round(sum(values) / frames, 4)})
+            if regions:
+                measured.setdefault("observations", {})["roi"] = regions
+            measured["checks"] = checks
+            warnings = measured.pop("warnings", []) + warnings
+            edges, outside = checks.get("edges"), checks.get("outside_window")
+            if edges and not edges["ok"]:
+                first_found = edges["found"][0]
+                warnings.append(f"Black enters at the edges on {edges['found_total']} frame side(s), first frame {first_found['frame']} "
+                                f"({first_found['side']}, +{first_found['added_black_percent']} points): mirror coordinates outside the picture")
+            if outside and not outside["ok"]:
+                warnings.append(f"{outside['changed_total']} frame(s) outside the effects' declared windows differ from the source, first frame "
+                                f"{outside['changed'][0]['frame']} ({outside['changed'][0]['psnr_db']} dB)")
+            if not checks:
+                warnings.append("The picture measurements could not be read; checks are missing.")
         finally:
-            for path in grey.values():
+            for name, path in files.items():
                 path.unlink(missing_ok=True)
         width, height = _size(out)
-        return {"kind": "image", "path": str(out), "width": width, "height": height, "bytes": out.stat().st_size, "source": str(source),
-                "start": round(first / fps, 6), "start_frame": first, "fps": round(fps, 3), "frames": frames, "step": step,
-                "columns": columns, "rows": rows, "seconds": round(time.monotonic() - clock, 2), "chain": facts["chain"],
-                "order": "left to right, top to bottom", **exposure,
+        result = {"kind": "video" if clip else "image", "path": str(out), "width": width, "height": height, "bytes": out.stat().st_size,
+                  "source": str(source), "start": round(first / fps, 6), "start_frame": first, "fps": round(fps, 3), "frames": frames}
+        if clip:
+            result.update(duration=round(frames / fps, 6), audio=with_audio, encoder=used)
+        else:
+            result.update(step=step, columns=columns, rows=rows)
+        if other:
+            result["beside"] = {"path": str(other["path"]), "start": round(other["first"] / float(other["rate"]), 6), "start_frame": other["first"],
+                                "fps": round(float(other["rate"]), 3)}
+        result.update(seconds=round(time.monotonic() - clock, 2), chain=facts["chain"])
+        if not clip:
+            result["order"] = "left to right, top to bottom" + ("; in each tile the result, then beside" if other else "")
+        return {**result, **measured, "warnings": warnings,
                 "notes": "Frames are samples to look at. An effect is accepted by the user, not by this tool."}
     signature = hashlib.sha256(shader.encode("utf-8")).hexdigest()
-    return _cached(cache, _key(source, "fx_preview", first=first, frames=frames, step=step, columns=columns, tile_width=tile_width, shader=signature, exposure=1), build)
+    return _cached(cache, _key(source, "fx_preview", first=first, frames=frames, step=step, columns=columns, tile_width=tile_width, shader=signature,
+                               measures=2, output=output, beside=other and other["key"], audio=clip and audio, roi=roi), build)
 
 
 ENGINE = 1   # part of a clip's key: raise it when the same request would write a different clip
@@ -501,5 +703,5 @@ def bake(cache, home, item, output_dir, guard=None, plan=None):
 def call(cache, home, arguments):
     if "chain" not in arguments:
         return catalog(home)
-    options = {key: arguments[key] for key in ("frames", "step", "columns", "tile_width") if key in arguments}
+    options = {key: arguments[key] for key in ("frames", "step", "columns", "tile_width", "output", "beside", "audio", "roi") if key in arguments}
     return preview(cache, home, Path(arguments["source"]), arguments["start"], arguments["chain"], **options)

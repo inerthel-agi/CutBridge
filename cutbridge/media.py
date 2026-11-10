@@ -32,12 +32,13 @@ FONT = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf"
 SHOWINFO = re.compile(r"Parsed_showinfo_\d+ @ \w+\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
 SHOWINFO_N = re.compile(r"Parsed_showinfo_(\d+) @ \w+\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
 LEVEL = re.compile(r"pts_time:(\S+)\s+lavfi\.astats\.Overall\.RMS_level=(\S+)")
-# Only files CutBridge wrote: <24 hex>.json / .jpg / .png, and the VEGAS snapshots and previews the server named
-# (bridge.py: snapshot-<12 hex>-NN.png, preview-<12 hex>-NN.png). Anything else in the folder is never touched.
-CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png)|(?:snapshot|preview)-[0-9a-f]{12}-\d{2}\.png")
-# A builder's staging image (_cached); one older than an hour was left by a crash.
-STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png)")
+# Only files CutBridge wrote: <24 hex>.json / .jpg / .png / .mp4 (fx_preview clips), and the VEGAS snapshots and previews the
+# server named (bridge.py: snapshot-<12 hex>-NN.png, preview-<12 hex>-NN.png). Anything else in the folder is never touched.
+CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png|mp4)|(?:snapshot|preview)-[0-9a-f]{12}-\d{2}\.png")
+# A builder's staging file (_cached); one older than an hour was left by a crash.
+STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png|mp4)")
 STALE_STAGING = 3600
+FILE_KINDS = ("image", "video")   # cached results published as a file beside their metadata
 CACHE_VERSION = 4  # bump when a stored result changes shape (3: images published complete, never written in place; 4: unexpected_black capped, with its total)
 MAX_LISTED_MEDIA = 2000
 MAX_LISTED_ENTRIES = 10000
@@ -128,7 +129,7 @@ def _cached(cache, key, build):
         try:
             result = json.loads(store.read_text("utf-8"))
             # The image name derives from the key, so a hit always stays inside this cache.
-            image = store.with_suffix(Path(result["path"]).suffix) if result["kind"] == "image" else None
+            image = store.with_suffix(Path(result["path"]).suffix) if result["kind"] in FILE_KINDS else None
             if image is None or image.is_file():  # pruning may remove an image first
                 _touch(store, image)  # a hit counts as use, so pruning is least-recently-used
                 return {**result, **({"path": str(image)} if image else {}), "cached": True}
@@ -137,7 +138,7 @@ def _cached(cache, key, build):
     staging = cache / f".{key}-{uuid.uuid4().hex}"  # builders add the image suffix
     try:
         result = build(staging)
-        if result["kind"] == "image":
+        if result["kind"] in FILE_KINDS:
             image = store.with_suffix(Path(result["path"]).suffix)
             try:
                 publish_new(Path(result["path"]), image)

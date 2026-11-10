@@ -33,9 +33,10 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   from the path the user configured (`CUTBRIDGE_RIFE`, `PATH`, `work/tools/rife`),
   never downloads or installs anything, and uses no network. The FRAME RATE
   choice is set in the panel only; an agent can still pass `factor` itself.
-- **Effects are shader files.** `cutbridge_fx_preview` reads a source and the
-  effect folders (`work/effects` or `CUTBRIDGE_EFFECTS`, then the built-in ones)
-  and writes a strip of frames to the media cache, nothing else.
+- **Effects are shader files.** `cutbridge_fx_preview` reads a source, the
+  `beside` file when one is given, and the effect folders (`work/effects` or
+  `CUTBRIDGE_EFFECTS`, then the built-in ones) and writes a strip of frames, or
+  a short preview clip, to the media cache, nothing else.
   `cutbridge_fx_bake` writes new clips and their receipts into the `output_dir`
   it is given (inside `CUTBRIDGE_OUTPUT_ROOT` when that is set): never the
   source, never over an existing file, and it has no `overwrite`. Baked clips

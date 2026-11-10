@@ -405,7 +405,8 @@ class SchemaTests(unittest.TestCase):
         # 56484 with list_media pages, audio_levels series and check_render allowed_black, paid for by shorter descriptions.
         # 56469 with list_media match and check_render background, likewise.
         # 56484 with list_media token and a typed sort, paid for by a shorter list_media description.
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 56500)
+        # 57565 with cutbridge_fx_preview output clip, beside, audio and roi (about 1.1 kB; effects engine v2, step 1).
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 57600)
 
 
 if __name__ == "__main__":
