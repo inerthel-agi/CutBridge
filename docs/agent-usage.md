@@ -17,7 +17,15 @@ unknown. Never guess a model from an application name or subscription.
    If `server.restart_needed` is true, your tool list is outdated: ask the user
    to restart the CutBridge MCP connection. Report a `version_mismatch`.
 3. Call `cutbridge_list_media`, then `vegas_probe_media` to obtain actual source
-   durations. Call `vegas_get_project` before editing an existing timeline.
+   durations. The listing is paged (`limit`, default 100, at most 500): follow
+   `next_offset` and pass the `token` of the same reply with it, with the same
+   other arguments. A listing that changed between pages (a file added, removed
+   or renamed) is refused rather than skipped: start again from `offset` 0.
+   `sort: newest` puts recent recordings first and each file has
+   its `modified` time (UTC). `match` keeps names that contain it (any case),
+   such as a recording date. `total` counts every match; `truncated` means the
+   scan itself stopped at a cap (2,000 media or 10,000 entries), so a newest-first
+   order then covers only what was scanned. Call `vegas_get_project` before editing an existing timeline.
    Inspection is paged (500 events per call): while `next_offset` is not null,
    call again with that `offset` and the `revision` you received as
    `expected_revision`. Filter with `track_indices` and `start`/`end` for large
@@ -60,7 +68,10 @@ unknown. Never guess a model from an application name or subscription.
    follow the plan in VEGAS. Make titles and counters with `vegas_add_generated` (native text, no PNG needed).
    Title `size` is relative to the frame, not pixels: 24 is about 9% of the frame height, 120 about 45%.
    Check framing, grade and titles with `vegas_snapshot` (a PNG of the timeline frame, no render) and measure it
-   with `cutbridge_frame_stats` at time 0. `vegas_snapshot`, `vegas_preview_effect` and `vegas_add_generated` are
+   with `cutbridge_frame_stats` at time 0. A snapshot shows the project frame
+   that holds its time, so on a 59.94 fps project a 60 fps clip can show the
+   frame before the one you planned (1.900 s showed the frame of 1.885 s); judge
+   a one-frame effect on a render, or snapshot one frame later. `vegas_snapshot`, `vegas_preview_effect` and `vegas_add_generated` are
    refused while `close_media_on_focus_loss` is true in `cutbridge_status` (with it, VEGAS once froze on a title): ask
    the user to turn on Keep media open in the panel; it then stays on across VEGAS restarts. On slowed clips, `vegas_edit_event resample_mode: disable` avoids
    blended ghost frames.
@@ -115,10 +126,16 @@ unknown. Never guess a model from an application name or subscription.
    true peak, decoded duration, decode errors, size and frame rate. Pass `expect`
    with the plan's values: `lufs_min`/`lufs_max` around the target, `true_peak_max`,
    the planned hard `cuts`, and `frames` checks at key moments (`min_luma` where
-   a frame must not be dark). Call a render
-   clean only when `ok` is true and there are no black intervals. Report those
+   a frame must not be dark), and `allowed_black` with the planned black spans
+   (a fade to black, a black card): black inside them is kept in the measurements
+   but not reported as a problem, and black outside them is listed under
+   `unexpected_black` (the first 200; `unexpected_black_total` counts all, and
+   the problem covers all). Each span needs `end` greater than `start`. Call a
+   render clean only when `ok` is true and no black
+   interval lies outside `allowed_black`. Report those
    measurements, not a viewing you did not do. It decodes the whole file, so a
-   long render can take minutes and may exceed a short client tool timeout.
+   long render can take minutes: pass `background: true` to get a job and poll
+   `cutbridge_job_status` (one check at a time) instead of holding the session.
 10. Audit the render against the plan before calling it done:
    - Cuts: `cutbridge_detect kind=scenes` on the render. Every planned cut should
      appear within a frame; `short_shots` are flash frames to fix.
@@ -256,9 +273,10 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   fast. Unused cells are grey; across a gap in the file tile times repeat and
   `repeated_tiles` says so. Start with a coarse sheet of the whole file, then a
   finer one on the range that matters.
-- `cutbridge_audio_levels {path,start?,end?,window?,audio_stream?}`: RMS dBFS
-  per window (`time` is the window start; the window is chosen automatically and
-  returned) and the eight loudest windows. `audio_stream` is the audio rank
+- `cutbridge_audio_levels {path,start?,end?,window?,audio_stream?,series?}`: the
+  eight loudest windows, `rms_db_min`/`rms_db_max` and `silent_windows` (the
+  window is chosen automatically and returned); `series: true` adds every window
+  as `levels` (`time` is the window start), about 35 characters each. `audio_stream` is the audio rank
   (default 0); the reply says how many audio streams exist. It shows where sound
   peaks or drops out; it cannot tell speech from game noise.
 - `cutbridge_frame_stats {path,times[≤64],crop?}`: numbers per frame, in one
@@ -300,6 +318,36 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   120 fps is the safest high rate) or `hevc`. The report warns when the result
   is HEVC above 60 fps or H.264 above 120 fps. Platform behaviour above 60 fps
   is not verified.
+- `cutbridge_fx_preview {source,start,chain[≤8]{effect,level?,anchor_frame?,params?},frames?=15,step?,columns?,tile_width?}`:
+  one strip of frames with in-house effects applied (GLSL shaders that FFmpeg runs
+  on the graphics card), to judge an effect before anything touches the timeline.
+  Without arguments it lists the effects with their parameters and levels. The
+  source is only read; a shader that does not compile fails with its line. To
+  write an effect, and for what the strip proves, read `docs/effects.md`. The
+  reply's `exposure` compares each frame with the same frame without the effect
+  and names the frame where it adds the most near-white pixels; a `warnings`
+  entry means it washes the picture out (impact_bloom `medium` on a bright snowy
+  sky: 56 % near-white against 0.7 %; `light` with threshold 0.85: 4.6 %). Show
+  the strip to the user: they accept an effect, not the tool. Built in:
+  `chroma_zoom`, `transform_blur` (punch, shake, whips, with motion blur and
+  mirrored edges) and `impact_bloom`, accepted from still strips, not yet seen
+  in motion or in VEGAS. Use a
+  baked effect when the picture must move, split its colours or change speed;
+  keep VEGAS's own effects for what they do live (a flicker, a plain flash, a
+  focus pull, a grade).
+- `cutbridge_fx_bake {output_dir,bakes[≤32]{source,start,frames[≤3600],chain}}`:
+  writes one new clip per range with the chain applied: video only, the source's
+  size and frame rate, plus a receipt. `start` is in **source** seconds and snaps
+  to a frame; for an event, source time = `offset` + (timeline time - event
+  `start`) x `rate`. The reply lists each clip with `output`, `frames`,
+  `duration`, `source.start` and `cache_hit`; it usually arrives in the call,
+  otherwise poll `cutbridge_job_status`. The same request reuses its clip. A
+  failure keeps the clips already written (`result.bakes`) and is not retried.
+  Use a folder next to the montage for `output_dir`, never the media cache. The
+  source is never written. Place a baked clip (checked in VEGAS 2026-11-10) with
+  `vegas_add_clips` on the video track above the source
+  event, at the same timeline start and `duration`, with `include_audio: false`,
+  leaving the source event and its sound in place.
 - `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?}`:
   one JPEG of chosen frames, from one or several files, each in a 16:9 cell
   (grey bars keep its shape) with its label (default: number, file, time). Use it

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from cutbridge import schemas
-from cutbridge.schemas import TOOL_MAP, TOOLS, ToolError, download_suffix_error, validate_tool
+from cutbridge.schemas import FX_CHAIN, PARAMETER, TOOL_MAP, TOOLS, ToolError, download_suffix_error, validate_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 REV = "0123456789abcdef"
@@ -352,6 +352,39 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1], "presets": ["a"] * 7})
 
+    def test_list_media_sort_and_token_are_validated(self):
+        directory = str(Path(__file__).resolve().parent)
+        for value in ("path", "newest"):
+            self.assertEqual(validate_tool("cutbridge_list_media", {"directory": directory, "sort": value})["sort"], value)
+        for value in ("typo", "Newest", "", 123, None, True, ["path"]):
+            with self.subTest(value=value), self.assertRaisesRegex(ToolError, "arguments.sort"):
+                validate_tool("cutbridge_list_media", {"directory": directory, "sort": value})
+        validate_tool("cutbridge_list_media", {"directory": directory, "offset": 2, "token": "0" * 16})
+        with self.assertRaisesRegex(ToolError, "arguments.token"):
+            validate_tool("cutbridge_list_media", {"directory": directory, "offset": 2, "token": 5})
+
+    def test_every_constrained_schema_declares_its_type(self):
+        constraints = {"enum", "pattern", "minimum", "maximum", "exclusiveMinimum", "minLength", "maxLength", "minItems",
+                       "maxItems", "items", "properties", "required", "minProperties", "maxProperties"}
+
+        def nodes(schema, label):
+            yield label, schema
+            for key, child in schema.get("properties", {}).items():
+                yield from nodes(child, f"{label}.{key}")
+            if isinstance(schema.get("items"), dict):
+                yield from nodes(schema["items"], f"{label}[]")
+
+        roots = [(entry["name"], entry["inputSchema"]) for entry in TOOLS] + [("PARAMETER", PARAMETER), ("FX_CHAIN", FX_CHAIN)]
+        untyped = [label for name, root in roots for label, node in nodes(root, name) if constraints & node.keys() and "type" not in node]
+        self.assertEqual(untyped, [], "validate() ignores the constraints of a schema without type")
+
+    def test_allowed_black_ranges_must_have_a_length(self):
+        here = str(Path(__file__).resolve())
+        for span in ({"start": 9, "end": 1}, {"start": 5, "end": 5}):
+            with self.subTest(span=span), self.assertRaisesRegex(ToolError, r"allowed_black\[0\]"):
+                validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [span]}})
+        validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [{"start": 1, "end": 2}]}})
+
     # PROTO-15
     def test_tool_list_stays_within_its_size_budget(self):
         # Every tools/list turn pays for this in client context. Measured 27557 bytes with vegas_merge_project and
@@ -367,7 +400,12 @@ class SchemaTests(unittest.TestCase):
         # 52302 with cutbridge_transcribe and vegas_add_subtitles (about 1 kB and 2 kB).
         # 53425 with cutbridge_interpolate (about 1.1 kB).
         # 53693 with cutbridge_job_status wait_seconds; the VEGAS tools wait by a server setting instead of 43 more arguments (about 2.5 kB).
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 53700)
+        # 55181 with cutbridge_fx_preview (about 1.5 kB: it also lists the effects, instead of a second tool).
+        # 56468 with cutbridge_fx_bake (about 1.3 kB; its chain items are advertised short and checked against cutbridge_fx_preview's).
+        # 56484 with list_media pages, audio_levels series and check_render allowed_black, paid for by shorter descriptions.
+        # 56469 with list_media match and check_render background, likewise.
+        # 56484 with list_media token and a typed sort, paid for by a shorter list_media description.
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 56500)
 
 
 if __name__ == "__main__":

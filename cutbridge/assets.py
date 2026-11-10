@@ -24,7 +24,15 @@ from .schemas import ToolError, output_path
 DOWNLOAD_TIMEOUT = 60  # total seconds for one download, redirects included
 MAX_REDIRECTS = 5
 JOB_GRACE = 300  # seconds a live download thread may outlive the job's expiry before it is called lost
-BACKGROUND_KINDS = ("asset_download", "frame_interpolation")   # jobs a thread of this process runs and records in responses/
+BACKGROUND_KINDS = ("asset_download", "frame_interpolation", "fx_bake", "render_check")   # jobs a thread of this process runs and records in responses/
+LOST = {"asset_download": "The downloader stopped or exceeded its deadline. The job was not replayed; inspect destination before starting a new download.",
+        "frame_interpolation": "The interpolation job stopped or exceeded its deadline. It was not replayed. The output file appears only when complete: "
+                               "check that it does not exist before starting again.",
+        "fx_bake": "The bake job stopped or exceeded its deadline. It was not replayed. Clips appear only when complete, each with its receipt: "
+                   "the same request reuses those already written.",
+        "render_check": "The render check stopped or exceeded its deadline. It was not replayed. It only reads the render (its "
+                        "measurements go to the media cache) and changes neither source media nor the timeline: run "
+                        "cutbridge_check_render again if the check is still wanted."}
 STALE_PARTIAL = 3600  # an abandoned partial file this old may be replaced
 MIN_FREE_MARGIN = 16 * 1024 * 1024
 URL_SAFE = "/%:@!$&'()*+,;=-._~"
@@ -407,6 +415,21 @@ def publishing(path, reply, output):
             raise ToolError("The output was written but its completion could not be recorded, so it was removed. Start the job again.")
 
 
+@contextmanager
+def unsettled(path):
+    """Around one publication of a job that writes several files: hold download.lock and refuse once the job is terminal.
+
+    A poller can call the job lost and store a failure; under the same lock nothing more is published after that was served.
+    """
+    try:
+        with file_lock(path.parent / "download.lock", timeout=60):
+            if _terminal(_current(path)):
+                raise ToolError("This job was already reported failed (it passed its deadline); nothing more was published.")
+            yield
+    except TimeoutError as error:
+        raise ToolError("The job's reply stayed locked; nothing more was published.") from error
+
+
 def run_download(path, job_id, arguments):
     """Thread body of a download job: run it and record the outcome without ever raising."""
     try:
@@ -446,11 +469,7 @@ def download_job_state(response, thread, path=None, now=None):
         lost = True
     if not lost:
         return response
-    failed = {"id": response.get("id"), "state": "failed", "kind": kind,
-              "error": ("The downloader stopped or exceeded its deadline. The job was not replayed; inspect destination before starting a new download."
-                        if kind == "asset_download" else
-                        "The interpolation job stopped or exceeded its deadline. It was not replayed. The output file appears only when complete: "
-                        "check that it does not exist before starting again.")}
+    failed = {"id": response.get("id"), "state": "failed", "kind": kind, "error": LOST[kind]}
     if path is None:
         return failed
     stored = finish_download(path, failed)

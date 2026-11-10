@@ -19,6 +19,7 @@ import stat
 import subprocess
 import time
 import uuid
+from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 
@@ -37,7 +38,7 @@ CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png)|(?:snapshot|preview)-[0
 # A builder's staging image (_cached); one older than an hour was left by a crash.
 STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png)")
 STALE_STAGING = 3600
-CACHE_VERSION = 3  # bump when a stored result changes shape (3: images published complete, never written in place)
+CACHE_VERSION = 4  # bump when a stored result changes shape (3: images published complete, never written in place; 4: unexpected_black capped, with its total)
 MAX_LISTED_MEDIA = 2000
 MAX_LISTED_ENTRIES = 10000
 NAME_SURROGATE = 0x20000000  # reparse tag bit set for symlinks and junctions only
@@ -54,9 +55,9 @@ def _tool(name):
     return path
 
 
-def _run(cmd, timeout):
+def _run(cmd, timeout, cwd=None):
     try:
-        done = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        done = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, cwd=cwd)
     except subprocess.TimeoutExpired as error:
         raise ToolError(f"{Path(cmd[0]).stem} exceeded {timeout}s; nothing was changed") from error
     if done.returncode:
@@ -526,7 +527,7 @@ def master_audio(path, cache, output, target_lufs=-14.0, true_peak_max=-1.0, ove
             "notes": "Only the first audio stream is kept (AAC 256 kb/s, 48 kHz); video streams are copied without re-encoding."}
 
 
-def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0):
+def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0, series=False):
     meta = info(path, cache)
     streams = sum(1 for stream in meta["streams"] if stream["type"] == "audio")
     if not streams or meta["duration"] is None:
@@ -554,7 +555,15 @@ def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0):
         return {"kind": "levels", "path": str(path), "window": window, "windows": len(levels), "levels": levels,
                 "loudest": loud, "audio_stream": audio_stream, "audio_stream_count": streams, "warnings": warnings,
                 "unit": "dBFS RMS per window; null means digital silence"}
-    return _cached(cache, _key(path, "levels", start=start, end=end, window=window, audio_stream=audio_stream), build)
+    result = _cached(cache, _key(path, "levels", start=start, end=end, window=window, audio_stream=audio_stream), build)
+    if series:
+        return result
+    # Compact by default: one row per window costs about 35 characters of client context (450 rows for 7 minutes at 1 s).
+    measured = [item["rms_db"] for item in result["levels"] if item["rms_db"] is not None]
+    compact = {key: value for key, value in result.items() if key != "levels"}
+    return {**compact, "range": [round(start, 3), round(end, 3)], "rms_db_min": min(measured, default=None),
+            "rms_db_max": max(measured, default=None), "silent_windows": len(result["levels"]) - len(measured),
+            "series": "omitted; pass series=true for every window"}
 
 
 SILENCE_START = re.compile(r"silence_start:\s*(-?[\d.]+)")
@@ -799,7 +808,20 @@ CUT_THRESHOLD = 6
 MAX_BLACK_LISTED = 200
 
 
-def _expect_problems(expect, result, scene_changes=(), frames=()):
+def _outside(intervals, allowed):
+    """The parts of intervals not covered by the allowed [start, end] ranges (a planned fade to black, a black title card)."""
+    if any(span["end"] <= span["start"] for span in allowed):
+        raise ToolError("allowed_black ranges need end greater than start")   # an inverted range doubles the pieces at every pass
+    left = []
+    for item in intervals:
+        pieces = [(item["start"], item["end"])]
+        for span in allowed:
+            pieces = [part for a, b in pieces for part in ((a, min(b, span["start"])), (max(a, span["end"]), b)) if part[1] - part[0] > 1e-6]
+        left += [{"start": round(a, 6), "end": round(b, 6), "duration": round(b - a, 6)} for a, b in pieces]
+    return left
+
+
+def _expect_problems(expect, result, scene_changes=(), frames=(), unexpected=()):
     problems = []
     fps = result["fps"] or 0
     seconds = result["decoded_seconds"] if result["decoded_seconds"] is not None else result["container_duration"]
@@ -811,6 +833,10 @@ def _expect_problems(expect, result, scene_changes=(), frames=()):
         problems.append(f"frame rate is {fps}, expected {expect['fps']}")
     if "duration" in expect and (seconds is None or abs(seconds - expect["duration"]) > max(0.1, 2 / fps if fps else 0)):
         problems.append(f"duration is {seconds}, expected {expect['duration']}")
+    if unexpected:   # every fragment, not only the listed ones
+        first, last = unexpected[0], unexpected[-1]
+        problems.append(f"{len(unexpected)} black interval(s) outside allowed_black, first {first['start']}-{first['end']} s"
+                        + (f", last {last['start']}-{last['end']} s" if len(unexpected) > 1 else ""))
     if "max_black_seconds" in expect and (result["black_seconds"] or 0) > expect["max_black_seconds"]:
         problems.append(f"black for {result['black_seconds']} s, more than the allowed {expect['max_black_seconds']} s")
     lufs, peak = result["integrated_lufs"], result["true_peak_dbfs"]
@@ -865,6 +891,7 @@ def render_check(path, cache, black_min_duration=None, expect=None):
         for index, a, b, c in BLACK.findall(log):
             found.get(index, []).append({"start": float(a), "end": float(b), "duration": float(c)})
         black, mostly = found["0"], found["1"]
+        unexpected = _outside(black, expect["allowed_black"]) if "allowed_black" in expect else []
         loud = LOUDNESS.search(log) if audio else None
         number = lambda text: None if text == "-inf" else float(text)
         seconds, frames = re.findall(r"out_time_us=(\d+)", progress), re.findall(r"\bframe=(\d+)", progress)
@@ -879,7 +906,7 @@ def render_check(path, cache, black_min_duration=None, expect=None):
             problems.append(f"Only {decoded} s were decoded but the file declares {reference} s")
         if video is not None and fps and minimum > 1 / fps:
             warnings.append(f"black_min_duration {minimum} s is longer than one frame ({round(1 / fps, 4)} s): shorter black flashes are not reported")
-        if len(black) > MAX_BLACK_LISTED or len(mostly) > MAX_BLACK_LISTED:
+        if max(len(black), len(mostly), len(unexpected)) > MAX_BLACK_LISTED:
             warnings.append(f"Only the first {MAX_BLACK_LISTED} intervals are listed; the totals count all of them")
         if len(audio) > 1:
             warnings.append(f"The file has {len(audio)} audio streams; only the first was measured. Use cutbridge_audio_levels with audio_stream for the others.")
@@ -895,6 +922,9 @@ def render_check(path, cache, black_min_duration=None, expect=None):
                   "mostly_black_intervals": mostly[:MAX_BLACK_LISTED], "mostly_black_intervals_total": len(mostly),
                   "integrated_lufs": number(loud.group(1)) if loud else None, "true_peak_dbfs": number(loud.group(2)) if loud else None,
                   "thresholds": {"black_min_duration": minimum, "pixel_black": 0.10, "picture_black": 0.98, "mostly_black_picture": 0.80}}
+        if "allowed_black" in expect:
+            result.update(unexpected_black=unexpected[:MAX_BLACK_LISTED], unexpected_black_total=len(unexpected),
+                          unexpected_black_truncated=len(unexpected) > MAX_BLACK_LISTED)
         changes = [{"time": float(at), "score": float(score)} for score, at in SCENE.findall(log)]
         frames = frame_stats(path, cache, [check["time"] for check in expect["frames"]])["frames"] if expect.get("frames") else []
         if expect.get("cuts"):
@@ -905,7 +935,7 @@ def render_check(path, cache, black_min_duration=None, expect=None):
             result["frames"] = [{"time": check["time"], **{key: measured[key] for key in ("luma_mean", "black_percent", "white_percent")}}
                                 for check, measured in zip(expect["frames"], frames)]
         if expect:
-            problems += _expect_problems(expect, result, changes, frames)
+            problems += _expect_problems(expect, result, changes, frames, unexpected)
         return {**result, "problems": problems, "warnings": warnings, "ok": not problems}
     return _cached(cache, _key(path, "check", black_min_duration=minimum, expect=expect or None), build)
 
@@ -962,8 +992,13 @@ def is_link(metadata):
     return not tag or bool(tag & NAME_SURROGATE)  # an unknown tag is treated as a link, the safe side
 
 
-def list_media(directory, recursive=False, projects=False):
-    """Media files (or .veg projects) under a directory without following links. Reports every cap and every skip reason."""
+def list_media(directory, recursive=False, projects=False, limit=100, offset=0, sort="path", match=None, token=None):
+    """Media files (or .veg projects) under a directory without following links, one page at a time (sort path or newest).
+    Reports every cap and every skip reason; truncated means the scan stopped at a cap, next_offset that more pages exist.
+    token identifies the ordered listing: a later page needs it and is refused when the listing changed in between."""
+    if offset and token is None:   # before the scan
+        raise ToolError("offset needs the token returned with next_offset: without it a listing that changed "
+                        "between pages cannot be detected. Start from offset 0.")
     from .schemas import absolute_path
     try:
         from .schemas import MEDIA_EXTENSIONS
@@ -995,17 +1030,30 @@ def list_media(directory, recursive=False, projects=False):
                         elif entry.is_dir(follow_symlinks=False):
                             if recursive:
                                 pending.append(Path(entry.path))
-                        elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in extensions:
+                        elif (entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in extensions
+                              and (not match or match.casefold() in entry.name.casefold())):
                             if len(media) >= MAX_LISTED_MEDIA:
                                 truncated = "media"  # a further media file exists beyond the cap
                                 break
-                            media.append({"path": entry.path, "bytes": metadata.st_size})
+                            media.append({"path": entry.path, "bytes": metadata.st_size, "mtime": metadata.st_mtime})
                     except OSError:
                         skip("unreadable_entry")
         except OSError:
             skip("unreadable_directory")
     media.sort(key=lambda value: value["path"].casefold())
-    return {"directory": str(root), "media": media, "truncated": truncated is not None, "truncated_reason": truncated,
+    if sort == "newest":
+        media.sort(key=lambda value: -value["mtime"])  # stable: equal times stay in path order
+    # offset counts in the order of the matched paths: a page is valid only for the listing that issued its token.
+    current = hashlib.sha256("\0".join(item["path"] for item in media).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    if token is not None and token != current:
+        raise ToolError("The listing changed since the page that returned this token (a file added, removed, renamed "
+                        "or reordered, or other search arguments). Start again from offset 0.")
+    page =[{"path": item["path"], "bytes": item["bytes"],
+             "modified": datetime.fromtimestamp(item["mtime"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+            for item in media[offset:offset + limit]]
+    more = offset + limit < len(media)
+    return {"directory": str(root), "media": page, "total": len(media), "offset": offset, "next_offset": offset + limit if more else None,
+            "token": current, "sort": sort, "truncated": truncated is not None, "truncated_reason": truncated,
             "scanned_entries": min(scanned, MAX_LISTED_ENTRIES), "skipped_entries": sum(reasons.values()), "skipped_reasons": reasons,
             "limits": {"max_media": MAX_LISTED_MEDIA, "max_entries_scanned": MAX_LISTED_ENTRIES}}
 
@@ -1023,7 +1071,7 @@ def call(cache, name, arguments):
     if name == "cutbridge_contact_sheet":
         return contact_sheet(path, cache, **options)
     if name == "cutbridge_check_render":
-        return render_check(path, cache, **options)
+        return render_check(path, cache, **{key: value for key, value in options.items() if key != "background"})
     if name == "cutbridge_frame_stats":
         return frame_stats(path, cache, **options)
     if name == "cutbridge_loudness":

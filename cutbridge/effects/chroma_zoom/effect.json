@@ -1,0 +1,21 @@
+{
+  "cutbridge_effect": 1,
+  "name": "chroma_zoom",
+  "version": 1,
+  "engine": "shader",
+  "description": "Radial chromatic zoom: red, green and blue are scaled apart around a centre and smeared into a rainbow streak that fades after the anchor frame. Edges are mirrored.",
+  "replaces": ["S_WarpChroma", "Uni.RGB Separation"],
+  "window": {"pre_frames": 0, "post_frames": 8},
+  "params": {
+    "amount": {"type": "number", "min": 0, "max": 0.3, "default": 0.05, "curve": true},
+    "decay_frames": {"type": "integer", "min": 0, "max": 240, "default": 8},
+    "taps": {"type": "integer", "min": 4, "max": 64, "default": 32},
+    "center_x": {"type": "number", "min": 0, "max": 1, "default": 0.5},
+    "center_y": {"type": "number", "min": 0, "max": 1, "default": 0.5}
+  },
+  "levels": {
+    "light": {"amount": 0.025},
+    "medium": {},
+    "strong": {"amount": 0.1}
+  }
+}

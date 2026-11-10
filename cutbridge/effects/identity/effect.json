@@ -1,0 +1,8 @@
+{
+  "cutbridge_effect": 1,
+  "name": "identity",
+  "version": 1,
+  "engine": "shader",
+  "description": "Pass-through: the picture is unchanged. It proves the colour pipeline and the frame positions of a preview or a bake.",
+  "params": {}
+}

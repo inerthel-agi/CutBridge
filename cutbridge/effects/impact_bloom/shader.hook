@@ -1,0 +1,78 @@
+//!HOOK MAIN
+//!BIND HOOKED
+//!SAVE IMPACT_BRIGHT
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!DESC impact_bloom: bright parts, in linear light, at a quarter of the size
+// threshold: how bright (0 to 1, as displayed) a part must be to glow. radius: size of the glow, as a share of the
+// picture's height. intensity: strength of the glow at the anchor frame. flash: light added at the centre (center_x,
+// center_y) at the anchor frame, falling off over flash_radius (a share of the height; a large radius washes the whole
+// frame). decay_frames: glow and flash fall to nothing this many frames after the anchor frame and are nothing before
+// it; 0 turns that off, so the intensity and flash curves alone decide.
+
+vec3 to_linear(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
+
+vec4 hook() {
+    vec3 sum = vec3(0.0);
+    for (int x = 0; x < 2; x++)
+        for (int y = 0; y < 2; y++) {   // four bilinear taps cover the 4x4 source pixels of this one
+            vec3 c = HOOKED_tex(HOOKED_pos + (vec2(x, y) * 2.0 - 1.0) * HOOKED_pt).rgb;
+            float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            sum += to_linear(c) * smoothstep(P_THRESHOLD, min(1.0, P_THRESHOLD + 0.25), luma);
+        }
+    return vec4(sum / 4.0, 1.0);
+}
+
+//!HOOK MAIN
+//!BIND HOOKED
+//!BIND IMPACT_BRIGHT
+//!SAVE IMPACT_ACROSS
+//!WIDTH IMPACT_BRIGHT.w
+//!HEIGHT IMPACT_BRIGHT.h
+//!DESC impact_bloom: blur across
+
+vec4 hook() {
+    float sigma = P_RADIUS * IMPACT_BRIGHT_size.y;
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int i = -16; i <= 16; i++) {
+        float w = exp(-0.5 * pow(float(i) * 3.0 / 16.0, 2.0));   // the taps span three sigma each way
+        sum += IMPACT_BRIGHT_tex(IMPACT_BRIGHT_pos + vec2(float(i) * sigma * 3.0 / 16.0, 0.0) * IMPACT_BRIGHT_pt).rgb * w;
+        total += w;
+    }
+    return vec4(sum / total, 1.0);
+}
+
+//!HOOK MAIN
+//!BIND HOOKED
+//!BIND IMPACT_ACROSS
+//!DESC impact_bloom: blur down and add
+
+vec3 to_linear(vec3 c) { return pow(max(c, 0.0), vec3(2.2)); }
+vec3 to_display(vec3 c) { return pow(max(c, 0.0), vec3(1.0 / 2.2)); }
+
+vec4 hook() {
+    float rel = CB_REL;
+    float fade = 1.0;
+    if (P_DECAY_FRAMES > 0) {
+        float left = clamp(1.0 - rel / float(P_DECAY_FRAMES), 0.0, 1.0);
+        fade = rel < 0.0 ? 0.0 : left * left;
+    }
+    float k = P_INTENSITY(rel) * fade;
+    float flash = P_FLASH(rel) * fade;
+    vec4 base = HOOKED_tex(HOOKED_pos);
+    if (k <= 0.0 && flash <= 0.0) return base;
+
+    float sigma = P_RADIUS * IMPACT_ACROSS_size.y;
+    vec3 glow = vec3(0.0);
+    float total = 0.0;
+    for (int i = -16; i <= 16; i++) {
+        float w = exp(-0.5 * pow(float(i) * 3.0 / 16.0, 2.0));
+        glow += IMPACT_ACROSS_tex(IMPACT_ACROSS_pos + vec2(0.0, float(i) * sigma * 3.0 / 16.0) * IMPACT_ACROSS_pt).rgb * w;
+        total += w;
+    }
+    vec3 accent = to_linear(P_ACCENT);
+    vec2 away = (HOOKED_pos - vec2(P_CENTER_X, P_CENTER_Y)) * vec2(HOOKED_size.x / HOOKED_size.y, 1.0) / P_FLASH_RADIUS;
+    vec3 light = to_linear(base.rgb) + (k * glow / total + flash * exp(-dot(away, away))) * accent;
+    return vec4(to_display(min(light, 1.0)), base.a);
+}

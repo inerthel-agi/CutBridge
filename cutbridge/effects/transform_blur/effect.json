@@ -1,0 +1,28 @@
+{
+  "cutbridge_effect": 1,
+  "name": "transform_blur",
+  "version": 1,
+  "engine": "shader",
+  "description": "Moves the picture (zoom, rotation, shift, shake) with the motion blur of that movement and mirrored edges, so no black border ever shows. Levels are ready-made moves: punch, shake, and whips sideways (whip_out, whip_in) or vertical (whip_out_v, whip_in_v).",
+  "replaces": ["S_BlurMoCurves", "S_Shake", "RSMB on a transform"],
+  "window": {"pre_frames": 6, "post_frames": 10},
+  "params": {
+    "zoom": {"type": "number", "min": 0.2, "max": 5, "default": 1, "curve": true},
+    "rotate": {"type": "number", "min": -180, "max": 180, "default": 0, "curve": true},
+    "shift_x": {"type": "number", "min": -3, "max": 3, "default": 0, "curve": true},
+    "shift_y": {"type": "number", "min": -3, "max": 3, "default": 0, "curve": true},
+    "shake": {"type": "number", "min": 0, "max": 0.2, "default": 0, "curve": true},
+    "shake_speed": {"type": "number", "min": 0.05, "max": 3, "default": 1},
+    "seed": {"type": "integer", "min": 0, "max": 999, "default": 0},
+    "shutter": {"type": "number", "min": 0, "max": 2, "default": 0.5},
+    "taps": {"type": "integer", "min": 1, "max": 64, "default": 24}
+  },
+  "levels": {
+    "punch": {"zoom": [[0, 1], [2, 1.12], [10, 1, "smooth"]]},
+    "shake": {"shake": [[-1, 0], [0, 0.02, "hold"], [10, 0]], "zoom": [[0, 1], [1, 1.03], [10, 1, "smooth"]]},
+    "whip_out": {"shift_x": [[-6, 0], [-4, -0.04], [-2, -0.3], [0, -1.1], [2, -2.6]], "shutter": 1, "taps": 64},
+    "whip_in": {"shift_x": [[-2, 2.6], [0, 1.1], [2, 0.3], [4, 0.04], [6, 0]], "shutter": 1, "taps": 64},
+    "whip_out_v": {"shift_y": [[-6, 0], [-4, -0.04], [-2, -0.3], [0, -1.1], [2, -2.6]], "shutter": 1, "taps": 64},
+    "whip_in_v": {"shift_y": [[-2, 2.6], [0, 1.1], [2, 0.3], [4, 0.04], [6, 0]], "shutter": 1, "taps": 64}
+  }
+}

@@ -13,14 +13,14 @@ from .presence import SessionPresence
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 IMAGE_BYTES_CAP = 1048576  # larger stills are returned as a path only
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
-IMAGE_TOOLS = ("cutbridge_extract_frame", "cutbridge_contact_sheet")
+IMAGE_TOOLS = ("cutbridge_extract_frame", "cutbridge_contact_sheet", "cutbridge_fx_preview")
 INSTRUCTIONS = ("Inspect VEGAS before editing. If you know your current model identity, call cutbridge_report_session to label this session, and update it when switching models; never guess. "
                 "One VEGAS job at a time. A VEGAS tool waits a short time for its job and returns the job's reply with job_id in the same call; "
                 "if state is still pending or running, poll cutbridge_job_status (wait_seconds up to 50) until terminal, then continue.If a job reports connector_state interrupted, stop polling and ask the user to restart VEGAS. "
                 "Target events by event_id and pass project_token and expected_revision from your latest get_project so stale commands are refused. "
                 "Failed mutations can have partial effects; compare revision_before/revision_after, inspect, and never replay automatically. "
                 "If cutbridge_status says disconnected, ask the user to open Tools > Extensions > CutBridge in VEGAS; never queue edits into an offline editor. "
-                "Run cutbridge_check_render on every render and call it clean only when ok is true and there are no black intervals. Pick render templates that match cutbridge_status encoder_preference (gpu: NVENC/QSV/AMF) and read the receipt warnings. "
+                "Run cutbridge_check_render on every render and call it clean only when ok is true and no black interval lies outside expect.allowed_black (a planned fade). Pick render templates that match cutbridge_status encoder_preference (gpu: NVENC/QSV/AMF) and read the receipt warnings. "
                 "When export_mode is approval (the default), a render waits for the user in the CutBridge panel: its job shows awaiting_approval; tell the user, keep polling slowly, and never resubmit a refused render unchanged. "
                 "cutbridge_status interpolation is the user's frame-rate choice (off, 2, 3, 4 or 6): when it is not off and a render is finished, offer or run cutbridge_interpolate (no factor argument) on the render; it is a background job, poll it slowly. "
                 "Avoid PNG-in-MOV, QuickTime Animation and VP9 alpha media (they open a modal dialog); keep overlays to PNG stills. "

@@ -476,7 +476,7 @@ class ProtocolTests(unittest.TestCase):
             (folder / f"c{number:04}.mp4").touch()
         result = self.bridge.list_media(str(folder))
         self.assertTrue(result["truncated"])
-        self.assertEqual(len(result["media"]), 2000)
+        self.assertEqual((result["total"], len(result["media"]), result["next_offset"]), (2000, 100, 100))
 
     def test_real_stdio_server_speaks_only_json_rpc(self):
         script = ROOT / "cutbridge" / "__main__.py"

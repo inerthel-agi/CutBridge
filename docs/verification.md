@@ -1,5 +1,147 @@
 # Verification record
 
+## Review fixes, 2026-11-10 (Python tests only; not in VEGAS)
+
+335 Python tests pass (14 new). Tool list 56484 bytes. Covered by simulated tests: a lost `render_check` job is stored as
+failed; `sort` and `token` validation; a `list_media` page refused after a file was removed between pages; inverted or empty
+`allowed_black` spans refused before decoding and before a background job exists; the single submit deadline on a controlled
+clock (no wait under the submit lock, no request written after the deadline, a ready VEGAS submitted at once without a budget).
+With the real FFmpeg on generated clips: about 300 black intervals give 200 listed `unexpected_black` fragments, the full total,
+`truncated`, and a problem naming the last one. Not checked in VEGAS: the submit deadline against a real busy VEGAS.
+
+## Background render check, preview exposure, name filter, 2026-11-10 (Python with the real FFmpeg on real files; not in VEGAS)
+
+321 Python tests pass. Tool list 56469 bytes. On the user's files, through `Bridge.call` with the current code:
+
+- `cutbridge_fx_preview` at the drone shot of the first test (73.4 s, anchor frame 6): impact_bloom `medium` + chroma_zoom gave
+  `exposure.peak` frame 6, 56.4 % near-white against 0.7 % without the chain, and a washed-out warning (the frame looked almost
+  white on the strip); impact_bloom `light` with threshold 0.85 and flash 0.12 gave 4.6 % against 0.7 % and no warning. 2.1 to
+  2.4 s per strip, as before the extra grey outputs.
+- `cutbridge_list_media` with `match: 2026-11-07`: the eight files of that day (four `.mkv` and their `.mp4`).
+- `cutbridge_check_render` with `background: true` on the 4K test render: receipt `running` at once, `completed` (ok, 887 frames)
+  2.9 s later through `cutbridge_job_status`.
+
+## Smaller replies and busy wait, 2026-11-10 (Python with the real FFmpeg on real files; busy wait simulated only)
+
+318 Python tests pass (5 new). Tool list 56484 bytes, under the 56500 budget after shorter interpolate, contact_sheet and render
+descriptions. Through `Bridge.call` with the current code, on the user's files:
+
+- `cutbridge_list_media` of the 1293-file video folder, recursive, `sort: newest`, `limit: 5`: 913 characters (147,389 before for
+  the whole list), `total` 1293, `next_offset` 5, the newest recordings first with their `modified` time.
+- `cutbridge_audio_levels` of a 397 s recording at 1 s windows: 672 characters compact, 13,962 with `series: true`.
+- `cutbridge_check_render` of the mastered test render with `allowed_black` 14.3-14.8 s: ok, `unexpected_black` empty, the raw
+  black interval still listed; with 14.75-14.8 s allowed: not ok, one interval 14.698-14.75 s outside.
+
+Not checked in VEGAS: the wait for VEGAS's own operation (`vegas_operation`) before submitting; simulated tests cover a busy
+heartbeat that clears (one request, none written while busy) and one that outlasts the budget (refused, nothing queued). It needs a
+new MCP session to be seen by an agent client.
+
+## Agent client end to end on 0.8.0, live check 2026-11-10 (connector 0.8.0, build 7835841d; Claude Code through the MCP server)
+
+A 14.8 s 2560x1440 59.94 fps test edit from two new 2560x1440 60 fps game recordings: four shots on one video track, four baked
+clips on the track above (`impact_bloom` light + `chroma_zoom` medium on a shot, `whip_out` and `whip_in` across a cut, `punch` on a
+cut), game sound kept. Every VEGAS tool and `cutbridge_fx_bake` (four clips, about 2 s each) returned `completed` in the submitting
+call; no `cutbridge_job_status` poll was needed except for the render while it waited for approval.
+
+- Right after `add_clips` of two 4.4 GB sources, `vegas_snapshot` was refused for about 10 s ("VEGAS is busy with its own render or
+  operation", nothing queued), then succeeded.
+- A first render waited for approval and failed after 30 min with `approval: timed_out`, nothing written. With Auto export on, the
+  same request (`Internet UHD 2160p 59.94 fps (NVENC)`) completed in the call: 15.4 s, 0.96x real time.
+- `cutbridge_check_render`: ok, no decode error, 887 frames; the three planned cuts found within one frame (3.303, 7.307, 11.311);
+  one black interval 14.698-14.781 s, the end of the planned 0.5 s fade-out; -28.1 LUFS, -11.4 dBTP (raw game sound, not mastered).
+  `cutbridge_detect scenes`: the three cuts only, no short shots.
+- `cutbridge_compare` of the render with the baked clips: impact anchor frame at 1.902 s (SSIM 0.992, margin 0.24), punch at 7.341 s
+  (0.989, margin 0.20); an untouched shot against its source at 9.009 s (0.986, margin 0.039). A frame sheet shows the chromatic
+  split, both whips and the punch in the render.
+- `impact_bloom` `medium` (threshold 0.45) turned a bright snowy sky almost fully white in the preview; `light` with threshold 0.85
+  and flash 0.12 stayed readable.
+
+- `cutbridge_master_audio` (target -14 LUFS, -1 dBTP): two passes (+14.1 then +14.8 dB, ceiling -4 dB), -14.2 LUFS, -2.6 dBTP,
+  ok; `cutbridge_check_render` on the copy: ok, same 887 frames and cuts, same fade-out black interval.
+
+Not checked: the edit viewed in motion by the user, the `Clip default 1440p` template.
+
+## Connector 0.8.0 installed, live check 2026-11-10 (build 7835841d, VEGAS Pro 23.0 build 302)
+
+The connector's code is unchanged since 0.7.0; only `Protocol.Version` moved to 0.8.0. Offline: `scripts/Test-Vegas.ps1` passed
+106 protocol, 33 session, 287 rule and 101 mailbox checks (simulated); 313 Python tests. Installed with
+`scripts/Install-Vegas.ps1 -SkipBuild` with VEGAS closed: DLL SHA-256
+`7835841db42deefb7aa91077efe1a791e25b84e105c758ffbc85db6966f88a34`, sources digest `80c2a985...`. After a VEGAS restart the
+heartbeat reported 0.8.0 with that build, the server (0.8.0) reported no version mismatch, `get_project` answered in 0.26 s, and a
+baked clip added with `add_clips` was removed by `undo_last`, the project returning to its first revision (`eced5b2bb47f395e`).
+
+## Baked clips in VEGAS, live check 2026-11-10 (connector 0.7.0, build 2b7746e9, VEGAS Pro 23; driven by Python `Bridge`, not by an agent client)
+
+The installed connector's source digest equalled the checkout's (`789a6a7b...`), so no reinstall was needed for this session. In a
+new untitled 2560x1440 60 fps project, seven clips baked with `cutbridge_fx_bake` (two `identity`, four effects, one second version)
+were added with `vegas_add_clips` next to their source events: 2560x1440 60 fps and 3840x2160 59.94 fps H.264 clips opened with no
+dialog (0.3 to 1.4 s per `add_clips`).
+
+- Frames and colour: VEGAS snapshots of the source event (offset 59.0 s) and of the `identity` clip of the same range, at frames 0,
+  1, 59, 118 and 119: SSIM 0.996 to 0.997 against the same frame, 0.78 to 0.81 against a neighbour; mean luma equal within 0.1 level,
+  saturation 0.2 to 0.3 points lower on the clip. The 4K clip: SSIM 0.997 at its first and last frame.
+- Effects over their source: each effect clip on the track above the source event (with the game sound below), snapshots one frame
+  before the kill, on it, two after, on its last frame and on the frame after it: the effect shows on the kill frame and the
+  hand-over to the source event is clean.
+- Render: the 13.6 s region with the four effects, `Internet HD 1080p 59.94 fps (NVENC)`, approved by the user with Export: 4.6 s,
+  `cutbridge_check_render` ok with no decode error, one black frame at 0 s (the first frame of the region, under a source event
+  and before any baked clip: the known region-start behaviour, not the baked clips).
+- Swap: a second version added over the first (`add_clips`), then the first deleted: only the second remained; `undo_last` of the
+  delete brought the first back, the second staying.
+
+Not checked: a baked clip at 120 fps, many baked clips in a long project, scrubbing feel, saving and reopening the project, and
+anything through an agent client (this MCP session ran older server code).
+
+## First three effects, 2026-11-10 (Python with the real FFmpeg; not a VEGAS check; accepted by the user from still strips)
+
+`chroma_zoom`, `transform_blur` and `impact_bloom` previewed on a 2560x1440 60 fps game recording around a kill (15 frames, about
+1.45 s per strip). Seen on the strips: frames before the anchor frame are the source's; the chromatic streak is strongest on the
+anchor frame and gone eight frames later; the shake, the punch with rotation and the whips show mirrored picture at the edges and
+no black; the bloom lights the anchor frame and is gone three frames later. Offline, with the real FFmpeg on small test files:
+every level of every built-in effect compiles and renders; an effect that is over or not started leaves the frame as the source's
+(above 40 dB against the plain strip, under 30 dB on its own frame); a flat white source stays white under a strong chromatic zoom,
+a half-size rotated shifted shaking picture and both whips; a shift of a quarter picture moves a black-and-white picture by a
+quarter; a blurred move smears its edge; the bloom raises a grey frame by more than 20 levels on its frame only and takes the accent
+colour. 313 tests in all, 47 in `tests/test_fx.py`.
+
+The user accepted the three effects at version 1 on 2026-11-10, from sheets that set each strip under its reference (kept outside
+the repository).
+
+Not checked: the effects in motion (strips are still frames), cost at 4K, and anything in VEGAS.
+
+## Effects bake, 2026-11-09 (Python with the real FFmpeg; not a VEGAS check)
+
+`cutbridge_fx_bake` on an NVIDIA GeForce RTX 5070 Ti, FFmpeg 8.1, `h264_nvenc`, with the `identity` effect and ranges of 84 frames.
+A 2560x1440 60 fps H.264 game recording (B-frames, timestamps in whole milliseconds): one clip in 3.1 s, ten in one job in 29 s,
+74 Mb/s, the four colour tags of the source on the clip, 60/1 fps, 84 frames. Its first eight and last six frames were compared with
+source frames taken by absolute frame number, without seeking: each matches the requested frame (49 to 52 dB at 640 pixels wide)
+and no neighbour (17 to 24 dB). A 3840x2160 59.94 fps render: one clip in 4.6 s, ten in 49 s, 133 Mb/s, luma 54.1 dB against the
+source over the 84 frames (lowest frame 51.5 dB), 24.8 dB when compared one frame early or late. A repeated request answered in
+0.1 to 0.2 s with `cache_hit`. The sources' size and date were unchanged and no hidden file was left in the output folder.
+Measured on the way: a 60 fps recording stamped in milliseconds averages 60.0006 fps, whose nearest fraction is 60061/1001, so the
+nominal rate is used and frames are stamped by rank; `h264_nvenc` writes no range tag for a lone `tv` (treated as equal to none);
+a full-range source keeps `pc` on the clip; FFmpeg refuses `-r` with `-fps_mode passthrough`. Offline: 41 tests in
+`tests/test_fx.py`, 13 of them with the real FFmpeg; 307 tests in all.
+
+Not checked: a baked clip opened or placed in VEGAS, its colour in VEGAS against the source event, scrubbing, many baked clips on
+one timeline, the `libx264` fallback on real footage, 10-bit or HDR sources (baked to 8-bit with a warning, by rule), a source
+whose first frame is not at 0, and frame accuracy in the middle of a clip (first and last frames only).
+
+## Effects preview, 2026-11-09 (Python with the real FFmpeg; not a VEGAS check)
+
+`cutbridge_fx_preview` on an NVIDIA GeForce RTX 5070 Ti, FFmpeg 8.1 (`libplacebo` on Vulkan). On a 2560x1440 60 fps H.264 game
+recording a 15-frame strip of the `identity` effect took 1.35 s; on a 3840x2160 59.94 fps render, 1.48 s. Identity against the source
+over 30 frames at full size (PSNR): luma 60.7 dB and colour 52.9 / 51.7 dB on the recording, 64.5 and 55.7 / 54.8 dB on the render.
+300 frames through the shader took 1.75 s and 2.20 s, and 2.71 s and 4.41 s with `h264_nvenc`. Measured on the way: a shader that does
+not compile leaves FFmpeg's exit code at 0 (the call fails on the log); libplacebo's `frame` counter starts at 1 and counts passes, not
+pictures (the second of two passes saw 2, 4, 6, 8); passes are compiled separately; `#line` makes compile errors name the effect
+file's own lines. Offline: 22 tests in `tests/test_fx.py`, 9 of them rendering with the real FFmpeg (a curve read by frame, the anchor
+frame, a chain in three orders, levels, colours, the frame at `start`, identity, a broken shader, the cache); 288 tests in all.
+
+Not checked: a clip written for the timeline (not built), anything in VEGAS, a 10-bit or HDR source, a variable frame rate source
+(refused by rule, offline), a graphics card other than the one above, an FFmpeg other than 8.1, where the nine rendering tests are
+skipped (no Vulkan device).
+
 ## Inline wait, live check 2026-11-09 (connector 2b7746e9, VEGAS Pro 23; server driven over stdio, not by an agent client)
 
 A fresh `python -m cutbridge` process, driven with JSON-RPC lines on its standard input, against the running extension and an empty

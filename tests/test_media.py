@@ -103,7 +103,11 @@ class MediaTests(unittest.TestCase):
         self.assertLess(max(window["times"]), 6)
 
     def test_audio_levels_show_the_silence(self):
-        levels = self.call("cutbridge_audio_levels", window=1)
+        compact = self.call("cutbridge_audio_levels", window=1)
+        self.assertNotIn("levels", compact)
+        self.assertTrue(compact["silent_windows"] > 0 or compact["rms_db_min"] < -70, compact)
+        self.assertTrue(compact["loudest"])
+        levels = self.call("cutbridge_audio_levels", window=1, series=True)
         loud = [item["rms_db"] for item in levels["levels"] if item["time"] < 3]
         quiet = [item["rms_db"] for item in levels["levels"] if item["time"] >= 4]
         self.assertTrue(all(value is not None and value > -30 for value in loud), loud)
@@ -291,6 +295,78 @@ class RenderCheckTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertEqual(len(bad["problems"]), 2)
 
+    def test_allowed_black_covers_a_planned_fade_only(self):
+        # White for 3 s with black from 2 s: a fade to black that ends the render.
+        source = self.make("fade.mp4", "color=c=white:s=160x90:r=30:d=3,drawbox=w=160:h=90:color=black:t=fill:enable='gte(t,2)'")
+        planned = media.render_check(source, self.cache, expect={"allowed_black": [{"start": 1.9, "end": 3.0}]})
+        self.assertTrue(planned["ok"], planned["problems"])
+        self.assertEqual(planned["unexpected_black"], [])
+        self.assertTrue(planned["black_intervals"], "the raw measurement is kept")
+        early = media.render_check(source, self.cache, expect={"allowed_black": [{"start": 2.5, "end": 3.0}]})
+        self.assertFalse(early["ok"])
+        self.assertAlmostEqual(early["unexpected_black"][0]["end"], 2.5)
+
+    def test_background_check_is_a_job_with_the_same_result(self):
+        source = self.make("job.mp4", "testsrc=s=160x90:r=30:d=2")
+        bridge = Bridge(self.base / "bridge")
+        receipt = bridge.call("cutbridge_check_render", {"path": str(source), "background": True, "expect": {"duration": 2}})
+        self.assertEqual(receipt["state"], "running")
+        reply = bridge.call("cutbridge_job_status", {"job_id": receipt["job_id"], "wait_seconds": 30})
+        self.assertEqual((reply["state"], reply["kind"]), ("completed", "render_check"))
+        direct = bridge.call("cutbridge_check_render", {"path": str(source), "expect": {"duration": 2}})
+        self.assertEqual(reply["result"]["ok"], direct["ok"])
+        self.assertEqual(reply["result"]["decoded_frames"], direct["decoded_frames"])
+        with self.assertRaises(ToolError):
+            bridge.call("cutbridge_check_render", {"path": str(self.base / "missing.mp4"), "background": True})
+
+    def test_outside_subtracts_every_allowed_range(self):
+        black = [{"start": 0.0, "end": 10.0, "duration": 10.0}]
+        allowed = [{"start": 1.0, "end": 2.0}, {"start": 5.0, "end": 12.0}]
+        self.assertEqual([(item["start"], item["end"]) for item in media._outside(black, allowed)], [(0.0, 1.0), (2.0, 5.0)])
+        self.assertEqual(media._outside(black, [{"start": 0.0, "end": 10.0}]), [])
+
+    def test_outside_refuses_ranges_without_length_and_stays_linear(self):
+        spans = lambda result: [(item["start"], item["end"]) for item in result]
+        with self.assertRaises(ToolError):
+            media._outside([{"start": 2, "end": 8}], [{"start": 9, "end": 1}] * 12)  # 4096 fragments before the fix
+        with self.assertRaises(ToolError):
+            media._outside([{"start": 2, "end": 8}], [{"start": 5, "end": 5}])
+        black = [{"start": 0.0, "end": 10.0}]
+        overlapping = [{"start": 1.0, "end": 4.0}, {"start": 3.0, "end": 6.0}, {"start": 1.0, "end": 4.0}]
+        self.assertEqual(spans(media._outside(black, overlapping)), [(0.0, 1.0), (6.0, 10.0)])
+        self.assertEqual(len(media._outside(black, [{"start": 4.0, "end": 5.0}] * 50)), 2)
+        self.assertLessEqual(len(media._outside(black, [{"start": 0.1 + i * 0.19, "end": 0.2 + i * 0.19} for i in range(50)])), 51)
+
+    def test_an_invalid_allowed_black_starts_no_job(self):
+        source = self.make("invalid_range.mp4", "testsrc=s=64x36:r=30:d=1")
+        bridge = Bridge(self.base / "bridge-invalid")
+        with self.assertRaisesRegex(ToolError, r"allowed_black\[0\]"):
+            bridge.call("cutbridge_check_render", {"path": str(source), "background": True,
+                                                   "expect": {"allowed_black": [{"start": 9, "end": 1}]}})
+        self.assertEqual(list((bridge.home / "responses").iterdir()), [])
+        self.assertEqual(bridge._checks, {})
+
+    def test_unexpected_black_is_capped_but_the_verdict_counts_everything(self):
+        # One black frame in two for 20 s at 30 fps: about 300 black intervals.
+        source = self.make("alternate.mp4", "color=c=white:s=64x36:r=30:d=20,drawbox=w=64:h=36:color=black:t=fill:enable='eq(mod(n,2),0)'")
+        early = media.render_check(source, self.cache, expect={"allowed_black": [{"start": 0, "end": 1}]})
+        total = early["unexpected_black_total"]
+        self.assertGreater(total, media.MAX_BLACK_LISTED)
+        self.assertEqual(len(early["unexpected_black"]), media.MAX_BLACK_LISTED)
+        self.assertTrue(early["unexpected_black_truncated"])
+        self.assertFalse(early["ok"])
+        self.assertTrue(any(problem.startswith(f"{total} black interval(s) outside allowed_black") and ", last " in problem
+                            for problem in early["problems"]), early["problems"])
+        self.assertTrue(any("Only the first" in warning for warning in early["warnings"]))
+        late = media.render_check(source, self.cache, expect={"allowed_black": [{"start": 0, "end": 15}]})
+        self.assertFalse(late["ok"])
+        self.assertFalse(late["unexpected_black_truncated"])
+        self.assertEqual(late["unexpected_black_total"], len(late["unexpected_black"]))
+        self.assertGreaterEqual(late["unexpected_black"][0]["start"], 15)
+        # The listed raw intervals stop before 15 s; the verdict still sees what lies after.
+        self.assertTrue(late["black_intervals_truncated"])
+        self.assertLess(late["black_intervals"][-1]["end"], 15)
+
     def test_black_interval_list_reports_its_cap(self):
         flashes = "+".join(f"eq(n,{n})" for n in range(5, 285, 5))
         check = media.render_check(self.make("many.mp4", f"color=c=white:s=64x36:r=30:d=10,drawbox=w=64:h=36:color=black:t=fill:enable='{flashes}'"), self.cache)
@@ -316,13 +392,13 @@ class MultiStreamTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def test_audio_levels_default_is_stream_zero_and_warns(self):
-        levels = media.audio_levels(self.multi, self.cache)
+        levels = media.audio_levels(self.multi, self.cache, series=True)
         self.assertEqual((levels["audio_stream"], levels["audio_stream_count"]), (0, 2))
         self.assertTrue(levels["warnings"])
         self.assertTrue(all(item["rms_db"] is None or item["rms_db"] < -60 for item in levels["levels"]))
 
     def test_audio_levels_can_measure_the_other_stream(self):
-        levels = media.audio_levels(self.multi, self.cache, audio_stream=1)
+        levels = media.audio_levels(self.multi, self.cache, audio_stream=1, series=True)
         self.assertTrue(all(item["rms_db"] is not None and item["rms_db"] > -30 for item in levels["levels"][:3]), levels["levels"])
         with self.assertRaises(ToolError):
             media.audio_levels(self.multi, self.cache, audio_stream=2)
@@ -605,14 +681,14 @@ class ListMediaTests(unittest.TestCase):
     def test_exactly_the_cap_is_not_reported_as_truncated(self):
         self.fill(media.MAX_LISTED_MEDIA, other=3)
         result = media.list_media(str(self.folder))
-        self.assertEqual(len(result["media"]), media.MAX_LISTED_MEDIA)
+        self.assertEqual(result["total"], media.MAX_LISTED_MEDIA)
         self.assertFalse(result["truncated"])
         self.assertEqual(result["skipped_entries"], sum(result["skipped_reasons"].values()))
 
     def test_beyond_the_cap_is_truncated_and_says_why(self):
         self.fill(2500)
         result = media.list_media(str(self.folder))
-        self.assertEqual(len(result["media"]), media.MAX_LISTED_MEDIA)
+        self.assertEqual(result["total"], media.MAX_LISTED_MEDIA)
         self.assertTrue(result["truncated"])
         self.assertEqual(result["truncated_reason"], "media")
         self.assertEqual(result["limits"]["max_media"], media.MAX_LISTED_MEDIA)
@@ -644,6 +720,51 @@ class ListMediaTests(unittest.TestCase):
         self.assertEqual(names(media.list_media(str(self.folder), projects=True)), ["a.veg", "B.VEG"])
         self.assertEqual(names(media.list_media(str(self.folder), recursive=True, projects=True)), ["a.veg", "B.VEG", "c.veg"])
         self.assertEqual(names(media.list_media(str(self.folder))), ["clip.mp4"])
+
+    def test_pages_follow_next_offset_and_newest_sorts_by_modification(self):
+        for number in range(5):
+            path = self.folder / f"c{number}.mp4"
+            path.touch()
+            os.utime(path, (1_700_000_000 + number, 1_700_000_000 + (number * 7) % 5))  # c0, c3, c1, c4, c2 oldest first
+        first = media.list_media(str(self.folder), limit=2)
+        self.assertEqual([Path(item["path"]).name for item in first["media"]], ["c0.mp4", "c1.mp4"])
+        self.assertEqual((first["total"], first["next_offset"], first["truncated"]), (5, 2, False))
+        last = media.list_media(str(self.folder), limit=2, offset=4, token=first["token"])
+        self.assertEqual(([Path(item["path"]).name for item in last["media"]], last["next_offset"]), (["c4.mp4"], None))
+        newest = media.list_media(str(self.folder), sort="newest")
+        self.assertEqual([Path(item["path"]).name for item in newest["media"]], ["c2.mp4", "c4.mp4", "c1.mp4", "c3.mp4", "c0.mp4"])
+        self.assertEqual(newest["media"][0]["modified"], "2023-11-14T22:13:24Z")
+
+    def test_a_listing_that_changed_between_pages_is_refused_not_skipped(self):
+        for number, name in enumerate("abcd"):
+            path = self.folder / f"{name}.mp4"
+            path.touch()
+            os.utime(path, (1_700_000_000 + number, 1_700_000_000 + number))
+        names = lambda result: [Path(item["path"]).stem for item in result["media"]]
+        first = media.list_media(str(self.folder), limit=2, sort="newest")
+        self.assertEqual((names(first), first["next_offset"]), (["d", "c"], 2))
+        self.assertRegex(first["token"], r"^[0-9a-f]{16}$")
+        (self.folder / "d.mp4").unlink()
+        with self.assertRaisesRegex(ToolError, "changed"):
+            media.list_media(str(self.folder), limit=2, sort="newest", offset=2, token=first["token"])
+        with self.assertRaisesRegex(ToolError, "token"):
+            media.list_media(str(self.folder), limit=2, sort="newest", offset=2)
+        again = media.list_media(str(self.folder), limit=2, sort="newest")
+        rest = media.list_media(str(self.folder), limit=2, sort="newest", offset=again["next_offset"], token=again["token"])
+        self.assertEqual((names(again), names(rest), rest["next_offset"]), (["c", "b"], ["a"], None))
+        self.assertEqual(rest["token"], again["token"])
+        with self.assertRaisesRegex(ToolError, "changed"):
+            media.list_media(str(self.folder), limit=2, sort="path", offset=2, token=again["token"])
+        (self.folder / "c.mp4").write_bytes(b"growing")  # still the newest: a recording in progress keeps the pages valid
+        os.utime(self.folder / "c.mp4", (1_700_000_100, 1_700_000_100))
+        self.assertEqual(media.list_media(str(self.folder), limit=2, sort="newest")["token"], again["token"])
+
+    def test_match_filters_names_before_the_cap_and_ignores_case(self):
+        for name in ("2026-11-07 a.mp4", "2026-11-07 a.MKV", "other.mp4"):
+            (self.folder / name).touch()
+        result = media.list_media(str(self.folder), match="2026-11-07 A")
+        self.assertEqual(sorted(Path(item["path"]).name for item in result["media"]), ["2026-11-07 a.MKV", "2026-11-07 a.mp4"])
+        self.assertEqual(result["total"], 2)
 
     def test_every_skip_has_a_reason(self):
         self.fill(2)

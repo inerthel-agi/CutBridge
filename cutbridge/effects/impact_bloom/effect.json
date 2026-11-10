@@ -1,0 +1,25 @@
+{
+  "cutbridge_effect": 1,
+  "name": "impact_bloom",
+  "version": 1,
+  "engine": "shader",
+  "description": "A short burst of light on the anchor frame: the bright parts of the picture glow in an accent colour and a soft flash of that colour opens around a centre (the crosshair by default), both fading within a few frames.",
+  "replaces": ["impact flash", "S_Glow on one frame"],
+  "window": {"pre_frames": 0, "post_frames": 3},
+  "params": {
+    "intensity": {"type": "number", "min": 0, "max": 8, "default": 2, "curve": true},
+    "decay_frames": {"type": "integer", "min": 0, "max": 120, "default": 3},
+    "threshold": {"type": "number", "min": 0, "max": 0.98, "default": 0.45},
+    "radius": {"type": "number", "min": 0.005, "max": 0.25, "default": 0.06},
+    "accent": {"type": "color", "default": "#ffffff"},
+    "flash": {"type": "number", "min": 0, "max": 4, "default": 0.5, "curve": true},
+    "flash_radius": {"type": "number", "min": 0.02, "max": 4, "default": 0.3},
+    "center_x": {"type": "number", "min": 0, "max": 1, "default": 0.5},
+    "center_y": {"type": "number", "min": 0, "max": 1, "default": 0.5}
+  },
+  "levels": {
+    "light": {"intensity": 1, "flash": 0.2},
+    "medium": {},
+    "strong": {"intensity": 4, "flash": 1.2, "radius": 0.09, "flash_radius": 0.45}
+  }
+}

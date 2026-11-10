@@ -83,6 +83,12 @@ PARAMETER = obj({"name": TEXT, "number": NUMBER, "boolean": BOOL, "choice": TEXT
                      ("time", "number"))}},
                 ("name",), minProperties=2, maxProperties=2)
 
+FX_CHAIN = {"type": "array", "minItems": 1, "maxItems": 8,
+            "items": obj({"effect": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$"}, "level": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$"},
+                          "anchor_frame": {"type": "integer", "minimum": -100000, "maximum": 100000, "default": 0,
+                                           "description": "Frame of the range the effect is timed from."},
+                          "params": {"type": "object", "description": "Number, boolean, #rrggbb, or a curve [[frame, value, linear|smooth|hold], ...]."}},
+                         ("effect",))}
 # Read-only tools never change the project or any file. get_project, list_renderers and list_effects go
 # through the VEGAS job queue (they occupy the job slot) but do not touch the project. probe_media is
 # excluded: VEGAS may add references to its media pool. Media tools (ffprobe/ffmpeg) are excluded on
@@ -111,8 +117,10 @@ TOOLS = [
          obj({"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
               "wait_seconds": {"type": "number", "minimum": 0, "maximum": 50, "description": "Wait this long for a terminal state before answering."}},
              ("job_id",))),
-    tool("cutbridge_list_media", "List media files, or .veg projects with projects=true, in a local directory without following symlinks. Results are bounded.",
-         obj({"directory": PATH, "recursive": {**BOOL, "default": False}, "projects": {**BOOL, "default": False}}, ("directory",))),
+    tool("cutbridge_list_media", "List media files (.veg with projects=true) in a directory, no symlinks; match filters names. Next page: pass next_offset and token.",
+         obj({"directory": PATH, "recursive": {**BOOL, "default": False}, "projects": {**BOOL, "default": False},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}, "offset": {"type": "integer", "minimum": 0, "maximum": 2000},
+              "sort": {"type": "string", "enum": ["path", "newest"]}, "match": {"type": "string", "maxLength": 200}, "token": {"type": "string"}}, ("directory",))),
     tool("cutbridge_download_asset", "Download a direct public HTTPS asset and record supplied source and rights metadata. This does not verify a license. Returns a job to poll.",
          obj({"url": TEXT, "destination": PATH, "source": TEXT,
               "author": {"type": "string", "maxLength": 4096}, "license": TEXT,
@@ -126,23 +134,24 @@ TOOLS = [
     tool("cutbridge_extract_frame", "Write one JPEG/PNG still at a timecode (seconds) to the media cache and return its path, size and the observed frame time. A sample for you to look at, not an analysis of the content.",
          obj({"path": PATH, "time": TIME, "width": {"type": "integer", "minimum": 64, "maximum": 1920, "default": 960},
               "format": {"type": "string", "enum": ["jpg", "png"], "default": "jpg"}}, ("path", "time"))),
-    tool("cutbridge_contact_sheet", "Write one contact sheet of evenly spaced frames (max 36) with burned timecodes. Returns the path and the observed frame times in reading order. One seek per tile; grey filler for missing tiles; warns with repeated_tiles when frames repeat; columns are capped at count. Frames are samples, not an understanding.",
+    tool("cutbridge_contact_sheet", "Write one contact sheet of evenly spaced frames (max 36) with burned timecodes; returns the path and observed frame times in reading order. Grey filler for missing tiles; repeated_tiles warns when frames repeat. Samples, not an understanding.",
          obj({"path": PATH, "start": TIME, "end": DURATION, "count": {"type": "integer", "minimum": 1, "maximum": 36, "default": 16},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
               "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True}},
              ("path",))),
-    tool("cutbridge_check_render", "Check a render in one decoding pass: container_duration, decoded_seconds/frames, decode_errors, black intervals (black_intervals_total/truncated, mostly_black_intervals), problems, warnings, has_video, audio_stream_count and loudness. Clean only if ok is true and there are no black intervals. Run on every render. Measurements, not a viewing.",
-         obj({"path": PATH, "black_min_duration": {"type": "number", "minimum": 0, "maximum": 10},
+    tool("cutbridge_check_render", "Check a render in one decoding pass: duration, decoded frames, decode errors, black intervals, loudness, problems, warnings. Clean only if ok is true and no black interval lies outside expect.allowed_black. Run on every render; background=true makes it a job to poll.",
+         obj({"path": PATH, "background": BOOL, "black_min_duration": {"type": "number", "minimum": 0, "maximum": 10},
               "expect": obj({"duration": DURATION, "width": SIZE, "height": SIZE, "fps": {"type": "number", "minimum": 1, "maximum": 240},
-                             "max_black_seconds": TIME, "lufs_min": LUFS, "lufs_max": LUFS,
+                             "max_black_seconds": TIME, "allowed_black": {"type": "array", "maxItems": 50, "items": obj({"start": TIME, "end": DURATION}, ("start", "end"))},
+                             "lufs_min": LUFS, "lufs_max": LUFS,
                              "true_peak_max": {"type": "number", "minimum": -30, "maximum": 3},
                              "cuts": {"type": "array", "items": TIME, "maxItems": 200, "description": "Times of hard cuts, each found within one frame"},
                              "frames": {"type": "array", "maxItems": 64, "items": obj({"time": TIME, "min_luma": LUMA, "max_luma": LUMA,
                                                                                      "max_white_percent": {"type": "number", "minimum": 0, "maximum": 100}}, ("time",))}})},
              ("path",))),
-    tool("cutbridge_audio_levels","Measure RMS loudness (dBFS) per window over a range, with the eight loudest windows. The window is automatic (range/1000, 1-60 s) unless given, and returned; audio_stream is the audio-stream rank. Does not identify speech or events.",
+    tool("cutbridge_audio_levels","RMS loudness (dBFS) per window over a range: the eight loudest windows and min/max; every window with series=true. Window automatic (range/1000, 1-60 s) unless given; audio_stream is the audio rank. Does not identify speech or events.",
          obj({"path": PATH, "start": TIME, "end": DURATION, "window": {"type": "number", "minimum": 0.1, "maximum": 60},
-              "audio_stream": {"type": "integer", "minimum": 0, "default": 0}},
+              "audio_stream": {"type": "integer", "minimum": 0, "default": 0}, "series": BOOL},
              ("path",))),
     tool("cutbridge_frame_stats", "Measure frames at up to 64 times in one pass: luma mean/spread, black and white pixel percents, saturation, sharpness. crop is a fraction of the frame. Numbers, not a viewing.",
          obj({"path": PATH, "times": {"type": "array", "items": TIME, "minItems": 1, "maxItems": 64},
@@ -160,12 +169,28 @@ TOOLS = [
                         "items": obj({"path": PATH, "time": TIME, "crop": CROP, "label": {"type": "string", "minLength": 1, "maxLength": 80}}, ("path", "time"))},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
               "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True}}, ("items",))),
-    tool("cutbridge_interpolate", "Write a copy of a video at factor x its frame rate (frame generation with RIFE on the graphics card; the audio is copied, the source is never written). "
-         "factor 2, 3, 4 or 6; omit it to use the choice the user made in the CutBridge panel (Off refuses). Runs as a background job: poll cutbridge_job_status, about a second of waiting per second of video times factor/2 on a fast card. "
-         "Needs RIFE, which the user installs. Generated frames are estimates: check fast motion, text and interface elements. Most players and platforms cap playback at 60 fps; codec h264 makes a file more devices can open (auto prefers HEVC).",
+    tool("cutbridge_interpolate", "Write a copy at factor x the frame rate (RIFE on the GPU; audio copied, source never written). factor 2, 3, 4 or 6; omit it for the "
+         "panel choice (Off refuses). Background job: poll cutbridge_job_status. Needs RIFE (user-installed). Generated frames can smear fast motion, text "
+         "and HUD; most players cap at 60 fps; codec h264 opens on more devices (auto prefers HEVC).",
          obj({"path": PATH, "output": PATH, "factor": {"type": "integer", "minimum": 2, "maximum": 6, "description": "2, 3, 4 or 6"},
               "overwrite": {**BOOL, "default": False}, "codec": {"type": "string", "enum": ["auto", "h264", "hevc"], "default": "auto"}},
          ("path", "output"))),
+    tool("cutbridge_fx_preview", "Preview in-house effects (GLSL shaders FFmpeg runs on the graphics card) on a source range: one strip of frames in the media cache. "
+         "A shader that does not compile is reported with its line. Without arguments: the effects with their parameters and levels. The source is only read. A sample to look at, not an approval.",
+         obj({"source": PATH, "start": TIME, "chain": FX_CHAIN,
+              "frames": {"type": "integer", "minimum": 1, "maximum": 36, "default": 15},
+              "step": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
+              "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
+              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 384}})),
+    tool("cutbridge_fx_bake", "Write one new clip per source range with the effects applied (try them with cutbridge_fx_preview first): video only, the source's size and frame rate, "
+         "in output_dir with a receipt. The source is never written; a clip already written for the same request is reused. A job on the graphics card: "
+         "the reply usually comes in the call, else poll cutbridge_job_status. A failure keeps the clips already written and is never retried.",
+         obj({"output_dir": PATH,
+              "bakes": {"type": "array", "minItems": 1, "maxItems": 32,
+                        "items": obj({"source": PATH, "start": TIME, "frames": {"type": "integer", "minimum": 1, "maximum": 3600},
+                                      "chain": {"type": "array", "minItems": 1, "maxItems": 8,
+                                                "items": {"type": "object", "description": "As in cutbridge_fx_preview chain."}}},
+                                     ("source", "start", "frames", "chain"))}}, ("output_dir", "bakes"))),
     tool("cutbridge_detect", "kind scenes: scene changes (scdet score, threshold default 10) and short_shots of 1-2 frames; kind silence: silences below threshold dBFS (default -50) lasting min_duration s (default 0.5). Optional [start, end).",
          obj({"path": PATH, "kind": {"type": "string", "enum": ["scenes", "silence"]}, "start": TIME, "end": DURATION,
               "threshold": {"type": "number", "minimum": -100, "maximum": 100}, "min_duration": {"type": "number", "minimum": 0.01, "maximum": 60}},
@@ -199,11 +224,11 @@ TOOLS = [
          obj({**EVENT, "position": TIME, **GUARD}, ("position",))),
     tool("vegas_delete_event", "Delete only the selected event, using VEGAS undo. Target by event_id or indices.",
          obj({**EVENT, **GUARD})),
-    tool("vegas_set_audio", "Set an audio track's gain (volume_db, -60..+12) and/or replace its volume automation with envelope points {time, volume_db} (strictly increasing, inside the project). Refuses to overwrite existing automation unless replace_envelope=true. The reply is read back from VEGAS (use get_project detail=true to inspect). Track index is the absolute project index.",
+    tool("vegas_set_audio", "Set an audio track's gain (volume_db, -60..+12) and/or replace its volume automation with envelope points {time, volume_db} (strictly increasing, inside the project). Refuses to overwrite existing automation unless replace_envelope=true. The reply is read back from VEGAS. Track index is the absolute project index.",
          obj({"track_index": {**INDEX, "description": "Absolute project track index of an audio track."}, "volume_db": DB,
               "envelope": {"type": "array", "items": obj({"time": TIME, "volume_db": DB}, ("time", "volume_db")), "minItems": 1, "maxItems": 500},
               "replace_envelope": {**BOOL, "default": False}, **GUARD}, ("track_index",))),
-    tool("vegas_set_event_speed", "Set one event's playback rate (0.1..4; 0.5 is half speed). The event keeps its timeline start and duration, so a slower rate shows less of the source. Edit the linked audio event separately: VEGAS keeps its pitch. include_group also sets its grouped events (its sound) in one undo entry. Reply reports the rate and source seconds used.",
+    tool("vegas_set_event_speed", "Set one event's playback rate (0.1..4; 0.5 is half speed). The event keeps its timeline start and duration, so a slower rate shows less of the source; VEGAS keeps the sound's pitch. include_group also sets its grouped events (its sound) in one undo entry.",
          obj({**EVENT, "rate": {"type": "number", "minimum": 0.1, "maximum": 4},
               "include_group": {**BOOL, "default": False}, **GUARD},
              ("rate",))),
@@ -292,7 +317,7 @@ TOOLS = [
          obj({"path": PATH, **GUARD}, ("path",))),
     tool("vegas_save_project", "Save to an absolute .veg path. Parent must exist. Existing files require explicit overwrite=true.",
          obj({"path": PATH, "overwrite": {**BOOL, "default": False}, **GUARD}, ("path",))),
-    tool("vegas_render", "Render the project or the [start, start+duration) region with exact installed renderer/template names. Existing files require overwrite=true. The reply lists the template's size and frame rate and warnings when they differ from the project or the sources. A cancelled or failed render leaves an existing file untouched.",
+    tool("vegas_render", "Render the project or the [start, start+duration) region with exact installed renderer/template names. Existing files require overwrite=true. The reply lists the template's size, frame rate and mismatch warnings. A cancelled or failed render leaves an existing file untouched.",
          obj({"path": PATH, "renderer": TEXT, "template": TEXT, "start": TIME,
               "duration": DURATION, "overwrite": {**BOOL, "default": False}, **GUARD},
              ("path", "renderer", "template"))),
@@ -515,6 +540,18 @@ def validate_tool(name, arguments):
             raise ToolError("arguments.output must differ from arguments.path: the source is never written")
         if arguments.get("factor") not in (None, 2, 3, 4, 6):
             raise ToolError("arguments.factor must be 2, 3, 4 or 6")
+    elif name == "cutbridge_fx_preview":
+        if arguments and not {"source", "start", "chain"} <= arguments.keys():
+            raise ToolError("Pass source, start and chain to preview, or no argument to list the effects")
+        if arguments:
+            absolute_path(arguments["source"], file=True, label="arguments.source")
+    elif name == "cutbridge_fx_bake":
+        target = absolute_path(arguments["output_dir"], directory=True, label="arguments.output_dir")
+        if not within_output_root(target / "clip.mp4"):
+            raise ToolError(f"arguments.output_dir must be inside CUTBRIDGE_OUTPUT_ROOT ({os.environ.get('CUTBRIDGE_OUTPUT_ROOT')}).")
+        for index, item in enumerate(arguments["bakes"]):
+            absolute_path(item["source"], file=True, label=f"arguments.bakes[{index}].source")
+            item["chain"] = validate(item["chain"], FX_CHAIN, f"arguments.bakes[{index}].chain")   # advertised short, checked in full
     elif name == "cutbridge_frame_sheet":
         for index, item in enumerate(arguments["items"]):
             absolute_path(item["path"], file=True, label=f"arguments.items[{index}].path")
@@ -522,6 +559,11 @@ def validate_tool(name, arguments):
     elif name in MEDIA_TOOLS:
         source = absolute_path(arguments["path"], file=True, label="arguments.path")
         validate_crop(arguments.get("crop"), "arguments.crop")
+        if name == "cutbridge_check_render":
+            for index, span in enumerate(arguments.get("expect", {}).get("allowed_black", [])):
+                if span["end"] <= span["start"]:
+                    raise ToolError(f"arguments.expect.allowed_black[{index}].end must be greater than start "
+                                    f"(got start={span['start']}, end={span['end']})")
         if name == "cutbridge_compare":
             absolute_path(arguments["reference"], file=True, label="arguments.reference")
         if name == "cutbridge_transcribe":

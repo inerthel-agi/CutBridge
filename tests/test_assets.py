@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from cutbridge.assets import (JOB_GRACE, PublicHTTPSConnection, download_asset, download_job_state, finish_download, open_public, publishing,
+from cutbridge.assets import (BACKGROUND_KINDS, JOB_GRACE, LOST, PublicHTTPSConnection, download_asset, download_job_state, finish_download, open_public, publishing,
                               resolve_public, run_download, validate_url)
 from cutbridge.bridge import Bridge, file_lock, read_json, timestamp, utc_now, write_json
 from cutbridge.schemas import ToolError
@@ -449,6 +449,28 @@ class JobStateTests(unittest.TestCase):
     def test_without_a_local_owner_the_expiry_decides(self):
         self.assertEqual(download_job_state(self.running(60), None, self.path)["state"], "running")
         self.assertEqual(download_job_state(self.running(-1), None, self.path)["state"], "failed")
+
+    def test_every_background_kind_can_be_reported_lost(self):
+        self.assertEqual(set(LOST), set(BACKGROUND_KINDS))
+        for kind in BACKGROUND_KINDS:
+            with self.subTest(kind=kind):
+                reply = {**self.running(-1), "kind": kind}
+                write_json(self.path, reply)
+                served = download_job_state(reply, None, self.path)
+                self.assertEqual((served["state"], served["error"]), ("failed", LOST[kind]))
+                self.assertIn("not replayed", served["error"])
+                self.assertEqual(read_json(self.path), served, "the failure is stored, not only served")
+
+    def test_a_lost_render_check_is_failed_through_the_bridge(self):
+        bridge = Bridge(Path(self.temp.name) / "bridge")
+        job = "b" * 32
+        write_json(bridge.home / "responses" / f"{job}.json", {"id": job, "state": "running", "kind": "render_check",
+                   "started_utc": timestamp(utc_now() - timedelta(seconds=2000)), "expires_utc": timestamp(utc_now() - timedelta(seconds=1))})
+        reply = bridge.job_status(job)
+        self.assertEqual((reply["state"], reply["error"]), ("failed", LOST["render_check"]))
+        self.assertEqual(read_json(bridge.home / "responses" / f"{job}.json")["state"], "failed")
+        self.assertEqual(bridge._checks, {})
+        self.assertEqual(list((bridge.home / "requests").iterdir()), [])
 
     def test_dead_thread_that_already_wrote_its_reply_is_not_called_lost(self):
         stale = self.running(60)

@@ -1,14 +1,61 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-11-10)
 
-- Inline wait (Python server only; the connector stays 0.7.0): a VEGAS tool
+The server and the connector must both be 0.8.0. The connector's code is the
+same as in 0.7.0; only its version changes, so install it again
+(`scripts/Install-Vegas.ps1`, VEGAS closed) and restart the MCP connection so
+the client sees the new tools. 56 tools.
+
+- Inline wait (Python server only): a VEGAS tool
   called through the MCP server waits up to `--wait-default` seconds (20 by
   default, 0 to 50) and returns the job's reply with its `job_id` in the same
   call. `cutbridge_job_status` takes `wait_seconds` (0 to 50). `--call` and
   scripts keep the immediate receipt. Restart the MCP connection to get it.
   Checked in VEGAS on an empty project (21 calls, median 0.33 s each); a held
   render and an interrupted connector are covered by simulated tests only.
+
+- Smaller replies and fewer refusals (Python server only), from a live test on
+  new recordings: `cutbridge_list_media` returns pages (`limit` 100 by default,
+  `offset`, `next_offset`, `total`) with each file's `modified` time and
+  `sort: newest`; `cutbridge_audio_levels` returns the loudest windows and a
+  min/max summary unless `series: true`; `cutbridge_check_render` takes
+  `expect.allowed_black` for planned black and reports `unexpected_black`; a
+  VEGAS tool waits within `--wait-default` for VEGAS's own operation (peaks
+  after a large import) instead of being refused at once.
+  Then: `cutbridge_check_render` takes `background: true` to run as a job;
+  `cutbridge_fx_preview` reports `exposure` (the frame where the chain adds the
+  most near-white pixels, with and without it) and warns when an effect washes
+  the picture out; `cutbridge_list_media` takes `match` to filter names.
+  Then fixes: `cutbridge_list_media` returns a `token` that a later page must
+  pass with `next_offset`, so a listing that changed between pages is refused
+  instead of silently skipping files, and `sort` refuses values other than
+  `path` and `newest`; `expect.allowed_black` refuses a span whose `end` is not
+  after its `start` (an inverted span multiplied the fragments);
+  `unexpected_black` lists at most 200 fragments with
+  `unexpected_black_total` and `unexpected_black_truncated`, while the problem
+  counts all of them; a background render check that is lost is reported
+  failed instead of raising an internal error; the wait for a busy VEGAS has a
+  single deadline, with no wait under the submit locks and no request written
+  after it.
+
+- Effects engine, first part (Python server only): `cutbridge_fx_preview`
+  renders a strip of frames with in-house effects, GLSL shaders that FFmpeg's
+  `libplacebo` runs on the graphics card, and lists the effects when called
+  without arguments. An effect is a folder (`effect.json`, `shader.hook`) in
+  `work/effects` or among the built-in ones: `identity`, `chroma_zoom`
+  (radial chromatic zoom), `transform_blur` (zoom, rotation, shift and shake
+  with their motion blur and mirrored edges; punch, shake and whip levels) and
+  `impact_bloom` (a burst of light on one frame). The three looks were accepted
+  from still strips beside their references; they are not yet judged in motion.
+  `cutbridge_fx_bake` writes one new clip per source range with the effects
+  applied (H.264, video only, the source's size, rate and colour tags) and a
+  receipt; the same request reuses its clip, the source is never written and no
+  file is replaced. It runs as a background job that usually answers in the
+  call. See `docs/effects.md`. Checked with the real FFmpeg on a game recording
+  and a 4K render, and checked in VEGAS with connector 0.7.0: baked clips open
+  without a dialog, show the source's frames and colours, render, and can be
+  swapped and the swap undone (`docs/verification.md`).
 
 ## 0.7.0 (2026-10-23)
 

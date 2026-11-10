@@ -63,7 +63,13 @@ settlement), and a running reply carries `progress` `{stage, fraction}` from
 the server process that owns the job (a poll through another process sees
 `running` without it). A lost job is reported `failed` and never replayed; the
 output file exists only when the job completed: the owner publishes it and
-stores `completed` under the same lock, and publishes nothing once a failure is stored. Terminal replies persist for seven days: the
+stores `completed` under the same lock, and publishes nothing once a failure is stored.
+`cutbridge_fx_bake` runs as `kind: fx_bake` with the same lock and settlement
+(deadline: 5 minutes, plus 150 s per clip and 1 s per frame). It writes several
+clips: each is published complete, with its receipt, under the lock, and none
+once a failure is stored. A `failed` reply lists under `result.bakes` the clips
+written before the failure; they stay. Interpolation and bakes share the
+graphics card: one such job at a time in a server process. Terminal replies persist for seven days: the
 connector removes older terminal replies when it starts, never running ones.
 A reply that would exceed 1 MiB becomes a small `failed` reply with `oversize`
 (for an edit it says the edit was applied). A terminal reply that cannot be
@@ -105,6 +111,20 @@ held (`awaiting_approval: true`, so the agent can tell the user), or at the
 limit, where the reply is still `pending` or `running`: poll `job_id`.
 Nothing is resubmitted, and a reply that cannot be read during the wait returns
 the receipt with `wait_error`, never an error without the `job_id`.
+`cutbridge_fx_bake` is waited for the same way (a clip takes seconds);
+`cutbridge_interpolate` and `cutbridge_download_asset` are not.
+
+The same budget first covers VEGAS's own work: while the heartbeat says `busy`
+and no CutBridge job is active (building peaks after a large import, VEGAS's
+render dialog, or an older connector that publishes idle just after its terminal
+reply), the server waits before writing any request, outside the submit locks,
+then submits once. There is one deadline, counted from the call: nothing is
+waited for under the submit locks, and no request is written after it (status
+reads and lock acquisition count against it). A CutBridge job still active is
+never waited for here. If VEGAS is still busy when the budget runs out, or
+becomes free only then, the call is refused with nothing queued; the job wait
+gets what is left of the budget. Scripts and `--call` (no budget) submit at once
+to a ready VEGAS and are refused at once by a busy one.
 
 `cutbridge_job_status` takes `wait_seconds` (0 to 50) and waits the same way,
 except that it keeps waiting on a held render. The VEGAS tools take no such
@@ -179,7 +199,7 @@ For the agent these endings are ordinary `failed` replies (the `approval` field
 says which); the panel's job track counts them apart, as **declined** (a hollow
 orange clip with a dash), and keeps **failed** for real errors.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "0.7.0", "updated_utc":
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "0.8.0", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
@@ -626,7 +646,16 @@ destination and its sidecar must not exist.
 - Media inspection: `check_render` reports `container_duration`,
   `decoded_seconds`, `decode_errors`, black intervals (default threshold: half a
   frame), loudness, `problems`, `warnings` and `ok`. A render is clean only when
-  `ok` is true and there are no black intervals. `expect` adds problems for
+  `ok` is true and no black interval lies outside `expect.allowed_black`
+  (`[{start, end}]`, planned black such as a fade-out, each with `end` greater
+  than `start` or the call is refused before decoding; the parts outside make a
+  problem counted over all of them, and the first 200 are listed under
+  `unexpected_black` with `unexpected_black_total` and
+  `unexpected_black_truncated`). `background: true` runs
+  the same check as a job of the server process (kind `render_check`, one at a
+  time, polled with `job_status`; its reply's `result` is the check; a check
+  whose thread stopped or passed its deadline is reported failed, never
+  replayed). `expect` adds problems for
   `lufs_min`/`lufs_max`/`true_peak_max`, for `cuts` (hard cuts expected at those
   times: FFmpeg `scdet` at threshold 6, one frame either way; each appears under
   `cuts` with the change found or null) and for `frames` (`{time, min_luma?,
@@ -644,6 +673,26 @@ destination and its sidecar must not exist.
   under the cache's staging name, parsed, `start` added back; the model path
   must exist and contain no quote, and its size and date are part of the cache
   key). Their results are cached like the other media tools.
+- Effects preview (Python only, no VEGAS job): `cutbridge_fx_preview` loads
+  effect folders (`effect.json`, `shader.hook`), checks every value against the
+  effect's own schema, writes the shader under the cache's staging name and runs
+  FFmpeg's `libplacebo` in the cache folder, so the filter names the shader
+  without a path. FFmpeg exits 0 when a shader does not compile: the call fails
+  on libplacebo's log instead and publishes nothing. `cutbridge_fx_preview`
+  also returns an image block when the strip is 1 MiB or smaller. Format and
+  rules: `docs/effects.md`.
+- Effects bake: `cutbridge_fx_bake` checks every requested range before any
+  work (effect, values, range inside the source, constant frame rate, free
+  space, `output_dir` not the media cache), then writes one clip per range:
+  H.264 (`h264_nvenc`, else `libx264`), 8-bit 4:2:0, video only, the source's
+  size and nominal frame rate, frames stamped by rank, the source's own colour
+  tags and none when it has none. A clip is staged under a hidden name in
+  `output_dir`, checked (frame count, colour tags), then given its name
+  `<source name>.fx-<12 hex>.mp4` by a hard link that never replaces a file, and
+  its receipt `<same>.json` after it. The 12 hex digits come from a key of the
+  source (path, size, date), the range, the shader text with its values and the
+  FFmpeg version, so the same request finds its clip and renders nothing. The
+  source is never written.
 - Formats known to open a modal VEGAS dialog (PNG in MOV, QuickTime Animation,
   VP9 with alpha) are refused before import by `add_clips` and `probe_media`
   when ffprobe is available.

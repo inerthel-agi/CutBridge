@@ -85,7 +85,8 @@ otherwise. The second command serves MCP over standard input/output and waits fo
 its client; the agent normally launches it.
 
 See [agent instructions](docs/agent-usage.md), [the safety model](docs/safety-model.md),
-[troubleshooting, upgrade and removal](docs/troubleshooting.md) and
+[troubleshooting, upgrade and removal](docs/troubleshooting.md),
+[the effects engine](docs/effects.md) and
 [the local protocol](docs/protocol.md). Contributors: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Run the automated checks and compile against the installed VEGAS API:
@@ -104,6 +105,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `CUTBRIDGE_OUTPUT_ROOT` | Path | None | Confines every output path (render, save, download), even with `overwrite=true`. Frames and contact sheets are then generated in its `cutbridge-media-cache` folder. The mailbox (`CUTBRIDGE_HOME`) is not moved. |
 | `CUTBRIDGE_UNC_HOSTS` | Names, comma-separated | None | Network file servers allowed in paths. Other UNC and `\\?\` paths are refused. |
 | `CUTBRIDGE_VEGAS_APP` | Path | None | VEGAS application folder used by the scripts. |
+| `CUTBRIDGE_EFFECTS` | Path | `effects` next to the mailbox folder | Folder of the user's effects, searched before the built-in ones (`docs/effects.md`). |
 | `--home` | Path | `CUTBRIDGE_HOME` or default | Override the server mailbox. VEGAS must use that same path. |
 | `--status` | Boolean | Off | Print connection status and exit. |
 | `--diagnose` | Boolean | Off | Print a Markdown report with paths replaced, for an issue. |

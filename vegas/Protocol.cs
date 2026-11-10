@@ -11,7 +11,7 @@ namespace CutBridge.VegasConnector
 {
     internal static class Protocol
     {
-        internal const string Version = "0.7.0";
+        internal const string Version = "0.8.0";
         internal const int MaxJsonBytes = 1048576;
         internal static readonly Regex IdPattern = new Regex("^[0-9a-f]{32}$", RegexOptions.CultureInvariant);
 

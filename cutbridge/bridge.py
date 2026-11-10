@@ -23,7 +23,7 @@ from . import __version__
 from .schemas import MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
-EXPECTED_CONNECTOR = "0.7.0"
+EXPECTED_CONNECTOR = "0.8.0"
 # Oldest connector allowed to run mutations, saves and renders. Not an equality check: a documentation
 # bump of EXPECTED_CONNECTOR must not lock everyone out. One place for every action (cancel_render too).
 MIN_CONNECTOR = (0, 5, 0)
@@ -275,7 +275,9 @@ class Bridge:
         self._submit_lock = threading.Lock()
         self._downloads = {}
         self._interpolations = {}
-        self._progress = {}      # job id -> latest {stage, fraction} of a running interpolation (in this process only)
+        self._bakes = {}
+        self._checks = {}
+        self._progress = {}      # job id -> latest {stage, fraction} of a running interpolation or bake (in this process only)
 
     def _ensure_dirs(self):
         # Read-only commands (--status, --diagnose) build Bridge(create=False) so a mistyped --home
@@ -485,15 +487,23 @@ class Bridge:
                     return {"job_id": path.stem, "state": status["state"], "action": action}
         return None
 
-    def submit(self, action, params):
+    def submit(self, action, params, busy_wait=0.0):
+        """Queue one VEGAS job, or refuse with nothing queued.
+
+        busy_wait is one deadline, counted from this call: while VEGAS is busy without a CutBridge job (its own render
+        or operation, or an older connector that publishes idle just after its terminal reply) the wait happens before
+        any request exists and outside the submit locks. Nothing is waited for under the locks, and with a positive
+        budget no request is written once the deadline has passed (status reads and lock acquisition included).
+        """
         self._ensure_dirs()
+        deadline = time.monotonic() + busy_wait
+        while time.monotonic() < deadline:
+            status = self.status()
+            if not status["busy"] or "active_job" in status:   # a CutBridge job is never waited for here
+                break
+            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
         with self._submit_lock, queue_lock(self.home):
             status = self.status()
-            # Older connectors publish idle just after the terminal reply; allow that short window.
-            deadline = time.monotonic() + 2
-            while status["busy"] and "active_job" not in status and time.monotonic() < deadline:
-                time.sleep(0.1)
-                status = self.status()
             if not status["online"]:
                 raise ToolError(f"VEGAS connector is {status['state']}. {status.get('detail', 'Inspect cutbridge_status.')} Nothing was queued.")
             version = (status.get("connector") or {}).get("version")
@@ -514,6 +524,8 @@ class Bridge:
             active = self._active_vegas_job()
             if active:
                 raise ToolError(f"VEGAS job {active} is still active. Poll it before submitting another.")
+            if busy_wait > 0 and time.monotonic() >= deadline:
+                raise ToolError("VEGAS became free only as the wait for it ended. Nothing was queued; submit again.")
             job_id = uuid.uuid4().hex
             now = utc_now()
             request = {"id": job_id, "created_utc": timestamp(now),
@@ -640,15 +652,15 @@ class Bridge:
         if not isinstance(response, dict) or response.get("id") != job_id or response.get("state") not in ("running", "completed", "failed"):
             raise ToolError("Invalid connector response")
         from .assets import download_job_state
-        thread = self._downloads.get(job_id) or self._interpolations.get(job_id)
+        thread = self._downloads.get(job_id) or self._interpolations.get(job_id) or self._bakes.get(job_id) or self._checks.get(job_id)
         response = download_job_state(response, thread, self.home / "responses" / f"{job_id}.json")
         if response.get("state") == "running" and job_id in self._progress:
             response = {**response, "progress": self._progress[job_id]}
         return response
 
-    def list_media(self, directory, recursive=False, projects=False):
+    def list_media(self, directory, recursive=False, projects=False, **page):
         from .media import list_media
-        return list_media(directory, recursive, projects)
+        return list_media(directory, recursive, projects, **page)
 
     def download(self, arguments):
         from .assets import DOWNLOAD_TIMEOUT, run_download, validate_url
@@ -694,9 +706,7 @@ class Bridge:
         path, output, cache = Path(arguments["path"]), Path(arguments["output"]), self.media_cache()
         facts = engine.check(path, cache, output, factor, self.home)     # refuse before any work: no RIFE, no space, not a plain video
         self._ensure_dirs()
-        self._interpolations = {key: thread for key, thread in self._interpolations.items() if thread.is_alive()}
-        if self._interpolations:
-            raise ToolError("An interpolation job is already running. Poll it before submitting another.")
+        self._graphics_card_free()
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started = utc_now()
@@ -734,6 +744,82 @@ class Bridge:
                 "output_fps": round(float(facts["rate"] * factor), 3), "frames_out": facts["frames"] * factor,
                 "rough_minutes": round(duration * 0.9 * factor / 60, 1),
                 "next": "Poll cutbridge_job_status (slowly: minutes) for the output file and report. Do not start another job meanwhile."}
+
+    def _graphics_card_free(self):
+        """One job of this process on the graphics card at a time: interpolation and bakes share its memory."""
+        self._interpolations = {key: thread for key, thread in self._interpolations.items() if thread.is_alive()}
+        self._bakes = {key: thread for key, thread in self._bakes.items() if thread.is_alive()}
+        if self._interpolations:
+            raise ToolError("An interpolation job is already running. Poll it before submitting another.")
+        if self._bakes:
+            raise ToolError("An effects bake is already running. Poll it before submitting another job on the graphics card.")
+
+    def fx_bake(self, arguments):
+        """Start a bake job (a thread of this process, like an interpolation): one clip per requested range, in order."""
+        from . import fx
+        cache, output_dir = self.media_cache(), Path(arguments["output_dir"])
+        if os.path.normcase(os.path.realpath(output_dir)) == os.path.normcase(os.path.realpath(cache)):
+            raise ToolError("arguments.output_dir is the media cache, whose files are deleted when it grows; choose a folder next to the montage")
+        plans = [fx.plan_bake(cache, self.home, item, output_dir) for item in arguments["bakes"]]   # refuse before any work
+        self._ensure_dirs()
+        self._graphics_card_free()
+        job_id = uuid.uuid4().hex
+        response = self.home / "responses" / f"{job_id}.json"
+        started, frames = utc_now(), sum(plan["frames"] for plan in plans)
+        write_json(response, {"id": job_id, "state": "running", "kind": "fx_bake", "owner_pid": os.getpid(), "started_utc": timestamp(started),
+                              "expires_utc": timestamp(started + timedelta(seconds=300 + 150 * len(plans) + frames))}, replace=False)
+        self._progress[job_id] = {"stage": "bake", "fraction": 0.0}
+
+        def run():
+            from .assets import finish_download, unsettled
+            done = []
+            try:
+                for item, plan in zip(arguments["bakes"], plans):
+                    done.append(fx.bake(cache, self.home, item, output_dir, guard=lambda: unsettled(response), plan=plan))
+                    self._progress[job_id] = {"stage": "bake", "fraction": round(len(done) / len(plans), 3)}
+                reply = {"id": job_id, "state": "completed", "kind": "fx_bake", "result": {"bakes": done}}
+            except Exception as error:
+                # Clips already written stay: each is complete, has its receipt and is reused by the same request. Nothing is retried.
+                reply = {"id": job_id, "state": "failed", "kind": "fx_bake", "result": {"bakes": done, "bakes_requested": len(plans)},
+                         "error": str(error) if isinstance(error, ToolError) else f"Bake failed ({type(error).__name__})."}
+            finish_download(response, reply)
+            self._progress.pop(job_id, None)
+
+        thread = threading.Thread(target=run, name=f"cutbridge-fx-bake-{job_id}", daemon=False)
+        self._bakes[job_id] = thread
+        thread.start()
+        return {"job_id": job_id, "state": "running", "bakes": len(plans), "frames": frames,
+                "next": "Poll cutbridge_job_status for the clips and their receipts. Do not start another graphics-card job meanwhile."}
+
+    def render_check_job(self, arguments):
+        """cutbridge_check_render as a job of this process, so a long decode does not hold the MCP session."""
+        from . import media
+        self._checks = {key: thread for key, thread in self._checks.items() if thread.is_alive()}
+        if self._checks:
+            raise ToolError("A render check is already running. Poll it before starting another.")
+        path, cache = Path(arguments["path"]), self.media_cache()
+        options = {key: value for key, value in arguments.items() if key not in ("path", "background")}
+        media.info(path, cache)   # a missing or unreadable file is refused before the job exists
+        self._ensure_dirs()
+        job_id = uuid.uuid4().hex
+        response = self.home / "responses" / f"{job_id}.json"
+        started = utc_now()
+        write_json(response, {"id": job_id, "state": "running", "kind": "render_check", "owner_pid": os.getpid(), "started_utc": timestamp(started),
+                              "expires_utc": timestamp(started + timedelta(seconds=1860))}, replace=False)   # render_check's decode limit, plus a minute
+
+        def run():
+            from .assets import finish_download
+            try:
+                reply = {"id": job_id, "state": "completed", "kind": "render_check", "result": media.render_check(path, cache, **options)}
+            except Exception as error:
+                reply = {"id": job_id, "state": "failed", "kind": "render_check",
+                         "error": str(error) if isinstance(error, ToolError) else f"Render check failed ({type(error).__name__})."}
+            finish_download(response, reply)
+
+        thread = threading.Thread(target=run, name=f"cutbridge-render-check-{job_id}", daemon=False)
+        self._checks[job_id] = thread
+        thread.start()
+        return {"job_id": job_id, "state": "running", "next": "Poll cutbridge_job_status (wait_seconds up to 50) for the check."}
 
     def format_problems(self, paths):
         """(refusals, warnings) for formats measured to block VEGAS with a modal dialog (docs/verification.md).
@@ -778,25 +864,29 @@ class Bridge:
         arguments = validate_tool(name, arguments)
         if name == "cutbridge_job_status" and arguments.get("wait_seconds"):
             return self.wait(arguments["job_id"], arguments["wait_seconds"], 0.1)
-        receipt = self._route(name, arguments)
-        if not default_wait or not name.startswith("vegas_") or receipt.get("state") != "pending":
+        started = time.monotonic()
+        receipt = self._route(name, arguments, default_wait)
+        # A bake is short (seconds per clip), so it answers in the call like a VEGAS job; an interpolation takes minutes and does not.
+        queued = "pending" if name.startswith("vegas_") else "running" if name == "cutbridge_fx_bake" else None
+        remaining = default_wait - (time.monotonic() - started)  # one budget for waiting on a busy VEGAS and on the job
+        if remaining <= 0 or queued is None or receipt.get("state") != queued:
             return receipt
         try:
-            status = self.wait(receipt["job_id"], default_wait, 0.1, stop_on_approval=True)
+            status = self.wait(receipt["job_id"], remaining, 0.1, stop_on_approval=True)
         except (ToolError, OSError, ValueError, TypeError) as error:
             # The job is queued: an unreadable reply must not cost the agent its job_id.
             return {**receipt, "wait_error": str(error) if isinstance(error, ToolError) else type(error).__name__}
         extra = {key: receipt[key] for key in ("warnings", "cues", "version_mismatch") if key in receipt}
         return {"job_id": receipt["job_id"], **extra, **status}
 
-    def _route(self, name, arguments):
+    def _route(self, name, arguments, busy_wait=0.0):
         if name in ("vegas_add_clips", "vegas_probe_media", "vegas_replace_media"):
             paths = ([clip["path"] for clip in arguments["clips"]] if name == "vegas_add_clips"
                      else [item["path"] for item in arguments["items"]] if name == "vegas_replace_media" else arguments["paths"])
             refusals, warnings = self.format_problems(paths)
             if refusals:
                 raise ToolError("Refused before VEGAS: these formats open a modal dialog and block the connector. " + " | ".join(refusals))
-            receipt = self.submit(name.removeprefix("vegas_"), arguments)
+            receipt = self.submit(name.removeprefix("vegas_"), arguments, busy_wait)
             if warnings:
                 receipt["warnings"] = warnings
             return receipt
@@ -807,18 +897,18 @@ class Bridge:
             stamp = uuid.uuid4().hex[:12]
             shots = [{"time": at, "path": str(folder / f"snapshot-{stamp}-{index:02d}.png")} for index, at in enumerate(arguments["times"])]
             params = {"shots": shots, **({"project_token": arguments["project_token"]} if "project_token" in arguments else {})}
-            return self.submit("snapshot", params)
+            return self.submit("snapshot", params, busy_wait)
         if name == "vegas_preview_effect":
             # One new PNG per time for the reference, then per preset (or once for the plug-in defaults), in that order.
             folder = self.media_cache()
             folder.mkdir(parents=True, exist_ok=True)
             stamp = uuid.uuid4().hex[:12]
             count = len(arguments["times"]) * (max(1, len(arguments.get("presets", []))) + 1)
-            return self.submit("preview_effect", {**arguments, "paths": [str(folder / f"preview-{stamp}-{index:02d}.png") for index in range(count)]})
+            return self.submit("preview_effect", {**arguments, "paths": [str(folder / f"preview-{stamp}-{index:02d}.png") for index in range(count)]}, busy_wait)
         if name == "vegas_add_subtitles":
             from .subtitles import connector_params  # SRT, word groups and styles become plain cues here
             params, warnings = connector_params(arguments)
-            receipt = self.submit("add_subtitles", params)
+            receipt = self.submit("add_subtitles", params, busy_wait)
             receipt["cues"] = len(params["cues"])
             if warnings:
                 receipt["warnings"] = warnings
@@ -837,7 +927,14 @@ class Bridge:
             return self.cancel_render(arguments["job_id"])
         if name == "cutbridge_interpolate":
             return self.interpolate(arguments)
+        if name == "cutbridge_fx_preview":
+            from . import fx  # synchronous like the media tools: FFmpeg only, no VEGAS job
+            return fx.call(self.media_cache(), self.home, arguments)
+        if name == "cutbridge_fx_bake":
+            return self.fx_bake(arguments)
+        if name == "cutbridge_check_render" and arguments.get("background"):
+            return self.render_check_job(arguments)
         if name in MEDIA_TOOLS:
             from . import media  # synchronous: it never touches the VEGAS queue
             return media.call(self.media_cache(), name, arguments)
-        return self.submit(name.removeprefix("vegas_"), arguments)
+        return self.submit(name.removeprefix("vegas_"), arguments, busy_wait)

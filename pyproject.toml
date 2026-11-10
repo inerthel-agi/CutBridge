@@ -27,5 +27,8 @@ Repository = "https://github.com/inerthel-agi/CutBridge"
 [tool.setuptools]
 packages = ["cutbridge"]
 
+[tool.setuptools.package-data]
+cutbridge = ["effects/*/*"]
+
 [tool.setuptools.dynamic]
 version = { attr = "cutbridge.__version__" }

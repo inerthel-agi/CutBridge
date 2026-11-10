@@ -13,4 +13,5 @@
    check that the build contains no `ScriptPortal.Vegas.dll`.
 
 Tested with: VEGAS Pro 23.0 build 302 (Steam), Windows 11, Python 3.14.4,
-FFmpeg 8.1. Update this line at each release.
+FFmpeg 8.1 (with `libplacebo` and Vulkan, for the effects engine). Update this
+line at each release.
