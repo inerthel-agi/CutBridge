@@ -1,0 +1,210 @@
+"""Evidence packs (step D2): labelled frames from synthetic FFmpeg sources. No personal media."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cutbridge.bridge import Bridge
+from cutbridge.schemas import ToolError
+from cutbridge.server import MCPServer
+from test_media import white_box, white_source
+from test_profiles import cuts_at, make, shifted
+
+FFMPEG = shutil.which("ffmpeg")
+HAVE_FFMPEG = bool(FFMPEG and shutil.which("ffprobe"))
+
+
+def gray(path, chain, width, height, select=None):
+    """Mean luma per decoded frame after chain (the label at the bottom left is cropped away by the callers)."""
+    graph = (f"select='{select}'," if select else "") + f"{chain},scale={width}:{height},format=gray"
+    data = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-vf", graph, "-fps_mode", "passthrough", "-f", "rawvideo", "-"],
+                          check=True, capture_output=True, timeout=60).stdout
+    size = width * height
+    return [sum(data[k:k + size]) / size for k in range(0, len(data), size)]
+
+
+def pixels(path):
+    """A still decoded to grey: (width, height, bytes)."""
+    probe = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
+                           check=True, capture_output=True, timeout=30).stdout.decode().strip().split(",")
+    width, height = int(probe[0]), int(probe[1])
+    data = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-vf", "format=gray", "-f", "rawvideo", "-"],
+                          check=True, capture_output=True, timeout=30).stdout
+    return width, height, data
+
+
+def first_loud(path, level=0.4):
+    """Seconds from a file's start to the first sample of its first audio stream above `level` of full scale."""
+    data = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
+                          check=True, capture_output=True, timeout=60).stdout
+    return next(index for index, value in enumerate(memoryview(data).cast("h")) if abs(value) > level * 32767) / 8000
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "ffmpeg and ffprobe are not on PATH")
+class EvidenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temp.name)
+        # Each frame has its own level (16 + 3 * (n mod 70)), with sound.
+        cls.ramp = cls.root / "ramp.mov"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=6,geq=lum='16+3*mod(N,70)':cb=128:cr=128,format=yuv420p",
+                        "-f", "lavfi", "-i", "sine=f=440:r=44100:d=6", "-c:v", "mpeg4", "-q:v", "1", "-c:a", "pcm_s16le", "-y", str(cls.ramp)],
+                       check=True, capture_output=True, timeout=120)
+        cls.cuts = make(cls.root / "cuts.mov", "30", cuts_at("30"))
+        # A stream that starts at 0.5 s, dark until frame 60: FFmpeg counts a seek from the stream's start.
+        cls.late = cls.root / "late.mov"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=30:d=6,geq=lum='if(lt(N,60),40,200)':cb=128:cr=128,format=yuv420p",
+                        "-c:v", "mpeg4", "-q:v", "2", "-output_ts_offset", "0.5", "-y", str(cls.late)], check=True, capture_output=True, timeout=120)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+        self.bridge = Bridge(Path(tempfile.mkdtemp(dir=self.root)) / "bridge")
+
+    def evidence(self, **arguments):
+        return self.bridge.call("cutbridge_evidence", arguments)
+
+    def test_frame_k_of_a_clip_is_source_frame_start_plus_k(self):
+        clip = self.evidence(kind="clip", path=str(self.ramp), start_frame=100, frames=40, width=320, audio=True)
+        self.assertEqual((clip["kind"], clip["frames"], clip["start_frame"], clip["rate"], clip["audio"]), ("video", 40, 100, "30/1", True))
+        top = "crop=iw:ih/2:0:0"   # the frame number sits at the bottom left
+        shown = gray(clip["path"], top, 32, 9)
+        source = gray(self.ramp, top, 32, 9, select="between(n,100,139)")
+        self.assertEqual((len(shown), len(source)), (40, 40))
+        for k, level in enumerate(shown):
+            nearest = min(range(len(source)), key=lambda index: abs(source[index] - level))
+            self.assertEqual(nearest, k, f"pack frame {k} looks like source frame {100 + nearest}")
+        streams = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", clip["path"]],
+                                 check=True, capture_output=True, timeout=30).stdout.decode().split()
+        self.assertEqual(sorted(streams), ["audio", "video"])
+        # The burned number: a dark box with bright digits in the bottom-left corner, where the source frame is flat.
+        corner = subprocess.run([FFMPEG, "-v", "error", "-i", clip["path"], "-frames:v", "1", "-vf", "crop=48:16:0:ih-16,format=gray",
+                                 "-f", "rawvideo", "-"], check=True, capture_output=True, timeout=30).stdout
+        self.assertLess(min(corner), 60)
+        self.assertGreater(max(corner), 170)
+        self.assertTrue(self.evidence(kind="clip", path=str(self.ramp), start_frame=100, frames=40, width=320, audio=True)["cached"])
+
+    def test_clip_from_the_first_frame_and_refusals(self):
+        clip = self.evidence(kind="clip", path=str(self.ramp), start_frame=0, frames=5)
+        first = gray(clip["path"], "crop=iw:ih/2:0:0", 32, 9)
+        self.assertEqual(len(first), 5)
+        self.assertAlmostEqual(first[0], gray(self.ramp, "crop=iw:ih/2:0:0", 32, 9, select="eq(n,0)")[0], delta=2)
+        with self.assertRaisesRegex(ToolError, "not all inside the file"):
+            self.evidence(kind="clip", path=str(self.ramp), start_frame=170, frames=20)
+        for arguments, pattern in (({"kind": "clip", "start_frame": 0}, "no frames"), ({"kind": "cuts", "cuts": [10], "frames": 3}, "got frames"),
+                                   ({"kind": "score", "around": 2}, "got around")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, pattern):
+                self.evidence(path=str(self.ramp), **arguments)
+
+    def test_rows_around_cuts_show_the_change_on_the_cut_frame(self):
+        sheet = self.evidence(kind="cuts", path=str(self.cuts), cuts=cuts_at("30")[:2], around=2)
+        self.assertEqual([row["first_frame"] for row in sheet["rows"]], [cut - 2 for cut in cuts_at("30")[:2]])
+        width, height, data = pixels(sheet["path"])
+        self.assertEqual((width, height), (5 * 192, 2 * 108))
+        for row, (before, after) in enumerate(((40, 200), (200, 40))):   # shots alternate dark and light
+            levels = [sum(data[(row * 108 + y) * width + x] for y in range(10, 40) for x in range(tile * 192 + 40, tile * 192 + 150)) / 3300
+                      for tile in range(5)]
+            for tile, level in enumerate(levels):
+                self.assertAlmostEqual(level, before if tile < 2 else after, delta=30, msg=f"row {row} tile {tile}")
+
+    def test_a_stream_that_does_not_start_at_zero_shows_the_right_frames(self):
+        self.assertEqual(self.bridge.call("cutbridge_profile", {"path": str(self.late)})["tracks"]["cuts"], [60])
+        sheet = self.evidence(kind="cuts", path=str(self.late), cuts=[60], around=2)
+        width, _, data = pixels(sheet["path"])
+        tile = width // 5
+        levels = [sum(data[20 * width + index * tile + x] for x in range(30, 90)) / 60 for index in range(5)]
+        self.assertEqual([level > 120 for level in levels], [False, False, True, True, True])   # frames 58 and 59 dark, 60 light
+        clip = self.evidence(kind="clip", path=str(self.late), start_frame=59, frames=2, width=160)
+        self.assertEqual([level > 120 for level in gray(clip["path"], "crop=iw:ih/2:0:0", 4, 2)], [False, True])
+        # The picture 0.3 s after the sound: seeks add only the picture's lead over the file's start.
+        picture_late = shifted(self.root / "picture-late.mov", 0.3, 0)
+        sheet = self.evidence(kind="cuts", path=str(picture_late), cuts=[68], around=2)
+        width, _, data = pixels(sheet["path"])
+        tile = width // 5
+        levels = [sum(data[20 * width + index * tile + x] for x in range(30, 90)) / 60 for index in range(5)]
+        self.assertEqual([level > 120 for level in levels], [False, False, True, True, True])
+        clip = self.evidence(kind="clip", path=str(picture_late), start_frame=67, frames=2, width=160)
+        self.assertEqual([level > 120 for level in gray(clip["path"], "crop=iw:ih/2:0:0", 4, 2)], [False, True])
+
+    def test_a_clips_sound_starts_with_its_first_frame(self):
+        # The picture 0.3 s after the sound: kicks at 0.25 + 0.5 k s of the file are at -0.05 + 0.5 k s of the picture, so the
+        # first loud sample of a clip from frame 0 is the kick at 0.45 s (the one at -0.05 s has decayed below the level by then).
+        picture_late = shifted(self.root / "picture-late-sound.mov", 0.3, 0)
+        clip = self.evidence(kind="clip", path=str(picture_late), start_frame=0, frames=30, width=160, audio=True)
+        self.assertAlmostEqual(first_loud(clip["path"]), 0.45, delta=0.02)
+
+    def test_score_draws_cuts_beats_loudness_and_thumbnails(self):
+        score = self.evidence(kind="score", path=str(self.cuts))
+        width, height, data = pixels(score["path"])
+        self.assertEqual((width, height), (1280, 160 + 45))
+        cuts, total = cuts_at("30"), 360
+        bounds = [0, *cuts, total]
+        self.assertEqual(score["thumbnail_frames"], [(a + b - 1) // 2 for a, b in zip(bounds, bounds[1:])])
+        for cut in cuts:
+            self.assertGreater(data[30 * width + round(cut / total * 1279)], 200)
+        self.assertLess(data[30 * width + round(30 / total * 1279)], 80)
+        self.assertTrue(any(140 <= data[5 * width + x] <= 180 for x in range(width)))     # beat ticks along the top
+        self.assertTrue(any(80 <= data[150 * width + x] <= 110 for x in range(width)))    # loudness bars at the bottom
+
+    def test_score_draws_beats_and_loudness_only_where_they_were_measured(self):
+        # 20 s of picture (cuts in the first 10 s), 10 s of sound in the file and 10 s of music: beats and loudness cover the left half.
+        path = self.root / "half-sound.mov"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=30:d=20,geq=lum='if(lt(N,68),40,200)':cb=128:cr=128,format=yuv420p",
+                        "-f", "lavfi", "-i", "aevalsrc='0.8*sin(2*PI*60*t)*exp(-40*mod(t-0.25+50,0.5))*gte(t,0.25)':s=44100:d=10", "-c:v", "mpeg4",
+                        "-q:v", "2", "-c:a", "pcm_s16le", "-y", str(path)], check=True, capture_output=True, timeout=120)
+        music = self.root / "music-10s.wav"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "aevalsrc='0.8*sin(2*PI*60*t)*exp(-40*mod(t-0.25+50,0.5))*gte(t,0.25)':s=44100:d=10",
+                        "-y", str(music)], check=True, capture_output=True, timeout=60)
+        profile = self.bridge.call("cutbridge_profile", {"path": str(path), "music": {"path": str(music)}})
+        self.assertEqual(profile["measures"]["cut_to_beat"]["covered"], [0.0, 10.0])
+        score = self.evidence(kind="score", path=str(path), music={"path": str(music)})
+        width, _, data = pixels(score["path"])
+        ticks = [x for x in range(width) if 140 <= data[5 * width + x] <= 180]
+        self.assertTrue(ticks and max(ticks) < width // 2, ticks[-3:])           # beats only inside the music
+        bars = [x for x in range(width) if 80 <= data[150 * width + x] <= 110]
+        self.assertTrue(bars and max(bars) < width // 2 + 8, bars[-3:])          # no loudness where the series has no value
+        band = [data[5 * width + x] for x in range(width) if x not in ticks]
+        self.assertGreater(sum(band[:500]) / 500, sum(band[-500:]) / 500 + 8)   # the covered span is lighter along the top
+
+    def test_rows_and_thumbnails_keep_the_display_shape(self):
+        # 160x90 stored with pixels twice as wide as high: shown 32:9, so 192 wide is 54 high and an 80x45 cell holds 80x22.
+        anamorphic = white_source(self.root / "anamorphic.mp4", "160x90", "2/1")
+        rows = self.evidence(kind="cuts", path=str(anamorphic), cuts=[10], around=2)
+        self.assertEqual((rows["width"], rows["height"]), (5 * 192, 54))
+        score = self.evidence(kind="score", path=str(anamorphic))
+        width, height = white_box(score["path"], 40, 160, 40, 45)   # the right half of the first cell: the frame number is at the left
+        self.assertTrue(abs(width - 40) <= 2 and abs(height - 22) <= 2, (width, height))
+
+    def test_a_score_after_a_profile_measures_nothing_again(self):
+        # The path for long files: cutbridge_profile (background), then the score with the same threshold and music.
+        self.bridge.call("cutbridge_profile", {"path": str(self.cuts), "threshold": 12})
+        with patch("cutbridge.media.detect", side_effect=AssertionError("the scenes were measured again")), \
+                patch("cutbridge.profiles._momentary", side_effect=AssertionError("the loudness was measured again")):
+            score = self.evidence(kind="score", path=str(self.cuts), threshold=12)
+        self.assertTrue(Path(score["path"]).is_file())
+
+    def test_evidence_is_never_returned_inline(self):
+        server = MCPServer(self.bridge)
+        self.addCleanup(server.close)
+        server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test"}}})
+        reply = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "cutbridge_evidence", "arguments":
+                               {"kind": "cuts", "path": str(self.cuts), "cuts": [cuts_at("30")[0]]}}})["result"]
+        self.assertEqual([block["type"] for block in reply["content"]], ["text"])
+        self.assertTrue(Path(json.loads(reply["content"][0]["text"])["path"]).is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -351,6 +351,12 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.TitleRtf("one\ntwo", null, 48).Contains("one\\par two"), "line break becomes a paragraph");
             Assert(OutputRules.TitleRtf("a\tb\rc", null, 48).Contains("a\\tab b\\par c"), "tab and a lone CR survive as RTF controls");
             Assert(OutputRules.TitleRtf("x", "Bad{Font};", 48).Contains("BadFont;"), "font name cannot break the font table");
+            string font; double size;
+            Assert(OutputRules.TitleStyle(OutputRules.TitleRtf("one\ntwo {x}", "Arial Black", 30.5), out font, out size) && font == "Arial Black" && size == 30.5,
+                "font and size read back from a title CutBridge wrote");
+            Assert(OutputRules.TitleStyle(plain, out font, out size) && font == "Verdana" && size == 48, "default font and size read back");
+            Assert(!OutputRules.TitleStyle("{\\rtf1\\ansi{\\fonttbl\\f0 Arial;}\\f0\\fs40 hi}", out font, out size) && font == null, "an RTF CutBridge did not write is not read");
+            Assert(!OutputRules.TitleStyle("FRAG 03", out font, out size) && !OutputRules.TitleStyle(null, out font, out size), "plain text or nothing is not a title style");
 
             List<double[]> cues = new List<double[]> { new double[] { 0, 1 }, new double[] { 1, 2.5 } }, free = new List<double[]>();
             Assert(OutputRules.SubtitleConflict(cues, free) == null, "touching cues on an empty track pass");
@@ -487,7 +493,8 @@ namespace CutBridge.VegasConnector
                 foreach (int mark in Theme.Marks)
                     Assert(Theme.Contrast(mark, back) >= 3, "mark " + mark.ToString("X6") + " on " + back.ToString("X6") + " is below 3:1");
             }
-            Assert(Theme.Contrast(Theme.Base, Theme.Ink) >= 4.5, "text of a checked chip (base on white)");
+            foreach (int[] pair in Theme.FilledPairs)
+                Assert(Theme.Contrast(pair[0], pair[1]) >= 4.5, "text " + pair[0].ToString("X6") + " on its fill " + pair[1].ToString("X6") + " is below 4.5:1");
         }
     }
 }

@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertFalse(read_only & mutating)
         self.assertEqual({entry["name"] for entry in TOOLS if entry["annotations"].get("destructiveHint")},
                          {"vegas_delete_event", "vegas_undo_last", "vegas_render", "vegas_save_project", "vegas_cancel_render",
-                          "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project"})
+                          "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project", "cutbridge_memory"})
         for entry in TOOLS:
             if entry["annotations"]["readOnlyHint"]:
                 self.assertNotIn("destructiveHint", entry["annotations"])
@@ -264,6 +264,38 @@ class SchemaTests(unittest.TestCase):
                                                "parameters": [{"name": "Size", "keyframes": [{"time": 1, "number": 1}, {"time": 1, "number": 2}]}]})
         validate_tool("vegas_add_effect", {"event_id": "1", "plugin": "Denoise", "allow_heavy": True})
         validate_tool("vegas_set_event_speed", {"event_id": "1", "rate": 0.5, "include_group": True})
+
+    def test_set_effect_changes_an_events_generator(self):
+        validate_tool("vegas_set_effect", {"event_id": "7", "generator": True, "plugin": "Titles & Text", "text": "FRAG 04"})
+        validate_tool("vegas_set_effect", {"event_id": "7", "generator": True, "include_shared": True, "plugin": "Titles & Text", "text": "A",
+                                           "font": "Arial", "size": 64, "parameters": [{"name": "TextColor", "color": [1, 0, 0, 1]}]})
+        validate_tool("vegas_set_effect", {"track_index": 1, "event_index": 0, "expected_revision": REV, "generator": True, "plugin": "Solid Color",
+                                           "parameters": [{"name": "Color", "color": [0, 0, 0, 1]}]})
+        for arguments, reason in (({"event_id": "7", "plugin": "Titles & Text", "text": "A"}, "index .* or generator"),
+                                  ({"event_id": "7", "index": 0, "generator": True, "plugin": "Glow", "preset": "Soft"}, "index .* or generator"),
+                                  ({"track_index": 1, "expected_revision": REV, "generator": True, "plugin": "Titles & Text", "text": "A"}, "targets an event"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text", "font": "Arial"}, "font and size need text"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text", "size": 30, "preset": "Default"}, "font and size need text"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text"}, "preset, parameters and/or text"),
+                                  ({"event_id": "7", "index": 0, "plugin": "Glow", "text": "A"}, "apply to generator"),
+                                  ({"event_id": "7", "index": 0, "plugin": "Glow", "preset": "Soft", "include_shared": True}, "apply to generator"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text", "text": "A", "size": 501}, "at most 500")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, reason):
+                validate_tool("vegas_set_effect", arguments)
+
+    def test_list_effects_inspects_an_event_or_a_track(self):
+        token = {"project_token": "a" * 32}
+        validate_tool("vegas_list_effects", {"event_id": "42", **token})
+        validate_tool("vegas_list_effects", {"track_index": 2})
+        validate_tool("vegas_list_effects", {"kind": "audio", "name": "Track EQ"})
+        for arguments, reason in (({"event_id": "42", "track_index": 2}, "event_id or track_index"),
+                                  ({"event_id": "42", "kind": "video"}, "kind and name list installed"),
+                                  ({"track_index": 2, "name": "Glow"}, "kind and name list installed"),
+                                  ({"event_id": "42", "expected_revision": REV}, "unexpected fields"),
+                                  ({"event_index": 0, "track_index": 2}, "unexpected fields")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, reason):
+                validate_tool("vegas_list_effects", arguments)
+        self.assertTrue(TOOL_MAP["vegas_list_effects"]["annotations"]["readOnlyHint"])
 
     def test_phase_two_tools_are_validated(self):
         validate_tool("vegas_add_generated", {"kind": "text", "start": 0, "duration": 3, "text": "FRAG 03", "size": 64,
@@ -406,7 +438,12 @@ class SchemaTests(unittest.TestCase):
         # 56469 with list_media match and check_render background, likewise.
         # 56484 with list_media token and a typed sort, paid for by a shorter list_media description.
         # 57565 with cutbridge_fx_preview output clip, beside, audio and roi (about 1.1 kB; effects engine v2, step 1).
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 57600)
+        # 59262 with cutbridge_direction (about 1.7 kB; art direction D0: its documents are advertised short).
+        # 63532 with cutbridge_profile (1.4 kB, D1), cutbridge_evidence (1.8 kB, D2) and cutbridge_memory (1.1 kB, D3);
+        # 63590 with cutbridge_profile background, paid in part by a shorter description.
+        # 63596 with list_effects inspection, set_effect generator and cutbridge_direction schema, paid in part by shorter
+        # event_id and expected_revision descriptions (repeated 12 and 25 times).
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 63600)
 
 
 if __name__ == "__main__":

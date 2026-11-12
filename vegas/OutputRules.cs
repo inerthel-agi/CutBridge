@@ -408,6 +408,18 @@ namespace CutBridge.VegasConnector
                 + half.ToString(CultureInfo.InvariantCulture) + " " + body + "\\par}";
         }
 
+        private static readonly Regex TitleHead = new Regex(@"^\{\\rtf1\\ansi\\ansicpg1252\\deff0\{\\fonttbl\{\\f0\\fnil\\fcharset0 ([^;{}\\]+);\}\}"
+            + @"\\viewkind4\\uc1\\pard\\qc\\lang1033\\f0\\fs([0-9]{1,4}) [\s\S]*\\par\}$");
+
+        // The font and size of a title text TitleRtf wrote; false (font null) for any other RTF, which may hold several fonts or sizes.
+        internal static bool TitleStyle(string rtf, out string font, out double sizePoints)
+        {
+            Match match = rtf == null ? Match.Empty : TitleHead.Match(rtf);
+            font = match.Success ? match.Groups[1].Value : null;
+            sizePoints = match.Success ? Int32.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) / 2.0 : 0;
+            return match.Success;
+        }
+
         // ---- Media and effects ---------------------------------------------------------------------------------
 
         // Why OpenMedia refuses what VEGAS returned for a path, or null when it is usable. From the IL of ScriptPortal.Vegas 23:
@@ -636,6 +648,8 @@ namespace CutBridge.VegasConnector
         internal static readonly int[] Surfaces = { Base, Chrome, ChromeLow, CardTop, Card, Hover, Well };
         internal static readonly int[] Texts = { Ink, Muted, BlueText, Green, Orange, RedText };
         internal static readonly int[] Marks = { Blue, Green, Orange, Red, Faint };
+        // Text drawn on a filled background, {text, fill}: the primary button at rest and hovered, a checked chip.
+        internal static readonly int[][] FilledPairs = { new[] { Base, Blue }, new[] { Base, BlueText }, new[] { Base, Ink } };
 
         // WCAG 2 contrast ratio of two sRGB colours.
         internal static double Contrast(int a, int b)

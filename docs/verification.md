@@ -1,5 +1,174 @@
 # Verification record
 
+## Lots F and G in VEGAS, live check 2026-11-12 (connector 0f9f3daa, VEGAS Pro 23)
+
+Run in VEGAS itself through the MCP server, on an empty unsaved project (1920x1080, 29.97 fps), with test events made
+for the purpose: a Titles & Text event (Arial 48, "CB test F", 0-5 s), a Solid Color event (6-10 s), a PNG still with
+Brightness and Contrast (11-14 s) and a WAV tone on an audio track. `cutbridge_status`: online, `restart_needed` false,
+`build_sha256` 0f9f3daa…bd1f. Images were measured as numbers (`cutbridge_frame_stats`, pixel bounding boxes through
+FFmpeg); none was opened, `media_transfer` being `none`.
+
+Passed, inspection (lot F):
+
+- `vegas_list_effects event_id=<title>`: `target {track_index, event_index, event_id}`, `kind: video`, `effects: []`,
+  `generator {plugin: "Titles & Text", preset: "(Default)", ofx: true, parameters (17, Text first), shared_by: [itself]}`,
+  `project_token`, `revision`.
+- VEGAS kept the RTF byte for byte: the `Text` read back is exactly `TitleRtf`'s output
+  (`{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil\fcharset0 Arial;}}\viewkind4\uc1\pard\qc\lang1033\f0\fs96 CB test F\par}`),
+  so `OutputRules.TitleStyle` read the font and size back in every lot G call below.
+- `vegas_list_effects event_id=<still>`: Brightness and Contrast with `ofx: true`, 7 parameters, and `Brightness` with
+  `animated: true`, `keyframes` 0 s 0 linear, 1.5 s 0.3 smooth, 3 s -0.2 hold, `keyframes_total: 3`, as written by
+  `vegas_add_effect`; `generator: null` on this media event.
+- `track_index=0` (video, no track effect): `{target, kind, effects: []}` with no `generator` key. `track_index=1` (audio):
+  Track Noise Gate, Track EQ, Track Compressor, each `ofx: false`, `parameters: []`, `preset: null`. The audio event:
+  `kind: audio`, `effects: []`, `generator: null`.
+- `vegas_get_project detail=true`: the title has `generator {plugin: "Titles & Text", preset: "(Default)"}`, the solid
+  `{plugin: "Solid Color", preset: "Black"}`; the still has no `generator` key.
+- Revision 47dc0b547841a54d before and after all these reads and a `vegas_snapshot`.
+
+Passed, edit in place (lot G):
+
+- `text` alone: the RTF kept `Arial` and `\fs96`; revision 47dc0b54… to 32d8ce7c. The snapshot's text box kept its top
+  edge (y 442) and cap height; the longer line ran to both frame edges (1054 to 1918 px wide), on one line.
+- `text`, `font: Times New Roman`, `size: 24`: RTF `Times New Roman`, `\fs48`; text box 86 px high against 190 at 48.
+- `parameters [TextColor red]` alone: `TextColor [1,0,0,1]`, the text and its RTF unchanged; snapshot text red (255,0,0).
+- After `fade_in` 0.5 s, `fade_out` 0.75 s and a Gaussian Blur on the title, a `text` change left `start` 0,
+  `duration` 5, the fades and the effect as they were (`get_project detail`).
+- `plugin: "Solid Color"`, `parameters [Color blue]`: read back `[0,0,1,1]`; the snapshot's centre pixel is (0,0,255).
+- Refused with `revision_before` = `revision_after` and `timeline_changed: false`: a raw `Text` parameter ("The Text
+  parameter is RTF; pass text (with font and size) instead. Nothing was changed."); `generator: true` on the PNG event
+  ("Selected event's media is not generated…"); `plugin: "Titles and Text"` and `plugin: "Solid Color"` on the title
+  ("The event's generator is Titles & Text, not …"); `text` with `font` and `size` on the solid ("Plug-in 'Solid Color'
+  has no parameter 'Text'…").
+- Shared media: after `vegas_split_event` of the title at 2.5 s, `list_effects` on the right half gave `shared_by` with
+  both event IDs. Without `include_shared` the change was refused ("This generated media is shown by 2 events …"),
+  revision unchanged; with it, it completed (`shared_events: 2`) and snapshots at 1.5 s and 3.5 s are identical files.
+
+Observed, not a failure of these lots:
+
+- `text` alone on a Solid Color event is refused with "The title's font and size could not be read (its text was not
+  written by CutBridge); pass font and size." Nothing changes, but the message points at font and size rather than at
+  `text` not applying to a solid colour. Changed after this check: a generator without a `Text` parameter now refuses
+  `text` with "text, font and size apply to a title (Titles & Text); '<plugin>' has no Text parameter." Installed and
+  checked in VEGAS the same evening (connector f1eae2e0, same sources): `text` alone, and `text` with `font` and `size`,
+  on a new Solid Color event both returned that message with the revision unchanged; `text` alone on a new title
+  still kept Arial `\fs60`. Test events deleted, project not saved.
+- A new Solid Color event reports `preset: "Black"` while its `Color` is `[1,1,1,1]` and its snapshot is white
+  (luma 255 everywhere). The preset name VEGAS reports does not describe the colour drawn.
+
+Not tested: a title written by hand in VEGAS (foreign RTF) read by `list_effects`, `include_shared` on a solid colour,
+`vegas_set_effect` with a `preset` on a generator, Titles & Text `parameters` with keyframes, and a render of the edited
+title. Cleanup: the five test events were deleted with `vegas_delete_event` (revision 12bbcc3c529fe0a4, 0 events); the two
+tracks CutBridge created stay, empty, and the project was not saved.
+
+## Audit fixes D1 to D6, inspection and title editing, 2026-11-12 (Python with the real FFmpeg 8.1 on synthetic files; C# simulated; not in VEGAS)
+
+Each defect was first reproduced by a failing test, then fixed. 433 Python tests pass (412 before, 21 new);
+`scripts/Test-Vegas.ps1`: Protocol, Session, Rules (293 checks) and Mailbox pass, simulated connector tests;
+`scripts/Build-Vegas.ps1` builds. Tool list 63596 bytes (60 tools).
+
+- D1, seek: a 30 fps Matroska file whose streams both start at 0.5 s showed frame 75 (luma 211 against 168 for frame 60)
+  in an effects preview asked for frame 60; `beside` and bakes likewise, and interpolation blocks extracted 66 frames for
+  80 (the seek added the absolute start time). All seeks now use `profiles.seek`; the preview, `beside` and a 3-frame bake
+  show frames 60 to 62. Preview keys gain `seek=2`; a bake key changes only for a file whose start is not 0.
+- Three suspicions of the audit, each confirmed by a failing test before it was fixed: interpolation counted cuts from the
+  file's start (a picture starting 0.5 s after the sound got a generated frame where the cut at frame 60 should hold), and
+  copied the sound with the picture moved 0.5 s against it (start gap 0.0 instead of 0.5 s); the sound of an evidence clip
+  and of an effects preview clip from frame 0 started 0.2 s early (first kick at 0.2515 s instead of 0.45 s). Fixed: cuts
+  minus the picture's lead, the joined picture muxed with `-itsoffset`, frame 0 reached by a seek with the sound trimmed.
+- D2, frame count: a 2 s picture with 6 s of sound in Matroska (no `nb_frames`) counted 180 frames in profiles and evidence
+  and 181 in interpolation; now 60 (`ffprobe -count_packets`, cached), with `frames_source`. An MP4 runs no count.
+- D3 and D6, music: a 5 s music made the profile fail (`beat_grid needs at least 10 s`); now the profile is returned with
+  `absent`. A 20 s picture with 10 s of sound and 10 s of music: beat ticks and loudness bars stay in the left half of the
+  score, under a lighter band; `covered` is `[0.0, 10.0]`.
+- D4, display shape: a 160x90 source with 2:1 pixels filled a 320x180 frame-sheet cell (now 320x90, centred), extracted
+  frames and contact sheets were 320x180 (now 320x90), evidence rows 108 high (now 54), effects strips 90 high (now 46;
+  44 with `beside`). Score thumbnails used the frame sheet's filter; they are now 22 high in their 80x45 cell. 16:9, portrait and 4:3 sources keep their sizes.
+- D5, contrast: the new filled-pairs check failed on white on #0A84FF before the fix; it passes with the base colour.
+  Not looked at on screen, nor in Windows high contrast, where the button draws `WindowText` on `Highlight`.
+- Inspection (`vegas_list_effects` with a target), `get_project detail` generators, `vegas_set_effect generator`: schema
+  and validation tests, and `OutputRules.TitleStyle` reading back the font and size `TitleRtf` wrote (a foreign RTF is
+  refused). The connector code builds; none of it ran in VEGAS. Whether VEGAS keeps the RTF it is given byte for byte, so
+  that `TitleStyle` reads it back, is not measured.
+- Not checked: real VEGAS, the real RIFE, HDR sources, Windows high contrast and Narrator.
+
+## Review of the art-direction tools, 2026-11-10 (Python with the real FFmpeg on synthetic files; not in VEGAS)
+
+An independent read of the change found nine points; each was checked, eight fixed, one covered by new tests. 412 Python
+tests pass (9 new), and 412 on Python 3.11 with FFmpeg off `PATH` (99 skipped); 0 publication findings;
+`scripts/Build-Vegas.ps1` builds. Tool list 63590 bytes (`cutbridge_profile` gained `background`).
+
+- Defect found and fixed: evidence packs sought `(first - 0.5) / rate + start_time`, but FFmpeg counts an input `-ss` from
+  the file's earliest stream, so on a file starting at 0.5 s every pack showed frames 15 later (rows around cut 60 all
+  light). Seeks now add only the picture's lead over that start. New tests: a stream starting at 0.5 s, and a picture
+  starting 0.3 s after the sound, show the dark frames before the cut and the light one on it. The effects engine's
+  `fx.py` (`_range`, `_beside`) and `interpolate.py` use the same formula; reported to that workstream, not changed here.
+- Measured and handled: scene-change and loudness times count from the file's start, the PCM `beat_grid` reads from the first
+  audio sample, and `beat_grid`'s `-ss 0` drops 0.28 s of a sound that starts 0.3 s before the picture. Profiles now count
+  cuts from the first video frame, shift the file's beats by the sound's lead (a 0.2 s late sound: offsets within 12 ms),
+  and offer no file beats when the picture starts after the sound. `media.beat_grid` itself is unchanged.
+- Defect found and fixed: appending to a journal whose last entry had been edited chained onto the edit and moved the head,
+  so `verify` then reported nothing. The new entry now records `head_mismatch`, and `verify` reports it.
+- Fixed: a memory case had no size cap (a 600 KB case was stored but could not be read, listed or deleted); a failed head
+  copy failed a put whose document and entry were written (a retry would duplicate it); a missing loudness step moved every
+  later value; the advice for more than 1000 cuts named an argument the tool lacks; a profile too large to store lost its
+  measurement; a journal entry with a non-text type made later puts fail; an init stopped before its first entry left a
+  folder nothing could use.
+- Covered: the profile arithmetic (cuts, offsets, a loudness gap, a nan value) now runs with FFmpeg stubbed, so CI tests it.
+
+## Profiles, evidence packs, memory, media transfer, 2026-11-10 (Python with the real FFmpeg on synthetic files; not in VEGAS)
+
+403 Python tests pass (21 more than the documents step), 0 publication findings, `scripts/Build-Vegas.ps1` builds
+(connector unchanged). On Python 3.11 with FFmpeg off `PATH`, 403 pass with 96 skipped, as in CI. Tool list 63532 bytes
+(limit raised to 63600); the 56 tool schemas of the previous commit are byte-identical. Sources generated by FFmpeg 8.1:
+shots alternating dark and light with cuts at known frames, 120 BPM kicks, a per-frame luma ramp.
+
+- Profile: cuts found on the exact frame at 24000/1001, 30, 60000/1001 and 60 fps; shot durations add up to the frame count;
+  cut-to-beat offsets within 12 ms of each cut frame's own distance to the beat (at 30 fps, a cut frame 83 ms after a
+  beat read 79 ms); beats from a separate music file shifted by its start; momentary loudness every
+  0.5 s; the same profile from a fresh cache; no verdict word in the output. Mixed rate: a 60 fps file profiled against a
+  59.94 timeline's sequences (frame 300 of the timeline is frame 300 of the file after one snap).
+- Evidence: frame k of a 40-frame clip from frame 100 matches source frame 100 + k (each frame's level is nearest to its own
+  source frame among the 40), with sound and a burned number box; rows around cuts change on the cut frame; the score image
+  draws the cuts, beat ticks, loudness bars and the shots' middle frames. Sample images looked at: numbers readable.
+- Memory: a case without the user's words refused; `this_video` by default; narrowing only; delete removes the file; C5
+  export of effect-item cases (an accept from the user's words is kept).
+- Media transfer: the three image tools attach their picture only with `session_model` or `external_allowed`; `none`, an
+  empty or an unknown value attach none and say why; `cutbridge_status` reports it; `--media-transfer` sets it at start and
+  refuses an unknown value; a brief records it; no tool argument sets it.
+- A simulated MCP session through the documented method (status, brief, material, intention, seal, proposal, evaluation,
+  decision, C1 export, a memory case, verify): no error, no picture, no request to VEGAS, the declared model recorded.
+
+Not checked: a profile or evidence pack of a real recording, long files (a 30 min profile decodes the whole file several
+times), the score image with many shots, a real MCP client listing the new tools (restart needed), and anything in VEGAS.
+
+## Art-direction documents, 2026-11-10 (Python tests only; not in VEGAS, no recording)
+
+382 Python tests pass (33 new: 32 in `tests/test_direction.py`, one in `tests/test_server.py`), 0 publication findings,
+`scripts/Build-Vegas.ps1` builds (connector unchanged). Tool list 59262 bytes (limit raised to 59300); the 56 existing
+tool schemas are byte-identical to the previous commit. Covered by simulated tests on temporary folders and
+generated bytes:
+
+- Validation: unknown fields refused at every level except inside `experimental` and `intention.fx` (stored unchanged);
+  server-written envelope fields, server-only types, a newer version and an outdated write refused; a version still read
+  after the current one moves on; text, document and journal-entry caps; NaN and unpaired surrogates; findings without range
+  or evidence, an `integrity` finding on a declared choice, an appraisal with a score; references of the wrong type.
+- Material: file identity compared with the disk (`modified_ns` as a string); times, ranges and frames against a stubbed
+  duration and rate (variable rate: frame refused, time warned; 30000/1001 rate), and against a 2 s clip generated by
+  FFmpeg; a failing ffprobe refuses the item. Every refusal leaves the workspace's files unchanged.
+- Storage and seal: no document overwritten (an existing file under a new id is kept); supersession once; outside edits
+  reported by `get`, `verify` and `export`; seal with VEGAS disconnected and connected (declared token compared with the
+  heartbeat), timeline required with sequences and normalised; amend marked late after an evaluation; no request ever
+  written to the mailbox.
+- Journal: chain and head copy; `verify` reports an edited middle or last entry, a removed middle or last entry, an inserted
+  entry, reordered entries, a missing head copy, an edited or unjournaled document, a stray file and a removed documents
+  folder; two threads appending 16 entries get distinct, contiguous numbers.
+- The canonical hash of a fixed document is the same on Python 3.14 and 3.11 (3.10, in CI, not run here); the suite passes
+  on Python 3.11 without FFmpeg on PATH (the FFmpeg test is skipped).
+
+Not checked: a call through a real MCP client (the server must be restarted to list the tool), a workspace on a network
+share, and anything in VEGAS (nothing in this step uses it).
+
 ## Effects preview on a real recording, 2026-11-10 (Python with the real FFmpeg; not in VEGAS)
 
 Source: a 2560x1440 60 fps OBS game recording (H.264, time base 1/90000, stamps in whole milliseconds), 150 frames from

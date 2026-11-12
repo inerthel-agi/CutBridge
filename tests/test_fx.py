@@ -18,7 +18,9 @@ from cutbridge import fx, media
 from cutbridge.bridge import Bridge
 from cutbridge.schemas import ToolError, validate_tool
 
-from test_media import FFMPEG, HAVE_MEDIA_TOOLS, SKIP_REASON, ffmpeg
+from test_evidence import first_loud
+from test_media import FFMPEG, HAVE_MEDIA_TOOLS, SKIP_REASON, ffmpeg, white_source
+from test_profiles import shifted
 
 DIM = {"cutbridge_effect": 1, "name": "dim", "version": 2, "engine": "shader", "description": "Multiplies the picture.",
        "replaces": ["S_Flicker"], "window": {"pre_frames": 0, "post_frames": 4},
@@ -232,10 +234,11 @@ class EffectFileTests(unittest.TestCase):
         self.assertEqual(list(cache.iterdir()), [])
         self.assertEqual(seen["cwd"], cache)
         graph = seen["command"][seen["command"].index("-filter_complex") + 1]
-        # The strip branch is 0.8.0's (scale, tile); the other copies of the same frames are measured.
+        # The strip branch is 0.8.0's (scale, tile; the height now follows the display shape, the same size for square pixels); the
+        # other copies of the same frames are measured.
         self.assertRegex(graph, r"^\[0:v\]trim=end_frame=7,split\[raw\]\[plain\];\[raw\]libplacebo=custom_shader_path=\.[0-9a-f]{24}-[0-9a-f]{32}\.hook,"
                                 r"select='not\(mod\(n\\,2\)\)',split=3\[shown\]\[fx\]\[fxm\];\[plain\]select='not\(mod\(n\\,2\)\)',split=2\[srcg0\]\[srcm\];"
-                                r"\[shown\]scale=384:-2,tile=4x1\[view\];")
+                                r"\[shown\]scale=384:'round\(384/dar/2\)\*2',setsar=1,tile=4x1\[view\];")
         self.assertEqual(seen["command"][seen["command"].index("-ss") + 1], f"{59.5 / 30:.6f}")
         self.assertIn("#define P_GAIN(f) (1.0)", seen["shader"])
         self.assertNotIn(str(source), " ".join(seen["command"][seen["command"].index("-filter_complex"):]))
@@ -260,6 +263,24 @@ class EffectFileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ToolError, "exceeded 300s|No encoder worked"):
                     fx.preview(cache, self.home, source, 2.0, [{"effect": "dim"}], **options)
                 self.assertEqual(list(cache.iterdir()), [], options)
+
+    def test_the_seek_counts_from_the_files_start(self):
+        # FFmpeg counts an input -ss from the file's earliest stream: only the picture's lead over that start is added, never its
+        # absolute start_time (adding it showed frames 15 later on a 30 fps file whose streams both start at 0.5 s).
+        source, cache = self.base / "late.mkv", self.base / "media-cache"
+        source.write_bytes(b"x")
+        for video_start, audio_start, shifted in ((0.5, 0.5, True), (0.5, 0.0, False), (0.0, 0.5, False), (0.0, 0.0, False)):
+            meta = {"duration": 10.0, "streams": [{"type": "video", "fps": 30.0, "variable_rate": False, "start_time": video_start},
+                                                  {"type": "audio", "start_time": audio_start}]}
+            lead = video_start - min(video_start, audio_start)
+            with patch.object(media, "info", return_value=meta):
+                facts = fx._range(cache, self.home, source, 2.0, 4, [{"effect": "dim"}])
+                beside = fx._beside(cache, {"path": str(source), "start": 2.0}, 4, 30.0)
+                first = fx._range(cache, self.home, source, 0, 4, [{"effect": "dim"}])
+            expected = ["-ss", f"{59.5 / 30 + lead:.6f}"]
+            self.assertEqual((facts["seek"], beside["seek"], facts["shifted"]), (expected, expected, shifted), (video_start, audio_start))
+            # Frame 0 of a picture that starts after the sound is reached by a seek too, so a clip's sound starts with it.
+            self.assertEqual(first["seek"], ["-ss", f"{lead - 0.5 / 30:.6f}"] if lead else [], (video_start, audio_start))
 
     def test_a_clip_is_every_frame_and_at_most_600(self):
         source, cache = self.base / "clip.mp4", self.base / "media-cache"
@@ -407,6 +428,19 @@ class BakeTests(unittest.TestCase):
         for owner in list(self.bridge._bakes.values()):
             owner.join(30)
         return receipt, self.bridge.job_status(receipt["job_id"])
+
+    def test_a_bake_warns_of_hdr_and_alpha_it_does_not_keep(self):
+        self.tools(colour={"color_transfer": "smpte2084", "color_primaries": "bt2020"})
+        receipt = fx.bake(self.cache, self.home, self.item(), self.out)
+        self.assertEqual([warning for warning in receipt["warnings"] if "smpte2084" in warning],
+                         ["The source's transfer is smpte2084 (HDR): the clip carries the same tags, but its pixels went through an 8-bit "
+                          "path without tone mapping; check it before use."])
+        alpha = {**self.META, "streams": [{**self.META["streams"][0], "pix_fmt": "yuva420p"}]}
+        self.tools()
+        with patch.object(media, "info", return_value=alpha):
+            receipt = fx.bake(self.cache, self.home, self.item(start=3.0), self.out)
+        self.assertIn("The source has an alpha channel (yuva420p); the clip has none.", receipt["warnings"])
+        self.assertFalse(any("HDR" in warning for warning in receipt["warnings"]))
 
     def test_a_bake_writes_the_clip_and_its_receipt_and_the_same_request_reuses_them(self):
         tools = self.tools(colour={"color_range": "tv", "color_space": "bt709"})
@@ -613,6 +647,11 @@ class RenderTests(unittest.TestCase):
         cls.sound = base / "sound.mp4"       # grey picture with a tone
         ffmpeg("-f", "lavfi", "-i", "color=c=0x808080:s=160x90:r=30:d=1", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "mpeg4", "-q:v", "2",
                "-c:a", "aac", "-shortest", str(cls.sound))
+        # Both streams start at 0.5 s in Matroska, and every frame has its own luma (10 + 2.5 n): which frame a tile shows is read off it.
+        cls.late = base / "late.mkv"
+        ffmpeg("-itsoffset", "0.5", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=30:d=3,geq=lum='10+2.5*N':cb=128:cr=128,format=yuv420p",
+               "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=3", "-c:v", "mpeg4", "-q:v", "2", "-g", "30", "-c:a", "aac",
+               "-f", "matroska", str(cls.late))
         cls.home = base / "bridge"
         cls.bridge = Bridge(cls.home)
         write_effect(base / "effects", DIM)
@@ -677,6 +716,9 @@ class RenderTests(unittest.TestCase):
         kinds = {stream["codec_type"]: stream for stream in self.streams(clip["path"])}
         self.assertEqual((sorted(kinds), kinds["audio"]["codec_name"], kinds["video"]["nb_read_frames"]), (["audio", "video"], "aac", "15"))
         self.assertAlmostEqual(float(kinds["audio"]["duration"]), 0.5, delta=1 / 30)   # the sound lasts as long as the picture, within a frame
+        # The picture 0.3 s after the sound: the clip's sound starts with its first frame (first loud kick at 0.45 s, see test_evidence).
+        late = self.clip(shifted(self.base / "picture-late.mov", 0.3, 0), chain=[{"effect": "identity"}], frames=30, audio=True)
+        self.assertAlmostEqual(first_loud(late["path"]), 0.45, delta=0.02)
         silent = self.clip(self.grey, chain=[{"effect": "identity"}], frames=5, audio=True)
         self.assertEqual((silent["audio"], [stream["codec_type"] for stream in self.streams(silent["path"])]), (False, ["video"]))
         self.assertIn("no audio stream", " ".join(silent["warnings"]))
@@ -902,6 +944,31 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.pattern.read_bytes()).hexdigest(), digest)   # the source is never written
         _, again = self.bake(self.pattern, start=0.5, frames=12)
         self.assertEqual((again["result"]["bakes"][0]["cache_hit"], again["result"]["bakes"][0]["output"]), (True, clip["output"]))
+
+    def test_a_file_that_does_not_start_at_0_shows_the_frame_asked(self):
+        # Neighbouring frames of late.mkv differ by about 3 levels; the old seek (absolute start_time added) showed frame 75.
+        expected = [self.frame_luma(self.late, 60 + index) for index in range(3)]
+        self.assertGreater(self.frame_luma(self.late, 75) - expected[0], 30)
+        strip = self.preview(self.late, start=2.0, chain=[{"effect": "identity"}], frames=1)
+        self.assertEqual(strip["start_frame"], 60)
+        self.assertAlmostEqual(cell_luma(strip["path"], 0, 1), expected[0], delta=1.5)
+        beside = self.preview(self.grey, start=0, chain=[{"effect": "identity"}], frames=1, beside={"path": str(self.late), "start": 2.0})
+        self.assertEqual(beside["beside"]["start_frame"], 60)
+        self.assertAlmostEqual(self.frame_luma(beside["path"], 0, "crop=160:90:160:0"), expected[0], delta=1.5)
+        _, reply = self.bake(self.late, start=2.0, frames=3)
+        self.assertEqual(reply["state"], "completed", reply)
+        clip = reply["result"]["bakes"][0]
+        self.assertEqual(clip["source"]["start_frame"], 60)
+        for index in range(3):
+            self.assertAlmostEqual(self.frame_luma(clip["output"], index), expected[index], delta=1.5, msg=f"frame {index}")
+
+    def test_a_strip_keeps_the_display_shape(self):
+        # 160x90 stored with pixels twice as wide as high: shown 32:9, so a 160-wide tile is 45 high, 46 once even (44 beside).
+        anamorphic = white_source(self.base / "anamorphic.mp4", "160x90", "2/1")
+        strip = self.preview(anamorphic, chain=[{"effect": "identity"}], frames=2)
+        self.assertEqual((strip["width"], strip["height"]), (320, 46))
+        beside = self.preview(anamorphic, chain=[{"effect": "identity"}], frames=1, beside={"path": str(anamorphic), "start": 0})
+        self.assertEqual((beside["width"], beside["height"]), (160 + 156, 44))   # beside keeps its own shape at that height: 44 * 32/9, even
 
     def test_a_baked_curve_lands_on_its_frames(self):
         _, reply = self.bake(self.grey, chain=[{"effect": "dim", "anchor_frame": 1, "params": {"gain": [[0, 1], [4, 0]]}}])

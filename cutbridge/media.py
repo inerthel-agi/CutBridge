@@ -163,6 +163,23 @@ def _rate(text):
         return None
 
 
+def _aspect(text):
+    """ffprobe's "2:1" as given, or None when it is absent or unknown ("0:1", "N/A")."""
+    return text if isinstance(text, str) and re.fullmatch(r"[1-9]\d*:[1-9]\d*", text) else None
+
+
+# Fit a picture inside W x H by its display shape (dar counts the pixels' own shape), then make its pixels square: images
+# carry no pixel shape that viewers honour, and force_original_aspect_ratio ignores it (a 2:1-pixel source filled the cell).
+def _fit(width, height):
+    return f"scale='min({width},{height}*dar)':'min({height},{width}/dar)',setsar=1"
+
+
+def _width(width):
+    """W wide at the display shape, even height, square pixels. scale=W:-2 kept the stored shape; round() as -2 does, so a
+    square-pixel source gets the same size as before."""
+    return f"scale={width}:'round({width}/dar/2)*2',setsar=1"
+
+
 def info(path, cache):
     def build(_):
         ffprobe = _tool("ffprobe")
@@ -178,6 +195,7 @@ def info(path, cache):
                 stream.update(width=item.get("width"), height=item.get("height"), pix_fmt=item.get("pix_fmt"),
                               fps=average or nominal, nominal_fps=nominal,
                               frames=int(item["nb_frames"]) if item.get("nb_frames", "").isdigit() else None,
+                              sar=_aspect(item.get("sample_aspect_ratio")), dar=_aspect(item.get("display_aspect_ratio")),
                               variable_rate=bool(average and nominal and abs(average - nominal) / nominal > 0.01))
             elif stream["type"] == "audio":
                 stream.update(channels=item.get("channels"), sample_rate=int(item["sample_rate"]) if "sample_rate" in item else None,
@@ -188,7 +206,24 @@ def info(path, cache):
                 "duration": float(form["duration"]) if "duration" in form else None,
                 "bytes": int(form["size"]) if "size" in form else None,
                 "bit_rate": int(form["bit_rate"]) if "bit_rate" in form else None, "streams": streams}
-    return _cached(cache, _key(path, "info"), build)
+    return _cached(cache, _key(path, "info", shape=2), build)   # shape=2: sar and dar
+
+
+def video_frames(path, cache, video):
+    """(frames of the first video stream, "container" or "packets"): the container's own count, else the packets ffprobe
+    counts. Never estimated from a duration, which can be the sound's (measured: a 2 s picture in a 6 s Matroska file)."""
+    if video.get("frames"):
+        return video["frames"], "container"
+
+    def build(_):
+        done = _run([_tool("ffprobe"), "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets",
+                     "-of", "csv=p=0", str(path)], 600)
+        text = done.stdout.decode().strip().rstrip(",")
+        return {"kind": "video_frames", "frames": int(text) if text.isdigit() else 0}
+    counted = _cached(cache, _key(path, "video_frames"), build)["frames"]
+    if not counted:
+        raise ToolError(f"The number of video frames of {Path(path).name} could not be read (the container holds none and ffprobe counted none).")
+    return counted, "packets"
 
 
 def _need_video(meta):
@@ -218,14 +253,14 @@ def frame(path, cache, time, width=960, format="jpg"):
         out = base.with_suffix("." + format)
         codec = ["-q:v", "3"] if format == "jpg" else []
         done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-y", "-ss", f"{time:.6f}", "-i", str(path),
-                     "-frames:v", "1", "-vf", f"scale={width}:-2,showinfo", *codec, str(out)], 120)
+                     "-frames:v", "1", "-vf", f"{_width(width)},showinfo", *codec, str(out)], 120)
         seen = _times(done, time)
         if not seen or not out.is_file():
             raise ToolError("No frame was decoded at that time")
         w, h = _size(out)
         return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size,
                 "requested_time": time, "observed_time": seen[0]}
-    return _cached(cache, _key(path, "frame", time=time, width=width, format=format), build)
+    return _cached(cache, _key(path, "frame", time=time, width=width, format=format, fit=2), build)
 
 
 def _filter_path(path):
@@ -280,8 +315,7 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
             crop = item.get("crop")
             if crop:
                 chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
-            chain += (f",scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
-                      f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,setsar=1,showinfo")
+            chain += f",{_fit(tile_width, tile_height)},pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,showinfo"
             if use_labels:
                 # The label is the caller's text: read from a file with expansion off, so no character is interpreted.
                 text = base.with_name(f"{base.name}.label{k}.txt")
@@ -299,7 +333,8 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
                                                                    "observed_time": round(item["time"] + found[k][1], 3)}
                                                                   for k, item in enumerate(items)],
                 "labels_burned": use_labels, "order": "left to right, top to bottom"}
-    return _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels), build)
+    return _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                   build)
 
 
 def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_width=320, labels=True):
@@ -322,7 +357,7 @@ def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_wi
         branches = []
         for k, target in enumerate(targets):
             command += ["-ss", f"{target:.6f}", "-i", str(path)]
-            chain = f"[{k}:v:0]trim=end_frame=1,scale={tile_width}:-2,showinfo"
+            chain = f"[{k}:v:0]trim=end_frame=1,{_width(tile_width)},showinfo"
             if use_labels:
                 chain += _drawtext(f"text='%{{pts\\:hms\\:{target:.3f}}}'")
             branches.append(chain + f",setpts=PTS-STARTPTS[t{k}]")
@@ -343,7 +378,8 @@ def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_wi
         if len(seen) < count:
             result["warning"] = f"Only {len(seen)} of {count} positions produced a frame; the rest are grey."
         return result
-    return _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels), build)
+    return _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                   build)
 
 
 STATS_SIZE = (320, 180)

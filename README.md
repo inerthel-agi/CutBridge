@@ -106,6 +106,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `CUTBRIDGE_UNC_HOSTS` | Names, comma-separated | None | Network file servers allowed in paths. Other UNC and `\\?\` paths are refused. |
 | `CUTBRIDGE_VEGAS_APP` | Path | None | VEGAS application folder used by the scripts. |
 | `CUTBRIDGE_EFFECTS` | Path | `effects` next to the mailbox folder | Folder of the user's effects, searched before the built-in ones (`docs/effects.md`). |
+| `CUTBRIDGE_MEDIA_TRANSFER`, `--media-transfer` | `none`, `session_model`, `external_allowed` | `none` | What CutBridge may send to a model. `none`: frames, sheets and effect previews are returned as paths only, never attached to the reply. The flag overrides the variable. See `docs/safety-model.md`. |
+| `CUTBRIDGE_MEMORY` | Path | `memory` next to the mailbox folder | Where `cutbridge_memory` keeps the user's feedback (`docs/art-direction.md`). |
 | `--home` | Path | `CUTBRIDGE_HOME` or default | Override the server mailbox. VEGAS must use that same path. |
 | `--status` | Boolean | Off | Print connection status and exit. |
 | `--diagnose` | Boolean | Off | Print a Markdown report with paths replaced, for an issue. |

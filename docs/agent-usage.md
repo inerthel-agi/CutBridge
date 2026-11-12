@@ -90,7 +90,13 @@ unknown. Never guess a model from an application name or subscription.
    "Vlog montage"); `vegas_set_captions` only adds closed captions.
    Use `vegas_set_effect` to change a preset or parameters of an effect already
    placed (index and plug-in name from `get_project` `detail=true`) instead of
-   removing and re-adding it. Above 1080p, Denoise, AI Dehaze and Motion Blur
+   removing and re-adding it. Read a chain first, with its parameters and
+   keyframes and a title's text and style, with `vegas_list_effects` and
+   `event_id` (or `track_index`): it changes nothing. To fix a title's text,
+   style or a solid colour in place, pass `generator: true` and the generator's
+   name to `vegas_set_effect` (with `text`, a preset or parameters) instead of
+   deleting and re-adding the event; a title several events show is refused
+   until the user accepts `include_shared: true`. Above 1080p, Denoise, AI Dehaze and Motion Blur
    are refused unless the user accepts `allow_heavy=true`: they stalled renders.
    For slow motion, pass `include_group: true` to `vegas_set_event_speed` so the
    clip's sound follows in the same undo entry.
@@ -256,6 +262,26 @@ include; CutBridge does not automatically verify or purchase licenses.
 The download tool also retains a SHA-256 hash and metadata beside the asset.
 Preserve those files and credits alongside the saved project.
 
+## Art direction
+
+To direct an edit rather than only assemble it, follow
+[art-direction.md](art-direction.md): `cutbridge_direction` keeps the brief,
+material, intention, proposals, sketches and evaluations of one edit and seals
+the intention before construction; `cutbridge_profile` measures the result in
+time; `cutbridge_evidence` writes labelled frames to look at; `cutbridge_memory`
+keeps the user's feedback in their words. They send no VEGAS job.
+
+For a long file, measure once in the background and draw from that: call
+`cutbridge_profile` with `background: true`, poll `cutbridge_job_status`
+slowly until it is completed, then call `cutbridge_evidence kind=score` with the
+same `threshold` and `music`. The score reuses the cached profile (same cache
+key) instead of decoding the file again; another `threshold` or `music`
+measures again, in the foreground.
+
+`cutbridge_status` `media_transfer` is the user's choice of what may reach a
+model. Under `none` (the default), pictures stay files: do not open or send them
+without the user's consent, and journal any transfer you make.
+
 ## What the agent can and cannot observe
 
 CutBridge lists files and probes media metadata. It also measures media with
@@ -264,8 +290,9 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
 - `cutbridge_media_info`: ffprobe metadata (duration, streams, real frame rate,
   `variable_rate`). Use it instead of trusting a filename.
 - `cutbridge_extract_frame {path,time,width?,format?}`: one still. Returns its
-  path, the observed frame time and, when the image is 1 MiB or smaller, an
-  image block. Frames are temporary cache files: copy one before using it as a
+  path, the observed frame time and, when the image is 1 MiB or smaller and the
+  user's `media_transfer` setting is not `none`, an image block (the same holds
+  for `cutbridge_contact_sheet` and `cutbridge_fx_preview`). Frames are temporary cache files: copy one before using it as a
   clip. The tool itself looks at nothing.
 - `cutbridge_contact_sheet {path,start?,end?,count?,columns?,tile_width?}`: up
   to 36 evenly spaced frames in one JPEG with burned timecodes, plus the

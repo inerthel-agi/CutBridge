@@ -20,7 +20,7 @@ else:
     import fcntl
 
 from . import __version__
-from .schemas import MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, validate_tool
+from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
 EXPECTED_CONNECTOR = "0.8.0"
@@ -190,6 +190,19 @@ def publish_new(temporary, destination):
         pass
 
 
+MEDIA_TRANSFER = ("none", "session_model", "external_allowed")
+
+
+def media_transfer():
+    """(setting, note): what CutBridge may send to a model, the user's choice at server start (--media-transfer or
+    CUTBRIDGE_MEDIA_TRANSFER), none by default. Read from this process's environment only: no tool changes it. An unknown
+    value counts as none. It governs what CutBridge returns inline, never what an agent does with its own tools."""
+    value = os.environ.get("CUTBRIDGE_MEDIA_TRANSFER", "").strip().lower() or "none"
+    if value in MEDIA_TRANSFER:
+        return value, None
+    return "none", f"CUTBRIDGE_MEDIA_TRANSFER {value!r} is not one of {', '.join(MEDIA_TRANSFER)}; none applies."
+
+
 def default_home():
     override = os.environ.get("CUTBRIDGE_HOME")
     if override:
@@ -277,6 +290,7 @@ class Bridge:
         self._interpolations = {}
         self._bakes = {}
         self._checks = {}
+        self._profiles = {}
         self._progress = {}      # job id -> latest {stage, fraction} of a running interpolation or bake (in this process only)
 
     def _ensure_dirs(self):
@@ -359,8 +373,11 @@ class Bridge:
         A stale heartbeat alone never proves failure: a synchronous render or a
         modal VEGAS dialog can stop UI timers while the job is still running.
         """
+        transfer, note = media_transfer()
         result = {"home": str(self.home), "online": False, "busy": False, "state": "disconnected",
-                  "heartbeat_age_seconds": None, "connector": None, "server": self._server_info()}
+                  "heartbeat_age_seconds": None, "connector": None, "server": self._server_info(), "media_transfer": transfer}
+        if note:
+            result["media_transfer_note"] = note
         mismatch = self._home_mismatch()
         if mismatch:
             result["home_mismatch"] = mismatch
@@ -652,7 +669,8 @@ class Bridge:
         if not isinstance(response, dict) or response.get("id") != job_id or response.get("state") not in ("running", "completed", "failed"):
             raise ToolError("Invalid connector response")
         from .assets import download_job_state
-        thread = self._downloads.get(job_id) or self._interpolations.get(job_id) or self._bakes.get(job_id) or self._checks.get(job_id)
+        thread = (self._downloads.get(job_id) or self._interpolations.get(job_id) or self._bakes.get(job_id) or self._checks.get(job_id)
+                  or self._profiles.get(job_id))
         response = download_job_state(response, thread, self.home / "responses" / f"{job_id}.json")
         if response.get("state") == "running" and job_id in self._progress:
             response = {**response, "progress": self._progress[job_id]}
@@ -791,6 +809,33 @@ class Bridge:
         return {"job_id": job_id, "state": "running", "bakes": len(plans), "frames": frames,
                 "next": "Poll cutbridge_job_status for the clips and their receipts. Do not start another graphics-card job meanwhile."}
 
+    def profile_job(self, work):
+        """cutbridge_profile background: true, as a job of this process; the arguments were checked before it exists."""
+        self._profiles = {key: thread for key, thread in self._profiles.items() if thread.is_alive()}
+        if self._profiles:
+            raise ToolError("A profile is already being measured. Poll it before starting another.")
+        self._ensure_dirs()
+        job_id = uuid.uuid4().hex
+        response = self.home / "responses" / f"{job_id}.json"
+        started = utc_now()
+        # Scene, loudness and beat passes of up to 1800, 1800 and 600 s, plus a minute.
+        write_json(response, {"id": job_id, "state": "running", "kind": "profile", "owner_pid": os.getpid(), "started_utc": timestamp(started),
+                              "expires_utc": timestamp(started + timedelta(seconds=4260))}, replace=False)
+
+        def run():
+            from .assets import finish_download
+            try:
+                reply = {"id": job_id, "state": "completed", "kind": "profile", "result": work()}
+            except Exception as error:
+                reply = {"id": job_id, "state": "failed", "kind": "profile",
+                         "error": str(error) if isinstance(error, ToolError) else f"Profile failed ({type(error).__name__})."}
+            finish_download(response, reply)
+
+        thread = threading.Thread(target=run, name=f"cutbridge-profile-{job_id}", daemon=False)
+        self._profiles[job_id] = thread
+        thread.start()
+        return {"job_id": job_id, "state": "running", "next": "Poll cutbridge_job_status (wait_seconds up to 50) for the profile."}
+
     def render_check_job(self, arguments):
         """cutbridge_check_render as a job of this process, so a long decode does not hold the MCP session."""
         from . import media
@@ -855,13 +900,19 @@ class Bridge:
             return self.home.parent / "media-cache"
         return absolute_path(root, directory=True, trusted=True, label="CUTBRIDGE_OUTPUT_ROOT") / "cutbridge-media-cache"
 
-    def call(self, name, arguments, default_wait=0.0):
+    def call(self, name, arguments, default_wait=0.0, author=None):
         """Run one tool. A tool that queued a VEGAS job then waits up to default_wait seconds for its terminal reply.
 
         default_wait is 0 here (scripts and the CLI get the receipt at once, as before); the MCP server passes its
-        own. Nothing is ever resubmitted.
+        own. Nothing is ever resubmitted. author is the MCP session's declared identity, recorded by cutbridge_direction.
         """
         arguments = validate_tool(name, arguments)
+        if name in AUTHORED_TOOLS:
+            from . import direction  # documents and measurements only: no VEGAS job, no image
+            return direction.call(self, name, arguments, author)
+        if name == "cutbridge_evidence":
+            from . import evidence  # files in the media cache only, never an inline image
+            return evidence.call(self.media_cache(), arguments)
         if name == "cutbridge_job_status" and arguments.get("wait_seconds"):
             return self.wait(arguments["job_id"], arguments["wait_seconds"], 0.1)
         started = time.monotonic()

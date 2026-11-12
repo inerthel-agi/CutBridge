@@ -15,6 +15,7 @@ if __package__ in (None, ""):
 
 import argparse
 import json
+import os
 import time
 
 from .bridge import Bridge, strict_json
@@ -56,9 +57,14 @@ def main():
     parser.add_argument("--model", help="Optional declared model label for this MCP process; not auto-detected")
     parser.add_argument("--wait-default", type=float, default=20.0, metavar="SECONDS",
                         help="MCP server: how long a VEGAS tool waits for its job before answering (0 to 50, default 20; 0 returns the receipt at once)")
+    parser.add_argument("--media-transfer", choices=("none", "session_model", "external_allowed"),
+                        help="What CutBridge may send to a model: none (default; images stay files), session_model or external_allowed. "
+                             "Overrides CUTBRIDGE_MEDIA_TRANSFER for this process; no tool can change it")
     options = parser.parse_args()
     if not 0 <= options.wait_default <= 50:
         parser.error("--wait-default must be between 0 and 50")
+    if options.media_transfer:
+        os.environ["CUTBRIDGE_MEDIA_TRANSFER"] = options.media_transfer
     # Error text can contain any character; never let a legacy console code page raise while reporting.
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(errors="backslashreplace")

@@ -748,7 +748,7 @@ namespace CutBridge.VegasConnector
                     using (SolidBrush brush = new SolidBrush(fill)) g.FillPath(brush, path);
                     using (Pen pen = new Pen(Primary ? fill : Muted)) g.DrawPath(pen, path);
                 }
-                Draw(g, caption, FBold, Primary && !contrastMode ? Color.White : Ink, ClientRectangle, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Draw(g, caption, FBold, Primary && !contrastMode ? Bg : Ink, ClientRectangle, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
 

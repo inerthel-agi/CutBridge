@@ -68,6 +68,125 @@ class ServerTests(unittest.TestCase):
             self.assertIs(entry["inputSchema"]["additionalProperties"], False)
         self.assertIn("vegas_probe_media", {tool["name"] for tool in tools})
 
+    def test_direction_documents_record_the_declared_model_and_queue_nothing(self):
+        self.initialize()
+        folder = Path(self.temp.name) / "direction"
+        folder.mkdir()
+
+        def call(name, arguments):
+            return self.server.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": arguments}})["result"]
+
+        with patch.dict(os.environ):
+            os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+            call("cutbridge_direction", {"action": "init", "workspace": str(folder)})
+            self.assertEqual(read_json(folder / "journal" / "000001.json")["author"], {"agent": "test"})   # no model declared: none recorded
+            call("cutbridge_report_session", {"model": "test-model"})
+            reply = call("cutbridge_direction", {"action": "put", "workspace": str(folder),
+                                                 "document": {"cutbridge_doc": {"type": "brief", "version": 1}, "mode": "guided"}})
+        self.assertFalse(reply["isError"])
+        self.assertEqual([block["type"] for block in reply["content"]], ["text"])
+        stored = json.loads(reply["content"][0]["text"])
+        self.assertEqual(read_json(folder / "documents" / f"{stored['id']}.json")["author"],
+                         {"agent": "test", "model": "test-model", "model_source": "agent_reported"})
+        self.assertEqual(list((self.home / "requests").iterdir()), [])
+
+    def tool(self, name, arguments, request_id=9):
+        return self.server.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})["result"]
+
+    def test_media_transfer_decides_whether_the_image_tools_return_pictures_inline(self):
+        self.initialize()
+        still = Path(self.temp.name) / "still.jpg"
+        still.write_bytes(b"\xff\xd8jpeg")
+        expected = {None: False, "": False, "none": False, "session_model": True, "external_allowed": True, "everything": False}
+        with patch.object(Bridge, "call", return_value={"kind": "image", "path": str(still)}):
+            for setting, inline in expected.items():
+                for name in ("cutbridge_extract_frame", "cutbridge_contact_sheet", "cutbridge_fx_preview"):
+                    with self.subTest(setting=setting, tool=name), patch.dict(os.environ):
+                        os.environ.pop("CUTBRIDGE_MEDIA_TRANSFER", None)
+                        if setting is not None:
+                            os.environ["CUTBRIDGE_MEDIA_TRANSFER"] = setting
+                        content = self.tool(name, {})["content"]
+                        self.assertEqual([block["type"] for block in content], ["text", "image"] if inline else ["text"])
+                        value = json.loads(content[0]["text"])
+                        self.assertEqual(value["path"], str(still))   # the file is always there
+                        self.assertEqual("inline_image" in value, not inline)
+        with patch.dict(os.environ, {"CUTBRIDGE_MEDIA_TRANSFER": "everything"}):
+            status = self.bridge.status()
+        self.assertEqual(status["media_transfer"], "none")
+        self.assertIn("none applies", status["media_transfer_note"])
+        with patch.dict(os.environ, {"CUTBRIDGE_MEDIA_TRANSFER": "session_model"}):
+            self.assertEqual(self.bridge.status()["media_transfer"], "session_model")
+
+    def test_media_transfer_flag_is_set_at_start_only(self):
+        environment = {key: value for key, value in os.environ.items() if key != "CUTBRIDGE_MEDIA_TRANSFER"}
+        root = Path(__file__).resolve().parent.parent
+        for flag, expected in ((None, "none"), ("session_model", "session_model")):
+            command = [sys.executable, "-m", "cutbridge", "--home", str(self.home), "--status", *(["--media-transfer", flag] if flag else [])]
+            result = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True, timeout=60)
+            self.assertEqual(json.loads(result.stdout)["media_transfer"], expected, result.stderr)
+        refused = subprocess.run([sys.executable, "-m", "cutbridge", "--status", "--media-transfer", "all"], cwd=root, env=environment,
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("invalid choice", refused.stderr)
+        self.assertNotIn("media_transfer", json.dumps(TOOL_MAP["cutbridge_status"]["inputSchema"]))   # no tool argument sets it
+
+    def test_a_documented_journey_through_mcp_queues_no_job_and_returns_no_picture(self):
+        """The method's steps (docs/art-direction.md) with a model declared, VEGAS offline and the default setting."""
+        folder = Path(self.temp.name) / "edit" / "direction"
+        folder.mkdir(parents=True)
+        clip = folder.parent / "clip.mp4"
+        clip.write_bytes(b"synthetic")
+        stat = clip.stat()
+        source = {"path": str(clip), "bytes": stat.st_size, "modified_ns": str(stat.st_mtime_ns)}
+        fake_info = {"kind": "info", "duration": 20.0, "streams": [{"type": "video", "fps": 30.0, "nominal_fps": 30.0, "variable_rate": False}]}
+        self.initialize()
+        self.server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        def direction(**arguments):
+            reply = self.tool("cutbridge_direction", {"workspace": str(folder), **arguments})
+            self.assertFalse(reply["isError"], reply["content"][0]["text"])
+            self.assertEqual([block["type"] for block in reply["content"]], ["text"])
+            return json.loads(reply["content"][0]["text"])
+
+        def doc(doc_type, **fields):
+            return {"cutbridge_doc": {"type": doc_type, "version": 1}, **fields}
+
+        with patch.dict(os.environ), patch("cutbridge.media.info", return_value=fake_info):
+            for key in ("CUTBRIDGE_OUTPUT_ROOT", "CUTBRIDGE_MEDIA_TRANSFER", "CUTBRIDGE_MEMORY"):
+                os.environ.pop(key, None)
+            os.environ["CUTBRIDGE_MEMORY"] = str(Path(self.temp.name) / "memory")
+            self.tool("cutbridge_report_session", {"model": "test-model"})
+            status = json.loads(self.tool("cutbridge_status", {})["content"][0]["text"])
+            self.assertEqual((status["state"], status["media_transfer"]), ("disconnected", "none"))
+            direction(action="init")
+            brief = direction(action="put", document=doc("brief", mode="collaborative", request="A tense one-minute edit.",
+                                                         budget={"directions": 3, "sketches": 2, "iterations": 2, "unsolicited": False}))
+            material = direction(action="put", document=doc("material", items=[
+                {"kind": "moment", "by": "model", "source": source, "frame": 120, "time": 4.0, "text": "The turn."},
+                {"kind": "source_limit", "by": "user", "text": "Compressed recording."}]))
+            intention = direction(action="put", document=doc("intention", stance="Quiet, then fast.", declared_choices=[{"text": "Off-beat cuts in the chase."}],
+                                                             sequences=[{"range": {"start": 0, "end": 900}, "purpose": "Set up."},
+                                                                        {"range": {"start": 900, "end": 1800}, "purpose": "Chase."}]))
+            direction(action="seal", id=intention["id"], timeline={"rate": "30/1", "length": 1800})
+            proposal = direction(action="put", document=doc("proposal", scope="sequence", kind="enrichment", starting_point="The music's break.",
+                                                            targets=[intention["assigned"]["sequences"][1]], status="imagined"))
+            direction(action="put", document=doc("evaluation", level="sequence", evaluator={"blind": True}, compared=[proposal["id"]],
+                                                 findings=[{"register": "coherence", "status": "signal", "range": {"domain": "timeline", "start": 900, "end": 960},
+                                                            "evidence": {"kind": "frame", "ref": "frame 930"}, "text": "Worth a look.",
+                                                            "sequence": intention["assigned"]["sequences"][1]}],
+                                                 appraisals=[{"text": "The chase starts late.", "by": "evaluator", "uncertainty": "One viewing."}]))
+            direction(action="journal", entry={"kind": "decision", "text": "Keep the long take.", "refs": [proposal["id"]]})
+            moments = direction(action="export", ids=material["assigned"]["items"][:1])["moments"]
+            case = json.loads(self.tool("cutbridge_memory", {"action": "add", "case": doc("case", user_words="Plus court.", scope="sequence")})["content"][0]["text"])
+            report = direction(action="verify")
+        self.assertEqual((report["ok"], report["entries"]), (True, 8))   # init, five puts, the seal, the decision
+        self.assertEqual(moments[0], {"v": 1, "id": material["assigned"]["items"][0], "source": source, "frame": 120})
+        stored = read_json(folder / "documents" / f"{brief['id']}.json")
+        self.assertEqual((stored["media_transfer"], stored["author"]),
+                         ("none", {"agent": "test", "model": "test-model", "model_source": "agent_reported"}))
+        self.assertEqual(read_json(Path(self.temp.name) / "memory" / f"{case['id']}.json")["author"]["model"], "test-model")
+        self.assertEqual(list((self.home / "requests").iterdir()), [])
+
     def test_protocol_negotiation(self):
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params":
                    {"protocolVersion": "unknown", "capabilities": {}, "clientInfo": {}}}

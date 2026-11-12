@@ -355,6 +355,10 @@ class ProtocolTests(unittest.TestCase):
     # PROTO-10
     def test_small_stills_are_returned_as_image_blocks_too(self):
         self.initialize()
+        # Inline pictures need the user's media_transfer choice (none by default withholds them: tests/test_server.py).
+        environment = patch.dict(os.environ, {"CUTBRIDGE_MEDIA_TRANSFER": "session_model"})
+        environment.start()
+        self.addCleanup(environment.stop)
         picture = Path(self.temp.name) / "still.jpg"
         picture.write_bytes(b"\xff\xd8jpeg")
         result = {"kind": "image", "path": str(picture), "bytes": 6}

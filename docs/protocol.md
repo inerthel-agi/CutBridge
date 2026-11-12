@@ -393,6 +393,17 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   names; `parameters` stays null. Parameters exist only on an attached effect
   (an unattached `Effect` has no OFX object), so `add_effect` replies with them
   (`added_index` is the chain length before the add).
+  With `event_id` or `track_index` instead of `kind` and `name` (`project_token`
+  optional), it reads one chain: `{target, kind, effects: [{index, plugin, preset,
+  bypass, ofx, parameters}], generator, project_token, revision}`. Parameters are
+  read as in `add_effect` receipts, and an animated Double parameter adds
+  `keyframes` `[{time, number, interpolation}]` (seconds from the event start, 64
+  at most) and `keyframes_total`. `generator`, for an event only, is null unless
+  its media is generated: `{plugin, preset, ofx, parameters, shared_by}`, where
+  `shared_by` lists the `event_id` of every event with a take on that media.
+  Audio plug-ins give `ofx: false` and `parameters: []`. A locked event can be
+  read. No undo block, nothing written. Simulated only so far (built, not run in
+  VEGAS).
 - Audio effects: `add_effect`, `set_effect`, `remove_effect` and `list_effects kind=audio` accept audio events and audio
   tracks (`track_index` alone). Audio plug-ins are DirectX/VST, not OFX (probe 2026-10-22: 51 installed; Track
   Compressor on a track and on an event took a preset, read it back as the current preset, bypassed and was removed), so
@@ -530,13 +541,29 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   `add_effect`). A parameter that fails leaves the earlier ones applied; the
   failure reports `revision_after`. The receipt lists the chain and the
   effect's parameters read back.
+  With `generator: true` instead of `index` (an event only, by `event_id` or
+  indices; `include_shared?`, `text?`, `font?`, `size?` with the bounds of
+  `add_generated`), it changes the event's generated media in place: a title's
+  text and style or a solid colour. `plugin` must be the generator's name (read
+  with `list_effects event_id`). Order: preset, then `text`, then `parameters`.
+  `text` is written as RTF like `add_generated`, keeping the current font and
+  size unless `font` or `size` is given; they are read back only from a text
+  CutBridge wrote (`OutputRules.TitleStyle`), otherwise the call is refused and
+  asks for both. A raw `Text` parameter that is not RTF (`{\rtf`) is refused. A
+  media shown by several events (all takes counted) is refused with their
+  `event_id`s unless `include_shared: true`. The event's length, fades, effects,
+  pan/crop and the parameters not named are not touched. The receipt is the
+  event's, plus `generator`, `parameters`, `shared_by` and `shared_events`. A
+  failure keeps what was already set, as above. Simulated only so far (built,
+  not run in VEGAS).
 - `set_transition`: `{event_id|indices, side: in|out, plugin, preset?,
   duration}`. Sets that fade's length and attaches the transition. Between two
   shots the events must overlap by `duration` (lengthen the outgoing one with
   `edit_event`); without overlap it blends with the tracks below. The receipt's
   `warnings` says so when no other event on the track covers the whole fade.
 - `get_project` `detail` also lists event and video-track `effects` (plug-in,
-  preset, bypass) and `transition_in`/`transition_out`. The revision covers
+  preset, bypass), `transition_in`/`transition_out` and, for an event on
+  generated media (a title, a solid colour), `generator {plugin, preset}`. The revision covers
   effect plug-ins, bypass, parameter values and transitions, not preset names.
 - `save_project`: `{path,overwrite?:false}`. Require an absolute `.veg` path,
   refuse an existing file unless overwrite is explicitly true. A project file

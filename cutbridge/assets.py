@@ -24,7 +24,7 @@ from .schemas import ToolError, output_path
 DOWNLOAD_TIMEOUT = 60  # total seconds for one download, redirects included
 MAX_REDIRECTS = 5
 JOB_GRACE = 300  # seconds a live download thread may outlive the job's expiry before it is called lost
-BACKGROUND_KINDS = ("asset_download", "frame_interpolation", "fx_bake", "render_check")   # jobs a thread of this process runs and records in responses/
+BACKGROUND_KINDS = ("asset_download", "frame_interpolation", "fx_bake", "render_check", "profile")   # jobs a thread of this process runs and records in responses/
 LOST = {"asset_download": "The downloader stopped or exceeded its deadline. The job was not replayed; inspect destination before starting a new download.",
         "frame_interpolation": "The interpolation job stopped or exceeded its deadline. It was not replayed. The output file appears only when complete: "
                                "check that it does not exist before starting again.",
@@ -32,7 +32,10 @@ LOST = {"asset_download": "The downloader stopped or exceeded its deadline. The 
                    "the same request reuses those already written.",
         "render_check": "The render check stopped or exceeded its deadline. It was not replayed. It only reads the render (its "
                         "measurements go to the media cache) and changes neither source media nor the timeline: run "
-                        "cutbridge_check_render again if the check is still wanted."}
+                        "cutbridge_check_render again if the check is still wanted.",
+        "profile": "The profile job stopped or exceeded its deadline. It was not replayed. It only reads the file (measurements go to the "
+                   "media cache); a profile document appears in the workspace only when complete: list the workspace, then run "
+                   "cutbridge_profile again if the profile is still wanted."}
 STALE_PARTIAL = 3600  # an abandoned partial file this old may be replaced
 MIN_FREE_MARGIN = 16 * 1024 * 1024
 URL_SAFE = "/%:@!$&'()*+,;=-._~"

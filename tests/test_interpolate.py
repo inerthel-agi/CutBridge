@@ -48,6 +48,13 @@ def probe(video, entry):
     return done.stdout.strip()
 
 
+def starts(video):
+    """{codec_type: start_time} of a file's streams."""
+    done = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "csv=p=0", str(video)],
+                          capture_output=True, text=True, check=True)
+    return {kind: float(start) for kind, start in (line.split(",") for line in done.stdout.split())}
+
+
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
 class InterpolationTests(unittest.TestCase):
     @classmethod
@@ -119,6 +126,55 @@ class InterpolationTests(unittest.TestCase):
         self.assertEqual(reply["state"], "completed", reply)
         self.assertGreaterEqual(reply["result"]["blocks"], 2)
         self.assertEqual(probe(output, "nb_read_frames"), "240")
+
+    def test_blocks_seek_from_the_files_start(self):
+        # Both streams start near 0.5 s (the sound at 0.478 s: AAC priming); every frame has its own luma (30 + 1.5 n), no cut.
+        source = self.base / "late-both.mp4"
+        ffmpeg("-itsoffset", "0.5", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=30:d=4,geq=lum='30+1.5*N':cb=128:cr=128,format=yuv420p",
+               "-itsoffset", "0.5", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4", "-c:v", "mpeg4", "-q:v", "2", "-g", "30", "-c:a", "aac", str(source))
+        found = starts(source)
+        lead = found["video"] - min(found.values())
+        seeks, real = [], interpolate._ffmpeg
+
+        def recorded(args, timeout, cwd=None):
+            if "-ss" in args:
+                seeks.append(args[args.index("-ss") + 1])
+            return real(args, timeout, cwd)
+        output = self.base / "x2-late-both.mp4"
+        with patch.object(interpolate, "block_size", lambda width, height, factor: 40), patch.object(interpolate, "_ffmpeg", recorded):
+            _, reply = self.run_job(path=str(source), output=str(output), factor=2)
+        self.assertEqual(reply["state"], "completed", reply)
+        self.assertEqual(reply["result"]["blocks"], 2)   # [0, 40, 120]: no cut, so the last block takes the rest
+        self.assertEqual(seeks, [f"{(first - 0.5) / 30 + lead:.6f}" for first in (0, 40)])   # the picture starts 0.022 s in: frame 0 is sought too
+        for first in (0, 40, 100):   # output frame 2k is source frame k (the stand-in copies real frames to even places)
+            self.assertAlmostEqual(mean_luma(output, 2 * first), mean_luma(source, first), delta=4, msg=f"source frame {first}")
+
+    def late_picture(self, name):
+        """The picture starts 0.5 s after the sound, with the hard cut at its frame 60 (file time 2.5 s); interpolated x2."""
+        source = self.base / f"{name}.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-f", "lavfi", "-i", "color=c=0x400000:s=160x90:r=30:d=2",
+               "-f", "lavfi", "-i", "sine=f=440:r=48000:d=5", "-filter_complex", "[0][1]concat=n=2:v=1,setpts=PTS+0.5/TB[v]",
+               "-map", "[v]", "-map", "2:a", "-c:v", "mpeg4", "-q:v", "2", "-g", "30", "-c:a", "aac", str(source))
+        output = self.base / f"x2-{name}.mp4"
+        _, reply = self.run_job(path=str(source), output=str(output), factor=2)
+        self.assertEqual(reply["state"], "completed", reply)
+        return source, output
+
+    def test_a_picture_that_starts_after_the_sound_holds_across_its_cut(self):
+        _, output = self.late_picture("late-picture-cut")
+        self.assertLess(mean_luma(output, 2 * 59 + 1), 200)   # a hold across the cut at frame 60, not a generated frame
+
+    def test_a_picture_that_starts_after_the_sound_keeps_its_sync(self):
+        source, output = self.late_picture("late-picture-sync")
+        before, after = starts(source), starts(output)
+        self.assertAlmostEqual(after["video"] - after["audio"], before["video"] - before["audio"], delta=0.03)
+
+    def test_a_picture_shorter_than_its_sound_counts_its_own_frames(self):
+        # Matroska holds no frame count, and this file lasts 6 s (its sound) while its picture holds 60 frames.
+        source = self.base / "short-picture.mkv"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6", "-c:v", "mpeg4", "-q:v", "2",
+               "-c:a", "aac", "-f", "matroska", str(source))
+        self.assertEqual(interpolate.check(source, self.base / "media-cache", self.base / "short.mp4", 2, self.home)["frames"], 60)
 
     def test_block_planning(self):
         self.assertEqual(interpolate.plan_blocks(100, [10, 50, 70], 40), [0, 50, 100])

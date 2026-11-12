@@ -144,6 +144,12 @@ whose files are wrong is listed with its error.
   high) whose readability is measured: a crosshair, a kill feed, a subject.
 
 - The source is only read. It needs a constant frame rate.
+- Frames are counted from the source's first video frame. FFmpeg counts a seek
+  from the file's earliest stream, so only the picture's lead over that start
+  is added; before 2026-11-12 the whole start time was added, and a file whose
+  streams all start after 0 (a Matroska file starting at 0.5 s) showed frames
+  later than `start_frame` (15 later at 30 fps). Previews made since are cached
+  under a new key.
 - A shader that does not compile fails the call with the line in `shader.hook`.
   FFmpeg itself exits 0 in that case and renders the picture without the effect,
   so CutBridge reads its log; no strip is published.
@@ -219,6 +225,22 @@ rendered and the reply says `cache_hit: true`. Editing the shader, a value, the
 range or the source gives another clip; the old one stays until someone deletes
 it. CutBridge never deletes a baked clip, so `output_dir` must not be the media
 cache (refused), whose files are removed when it grows.
+
+A bake made before 2026-11-12 from a file whose start is not 0 (every stream
+starting after 0, as some Matroska and camera files do) shows frames later than
+its receipt's `start_frame`: such a request now gets a new key, so it renders a
+new clip next to the old one, which is kept. Bake those ranges again. Bakes of
+files that start at 0 keep their names.
+
+What a baked clip does not keep from its source:
+
+| Source | Baked clip |
+|---|---|
+| 10-bit or 12-bit | 8-bit |
+| 4:2:2 or 4:4:4 chroma | 4:2:0 |
+| An alpha channel | None; the receipt warns |
+| Sound | None: video only |
+| HDR (PQ `smpte2084`, HLG `arib-std-b67`) | The same colour tags, copied, but the pixels go through an 8-bit path with no tone mapping, so nothing checks that they still mean what the tags say; the receipt warns |
 
 Rules:
 

@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from fractions import Fraction
 from pathlib import Path
 
+from .profiles import leads, seek
 from .schemas import ToolError
 
 FORMAT = 1
@@ -297,9 +298,10 @@ def _range(cache, home, source, start, span, chain):
     if (first + span - 0.5) / fps > meta["duration"]:
         raise ToolError(f"{span} frames from {start}s run past the end of the media ({meta['duration']:.3f}s)")
     items = resolve_chain(chain, home)
-    return {"meta": meta, "video": video, "fps": fps, "rate": rate, "first": first, "shader": compose(items, fps),
-            # Half a frame early, as interpolate.py does, so the seek lands on frame `first` and not on its neighbour.
-            "seek": [] if first == 0 else ["-ss", f"{(first - 0.5) / fps + (video.get('start_time') or 0):.6f}"],
+    lead = leads(meta)[0]
+    return {"meta": meta, "video": video, "fps": fps, "rate": rate, "first": first, "shader": compose(items, fps), "seek": seek(first, rate, lead),
+            # The file's start is not 0: before the shared seek, a range of such a file showed later frames than its start_frame.
+            "shifted": round((video.get("start_time") or 0) - float(lead), 6) != 0,
             "chain": [{"effect": item["effect"]["name"], "version": item["effect"]["version"], "anchor_frame": item["anchor_frame"],
                        "params": item["values"]} for item in items]}
 
@@ -411,7 +413,7 @@ def _beside(cache, beside, span, fps):
         raise ToolError(f"beside: {span} frames from {beside['start']}s run past the end of {path.name} ({meta['duration']:.3f}s)")
     stat = path.stat()
     return {"path": path, "rate": rate, "first": first, "key": [str(path), stat.st_size, stat.st_mtime_ns, first],
-            "seek": [] if first == 0 else ["-ss", f"{(first - 0.5) / float(rate) + (video.get('start_time') or 0):.6f}"]}
+            "seek": seek(first, rate, leads(meta)[0])}
 
 
 def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, tile_width=384, output="strip", beside=None, audio=False, roi=None):
@@ -421,7 +423,7 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
     `beside` ({path, start}) shows another range next to the result (the source's own for the untouched picture); `audio` puts the
     source's first audio stream in a clip; `roi` lists regions (fractions of the frame) whose readability is measured.
     """
-    from .media import STATS_SIZE, _cached, _key, _run, _size, _tool
+    from .media import STATS_SIZE, _cached, _key, _run, _size, _tool, _width
     clip, roi = output == "clip", roi or []
     if clip and (step != 1 or frames > MAX_CLIP_FRAMES):
         raise ToolError(f"A clip shows every frame (step 1), at most {MAX_CLIP_FRAMES}")
@@ -433,7 +435,8 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
     with_audio = clip and audio and any(stream["type"] == "audio" for stream in facts["meta"]["streams"])
     columns = min(columns, frames)
     rows = math.ceil(frames / columns)
-    ratio = (video.get("height") or 9) / (video.get("width") or 16)
+    # The display shape: a source with non-square pixels (160x90 shown 32:9) is not drawn at its stored shape.
+    ratio = 1 / Fraction(video["dar"].replace(":", "/")) if video.get("dar") else (video.get("height") or 9) / (video.get("width") or 16)
     clip_width = min(CLIP_WIDTH, video.get("width") or CLIP_WIDTH) // 2 * 2
 
     def build(base):
@@ -454,10 +457,10 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
         height = _even((tile_width if not clip else clip_width) * ratio)
         if other:
             parts.append(f"[1:v]settb={other['rate'].denominator}/{other['rate'].numerator},setpts=N,fps={rate.numerator}/{rate.denominator},"
-                         f"trim=end_frame={span},{pick},{stamp},format=yuv420p,scale=-2:{height}[right]")
-            left = f"[shown]{stamp},scale={tile_width if not clip else clip_width}:{height}[left];[left][right]hstack"
+                         f"trim=end_frame={span},{pick},{stamp},format=yuv420p,scale='round({height}*dar/2)*2':{height},setsar=1[right]")
+            left = f"[shown]{stamp},scale={tile_width if not clip else clip_width}:{height},setsar=1[left];[left][right]hstack"
         else:
-            left = f"[shown]{stamp},scale={clip_width}:-2" if clip else f"[shown]scale={tile_width}:-2"
+            left = f"[shown]{stamp},scale={clip_width}:-2" if clip else f"[shown]{_width(tile_width)}"
         parts.append(left + ("[view]" if clip else f",tile={columns}x{rows}[view]"))
         # Small grey copies of the same frames with and without the effect: exposure and flicker at 64x36, edges and the frames
         # the effect leaves alone at 320x180, and each region cropped at full size.
@@ -573,7 +576,7 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
                 "notes": "Frames are samples to look at. An effect is accepted by the user, not by this tool."}
     signature = hashlib.sha256(shader.encode("utf-8")).hexdigest()
     return _cached(cache, _key(source, "fx_preview", first=first, frames=frames, step=step, columns=columns, tile_width=tile_width, shader=signature,
-                               measures=2, output=output, beside=other and other["key"], audio=clip and audio, roi=roi), build)
+                               measures=2, seek=2, output=output, beside=other and other["key"], audio=clip and audio, roi=roi), build)
 
 
 ENGINE = 1   # part of a clip's key: raise it when the same request would write a different clip
@@ -608,8 +611,9 @@ def plan_bake(cache, home, item, output_dir):
     source, frames = Path(item["source"]), item["frames"]
     facts = _range(cache, home, source, item["start"], frames, item["chain"])
     stat, video = source.stat(), facts["video"]
+    # "seek=2" only for a file whose start is not 0: its earlier bakes showed later frames; every other bake keeps its name.
     key = hashlib.sha256(json.dumps([ENGINE, str(source), stat.st_size, stat.st_mtime_ns, facts["first"], frames, facts["shader"],
-                                     facts["meta"].get("source")]).encode("utf-8")).hexdigest()
+                                     facts["meta"].get("source"), *(["seek=2"] if facts["shifted"] else [])]).encode("utf-8")).hexdigest()
     needed = 2 * frames * (video.get("width") or 1920) * (video.get("height") or 1080)   # twice a generous byte per pixel per frame
     free = shutil.disk_usage(output_dir).free
     if free < needed:
@@ -642,8 +646,14 @@ def bake(cache, home, item, output_dir, guard=None, plan=None):
     staged, hook = output.with_name(f".{output.stem}.{token}.cutbridge-fx.mp4"), output_dir / f".{token}.cutbridge-fx.hook"
     colour, _ = _probe(source)
     warnings = []
-    if plan["video"].get("pix_fmt") not in ("yuv420p", "yuvj420p"):   # yuvj420p is yuv420p with the full range, which the tags carry
-        warnings.append(f"The source is {plan['video'].get('pix_fmt')}; the clip is 8-bit 4:2:0 (yuv420p).")
+    pix_fmt = plan["video"].get("pix_fmt") or ""
+    if pix_fmt not in ("yuv420p", "yuvj420p"):   # yuvj420p is yuv420p with the full range, which the tags carry
+        warnings.append(f"The source is {pix_fmt or 'of an unknown pixel format'}; the clip is 8-bit 4:2:0 (yuv420p).")
+    if colour.get("color_transfer") in ("smpte2084", "arib-std-b67"):   # PQ and HLG
+        warnings.append(f"The source's transfer is {colour['color_transfer']} (HDR): the clip carries the same tags, but its pixels went through "
+                        "an 8-bit path without tone mapping; check it before use.")
+    if pix_fmt.startswith(("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya")):
+        warnings.append(f"The source has an alpha channel ({pix_fmt}); the clip has none.")
     try:
         hook.write_text(plan["shader"], "utf-8", newline="\n")
         # The shader is named without its folder (FFmpeg runs in output_dir), as in preview. Colour tags are the source's own,

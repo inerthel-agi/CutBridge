@@ -894,6 +894,63 @@ class AnalysisToolTests(unittest.TestCase):
         self.assertTrue(static["weak"])  # every frame matches equally
 
 
+def white_box(image, left=0, top=0, width=None, height=None):
+    """(width, height) of the near-white pixels' bounding box in a region of an image, decoded by ffmpeg."""
+    size = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(image)],
+                          capture_output=True, text=True, check=True).stdout.strip().split(",")
+    full_width, full_height = int(size[0]), int(size[1])
+    data = subprocess.run([FFMPEG, "-v", "error", "-i", str(image), "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                          capture_output=True, check=True).stdout
+    found = [(x, y) for y in range(top, top + (height or full_height)) for x in range(left, left + (width or full_width))
+             if data[y * full_width + x] > 200]
+    xs, ys = [x for x, _ in found], [y for _, y in found]
+    return max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+
+
+def white_source(path, size, sar=None):
+    ffmpeg("-f", "lavfi", "-i", f"color=c=white:s={size}:r=30:d=1", *(["-vf", f"setsar={sar}"] if sar else []), "-c:v", "mpeg4", "-q:v", "2", str(path))
+    return path
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class DisplayAspectTests(unittest.TestCase):
+    """Pictures keep their display shape. A source with non-square pixels (160x90 stored, shown 32:9) was stretched to 16:9."""
+    # name: (stored size, sample aspect ratio, picture in a 320x180 cell, picture 320 wide)
+    SOURCES = {"wide": ("160x90", None, (320, 180), (320, 180)), "portrait": ("90x160", None, (101, 180), (320, 568)),
+               "four_three": ("120x90", None, (240, 180), (320, 240)), "anamorphic": ("160x90", "2/1", (320, 90), (320, 90))}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        base = Path(cls.temp.name)
+        cls.paths = {name: white_source(base / f"{name}.mp4", size, sar) for name, (size, sar, _, _) in cls.SOURCES.items()}
+        cls.bridge = Bridge(base / "bridge")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_info_reports_the_pixel_and_display_shapes(self):
+        anamorphic = media.info(self.paths["anamorphic"], self.bridge.media_cache())["streams"][0]
+        self.assertEqual((anamorphic["sar"], anamorphic["dar"]), ("2:1", "32:9"))
+
+    def test_a_frame_sheet_cell_shows_the_display_shape(self):
+        for name, path in self.paths.items():
+            sheet = self.bridge.call("cutbridge_frame_sheet", {"labels": False, "items": [{"path": str(path), "time": 0.5}]})
+            self.assertEqual((sheet["width"], sheet["height"]), (320, 180), name)
+            shown = white_box(sheet["path"])
+            expected = self.SOURCES[name][2]
+            self.assertTrue(abs(shown[0] - expected[0]) <= 2 and abs(shown[1] - expected[1]) <= 2, (name, shown, expected))
+
+    def test_frames_and_contact_sheets_have_the_display_shape_and_even_sizes(self):
+        for name, path in self.paths.items():
+            expected = self.SOURCES[name][3]
+            frame = self.bridge.call("cutbridge_extract_frame", {"path": str(path), "time": 0.5, "width": 320})
+            sheet = self.bridge.call("cutbridge_contact_sheet", {"path": str(path), "count": 1, "columns": 1, "tile_width": 320, "labels": False})
+            self.assertEqual(((frame["width"], frame["height"]), (sheet["width"], sheet["height"])), (expected, expected), name)
+            self.assertEqual(frame["height"] % 2, 0, name)
+
+
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
 class QualityToolTests(unittest.TestCase):
     """frame_stats, loudness and master_audio on generated clips whose levels are known."""

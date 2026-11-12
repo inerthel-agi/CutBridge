@@ -356,6 +356,9 @@ namespace CutBridge.VegasConnector
                         item["transition_in"] = TransitionInfo(ev.FadeIn);
                         item["transition_out"] = TransitionInfo(ev.FadeOut);
                         item["velocity"] = VelocityInfo(videoEvent);
+                        Media generated = take == null ? null : take.Media;
+                        if (generated != null && generated.Generator != null)
+                            item["generator"] = new Dictionary<string, object> { { "plugin", generated.Generator.PlugIn == null ? null : generated.Generator.PlugIn.Name }, { "preset", PresetOf(generated.Generator) } };
                     }
                     AudioEvent audioDetail = ev as AudioEvent;
                     if (detail && audioDetail != null) item["effects"] = EffectsInfo(audioDetail.Effects, false);
@@ -640,6 +643,16 @@ namespace CutBridge.VegasConnector
                 };
                 OFXChoiceParameter choice = parameter as OFXChoiceParameter;
                 if (choice != null) { List<string> names = new List<string>(); foreach (OFXChoice c in choice.Choices) names.Add(c.Name); item["choices"] = names; }
+                OFXDoubleParameter animated = parameter as OFXDoubleParameter;
+                if (animated != null && parameter.IsAnimated)
+                {
+                    // Times in seconds from the event start, as add_effect writes them; at most 64 listed, all counted.
+                    List<object> keys = new List<object>(); int total = 0;
+                    foreach (OFXDoubleKeyframe key in animated.Keyframes)
+                        if (total++ < 64)
+                            keys.Add(new Dictionary<string, object> { { "time", Seconds(key.Time) }, { "number", key.Value }, { "interpolation", InterpolationName(key.Interpolation) } });
+                    item["keyframes"] = keys; item["keyframes_total"] = total;
+                }
                 list.Add(item);
             }
             return list;
@@ -654,7 +667,7 @@ namespace CutBridge.VegasConnector
                 {
                     { "index", fx.Index }, { "plugin", fx.PlugIn == null ? null : fx.PlugIn.Name }, { "preset", PresetOf(fx) }, { "bypass", fx.Bypass }
                 };
-                if (parameters) item["parameters"] = ParametersInfo(fx);
+                if (parameters) { item["ofx"] = fx.IsOFX; item["parameters"] = ParametersInfo(fx); }
                 list.Add(item);
             }
             return list;
@@ -670,9 +683,56 @@ namespace CutBridge.VegasConnector
             };
         }
 
+        private static string InterpolationName(OFXInterpolationType type)
+        {
+            foreach (KeyValuePair<string, OFXInterpolationType> pair in OFXInterpolations) if (pair.Value == type) return pair.Key;
+            return type.ToString().ToLowerInvariant();
+        }
+
+        // A generated media's generator (a title's text and style), and every event that shows it: changing it changes them all.
+        private Dictionary<string, object> GeneratorInfo(Media media)
+        {
+            Effect generator = media.Generator;
+            return new Dictionary<string, object>
+            {
+                { "plugin", generator.PlugIn == null ? null : generator.PlugIn.Name }, { "preset", PresetOf(generator) }, { "ofx", generator.IsOFX },
+                { "parameters", ParametersInfo(generator) }, { "shared_by", EventsUsing(media) }
+            };
+        }
+
+        private List<string> EventsUsing(Media media)
+        {
+            List<string> ids = new List<string>();
+            foreach (Track track in project.Tracks)
+                foreach (TrackEvent ev in track.Events)
+                    foreach (Take take in ev.Takes)
+                        if (take.Media != null && take.Media.MediaID.Equals(media.MediaID)) { ids.Add(Id(ev)); break; }
+            return ids;
+        }
+
+        // One chain read back, an event's (event_id) or a track's (track_index): each effect with its parameters and keyframes,
+        // and for an event its generator. Read-only: no undo block, nothing written; a locked event can be read.
+        private object InspectEffects(Dictionary<string, object> p)
+        {
+            if (p.ContainsKey("kind") || p.ContainsKey("name"))
+                throw new ArgumentException("kind and name list installed plug-ins; inspect a chain with event_id or track_index alone.");
+            double duration; Dictionary<string, object> target; string kind;
+            Effects effects = EffectTarget(p, out duration, out target, out kind, true);
+            Dictionary<string, object> result = new Dictionary<string, object> { { "target", target }, { "kind", kind }, { "effects", EffectsInfo(effects, true) } };
+            if (p.ContainsKey("event_id"))
+            {
+                Take take = Event(p).ActiveTake;
+                Media media = take == null ? null : take.Media;
+                result["generator"] = media != null && media.Generator != null ? GeneratorInfo(media) : null;
+            }
+            result["project_token"] = session.ProjectToken; result["revision"] = checkedRevision ?? Revision();
+            return result;
+        }
+
         private object ListEffects(Dictionary<string, object> p)
         {
-            Protocol.Keys(p, "kind", "name");
+            Protocol.Keys(p, "kind", "name", "event_id", "track_index");
+            if (p.ContainsKey("event_id") || p.ContainsKey("track_index")) return InspectEffects(p);
             string kind = p.ContainsKey("kind") ? Protocol.String(p, "kind") : "video";
             if (!p.ContainsKey("name"))
             {
@@ -787,12 +847,12 @@ namespace CutBridge.VegasConnector
         // An event (event_id or indices) or a whole video track (track_index alone, absolute index).
         // The effect chain of an event or a track, video or audio (kind). Audio plug-ins are DirectX/VST, not OFX: presets only
         // (probe 2026-10-22: Track Compressor on a track and on an event took a preset, read it back, bypassed and was removed).
-        private Effects EffectTarget(Dictionary<string, object> p, out double duration, out Dictionary<string, object> receipt, out string kind)
+        private Effects EffectTarget(Dictionary<string, object> p, out double duration, out Dictionary<string, object> receipt, out string kind, bool reading = false)
         {
             if (p.ContainsKey("event_id") || p.ContainsKey("event_index"))
             {
                 TrackEvent ev = Event(p);
-                if (ev.Locked) throw new ArgumentException("Selected event is locked.");
+                if (ev.Locked && !reading) throw new ArgumentException("Selected event is locked.");
                 duration = Seconds(ev.Length); receipt = EventReceipt(ev);
                 VideoEvent video = ev as VideoEvent;
                 kind = video != null ? "video" : "audio";
@@ -897,7 +957,10 @@ namespace CutBridge.VegasConnector
         // the failure reports revision_after (undo_last only reverts a completed call; VEGAS's Edit > Undo can revert this one).
         private object SetEffect(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "event_id", "track_index", "event_index", "index", "plugin", "preset", "parameters");
+            Protocol.Keys(p, "event_id", "track_index", "event_index", "index", "plugin", "preset", "parameters", "generator", "include_shared", "text", "font", "size");
+            if (Protocol.Boolean(p, "generator", false)) return SetGenerator(p, expires);
+            if (p.ContainsKey("include_shared") || p.ContainsKey("text") || p.ContainsKey("font") || p.ContainsKey("size"))
+                throw new ArgumentException("include_shared, text, font and size apply to generator: true. Nothing was changed.");
             double duration; Dictionary<string, object> receipt; string kind;
             Effects effects = EffectTarget(p, out duration, out receipt, out kind);
             int index = Protocol.Integer(p, "index", 0, 1000, -1);
@@ -923,6 +986,78 @@ namespace CutBridge.VegasConnector
             receipt["index"] = index;
             receipt["effects"] = EffectsInfo(effects, false);
             try { receipt["parameters"] = ParametersInfo(fx); }
+            catch (Exception error) { receipt["parameters_error"] = error.Message; }
+            return receipt;
+        }
+
+        // Changes an event's generated media in place (a title's text and style, a solid colour): its length, fades, effects,
+        // pan/crop and the parameters not named stay. A media several events show is refused unless include_shared, since the
+        // change shows on all of them. A failure keeps what was already set, as set_effect does.
+        private object SetGenerator(Dictionary<string, object> p, DateTime expires)
+        {
+            if (p.ContainsKey("index")) throw new ArgumentException("Pass index (an effect in the chain) or generator: true, not both. Nothing was changed.");
+            if (!p.ContainsKey("event_id") && !p.ContainsKey("event_index")) throw new ArgumentException("generator: true targets an event (event_id or indices), not a track.");
+            VideoEvent ev = Event(p) as VideoEvent;
+            if (ev == null) throw new ArgumentException("Selected event is not a video event.");
+            if (ev.Locked) throw new ArgumentException("Selected event is locked.");
+            Media media = ev.ActiveTake == null ? null : ev.ActiveTake.Media;
+            if (media == null || media.Generator == null)
+                throw new ArgumentException("Selected event's media is not generated (a title or a solid colour); pass index for an effect in its chain.");
+            Effect generator = media.Generator;
+            string name = Protocol.String(p, "plugin");
+            if (generator.PlugIn == null || generator.PlugIn.Name != name)
+                throw new ArgumentException("The event's generator is " + (generator.PlugIn == null ? "unknown" : generator.PlugIn.Name) + ", not " + name + ". Nothing was changed.");
+            List<string> shared = EventsUsing(media);
+            if (shared.Count > 1 && !Protocol.Boolean(p, "include_shared", false))
+                throw new ArgumentException("This generated media is shown by " + shared.Count + " events (" + String.Join(", ", shared.ToArray())
+                    + "); a change shows on all of them. Pass include_shared: true to accept that. Nothing was changed.");
+            string preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
+            if (preset != null && !PresetNames(generator.PlugIn.Presets).Contains(preset))
+                throw new ArgumentException("Generator '" + name + "' has no preset '" + preset + "'. Nothing was changed.");
+            object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
+            foreach (object raw in parameters)
+            {
+                Dictionary<string, object> spec = Protocol.Object(raw, "parameter");
+                // Plain text was stored but rendered nothing (probe 2026-10-21): Text takes RTF only.
+                if (spec.ContainsKey("name") && Protocol.String(spec, "name") == "Text" && spec.ContainsKey("text") && !Protocol.String(spec, "text").StartsWith("{\\rtf", StringComparison.Ordinal))
+                    throw new ArgumentException("The Text parameter is RTF; pass text (with font and size) instead. Nothing was changed.");
+            }
+            string rtf = null;
+            if (p.ContainsKey("text"))
+            {
+                // Only a title has a Text parameter; say so first rather than asking for a font a solid colour cannot take.
+                OFXStringParameter current = generator.IsOFX ? generator.OFXEffect.FindParameterByName("Text") as OFXStringParameter : null;
+                if (current == null)
+                    throw new ArgumentException("text, font and size apply to a title (Titles & Text); '" + name + "' has no Text parameter. Nothing was changed.");
+                string font = p.ContainsKey("font") ? Protocol.String(p, "font") : null;
+                double size = p.ContainsKey("size") ? Protocol.Number(p, "size", 4, 500) : 0;
+                if (font == null || size == 0)
+                {
+                    string currentFont; double currentSize;
+                    if (!OutputRules.TitleStyle(current.Value, out currentFont, out currentSize))
+                        throw new ArgumentException("The title's font and size could not be read (its text was not written by CutBridge); pass font and size. Nothing was changed.");
+                    if (font == null) font = currentFont;
+                    if (size == 0) size = currentSize;
+                }
+                rtf = OutputRules.TitleRtf(Protocol.String(p, "text"), font, size);
+            }
+            else if (p.ContainsKey("font") || p.ContainsKey("size")) throw new ArgumentException("font and size need text. Nothing was changed.");
+            if (preset == null && parameters.Length == 0 && rtf == null) throw new ArgumentException("Supply preset, parameters and/or text. Nothing was changed.");
+            RefuseParametersOn(generator.PlugIn, parameters.Length + (rtf == null ? 0 : 1));
+            double duration = Seconds(ev.Length);
+            Protocol.EnsureFresh(expires);
+            using (UndoGuard undo = new UndoGuard(this, "CutBridge set generator"))
+            {
+                // In add_generated's order: the preset, then the text, then the named parameters.
+                if (preset != null) Step("applying preset " + preset, delegate { generator.Preset = preset; });
+                if (rtf != null) SetParameter(generator, new Dictionary<string, object> { { "name", "Text" }, { "text", rtf } }, duration);
+                foreach (object raw in parameters) SetParameter(generator, Protocol.Object(raw, "parameter"), duration);
+                undo.Commit();
+            }
+            vegas.UpdateUI();
+            Dictionary<string, object> receipt = EventReceipt(ev);
+            receipt["generator"] = name; receipt["shared_by"] = shared; receipt["shared_events"] = shared.Count;
+            try { receipt["parameters"] = ParametersInfo(generator); }
             catch (Exception error) { receipt["parameters_error"] = error.Message; }
             return receipt;
         }
