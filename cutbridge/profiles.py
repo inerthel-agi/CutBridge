@@ -4,6 +4,7 @@ Measurements only: no field or word in a profile expresses a verdict. An off-bea
 choice. Frames are counted at the file's nominal rate from its first decoded frame (docs/art-direction.md, Time).
 """
 
+import math
 import re
 from fractions import Fraction
 from pathlib import Path
@@ -14,12 +15,15 @@ from .schemas import ToolError
 
 MOMENTARY = re.compile(r"Parsed_ebur128_\d+ @ \w+\] t:\s*([\d.]+)\s+TARGET:\S+ LUFS\s+M:\s*(-?[\d.]+|-?inf|-?nan)", re.I)
 STEP = Fraction(1, 2)       # seconds between loudness values
+WINDOW = Fraction(2, 5)     # seconds of sound in one momentary value
 FLOOR = -70.0               # LUFS: the absolute gate; quieter values are reported as this
 MEASURES = {"cuts": {"version": 1, "method": "FFmpeg scdet scene changes"},
-            "shot_durations": {"version": 2},   # 2: the frame count says where it comes from (frames_source)
+            # 2: the frame count says where it comes from (frames_source); 3: decoded frames, never packets.
+            "shot_durations": {"version": 3},
             # 2: covered gives the seconds the grid was measured over; no beat is read outside it.
             "cut_to_beat": {"version": 2, "method": "signed offset to the nearest beat of a constant-tempo grid"},
-            "loudness": {"version": 1, "method": "EBU R128 momentary (400 ms) every 0.5 s, first audio stream", "floor_lufs": FLOOR}}
+            # 2: the series starts at the first full window of the sound, wherever the sound starts; absent when there is none.
+            "loudness": {"version": 2, "method": "EBU R128 momentary (400 ms) every 0.5 s, first audio stream", "floor_lufs": FLOOR}}
 
 
 def nominal_rate(video):
@@ -48,6 +52,19 @@ def seek(first, rate, lead):
     return [] if at <= 0 else ["-ss", f"{float(at):.6f}"]
 
 
+def sound_offset(first, rate, lead):
+    """Seconds of sound to trim and shift by in a range from frame `first` whose picture is stamped from 0: the sample played with
+    that frame lands at 0, and a sound that starts later keeps its delay. Half a frame after a seek (it lands half a frame early),
+    else the picture's lead. asetpts=PTS-STARTPTS lost a later start (measured: 0.8 s became 0)."""
+    at = (first - Fraction(1, 2)) / rate + lead
+    return Fraction(first) / rate + lead - max(at, 0)
+
+
+def sound_filter(shift):
+    """-af options applying sound_offset; none when it is 0."""
+    return ["-af", f"atrim=start={float(shift):.6f},asetpts=PTS-{float(shift):.6f}/TB"] if shift else []
+
+
 def _video(meta):
     video = next((stream for stream in meta["streams"] if stream["type"] == "video"), None)
     if video is None or not (video.get("nominal_fps") or video.get("fps")) or not meta.get("duration"):
@@ -57,9 +74,11 @@ def _video(meta):
     return video
 
 
-def _momentary(path):
-    """Momentary loudness every 0.5 s: value k is the 400 ms ending at (k + 1) * 0.5 s. The series stops at the first step the
-    log lacks, so no later value moves to the wrong time."""
+def _momentary(path, sound_lead):
+    """(first, series): momentary loudness every 0.5 s, value k being the 400 ms ending at (first + k + 1) * 0.5 s from the file's
+    start. It starts at the first step whose window lies wholly after the first audio sample: ebur128 times count from the file's
+    start, and a window not yet full reads -120.7 (measured), which is no silence. It stops at the first step the log lacks, so
+    no later value moves to the wrong time."""
     done = media._run([media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0",
                        "-af", "ebur128=framelog=info", "-f", "null", "-"], 1800)
     values = {}
@@ -68,10 +87,11 @@ def _momentary(path):
         if tenth % 5 == 0 and tenth:
             number = float(level)
             values[tenth // 5 - 1] = FLOOR if number != number or number < FLOOR else round(number, 1)   # nan or below the gate
+    first = max(min(values, default=0), math.ceil((sound_lead + WINDOW) / STEP) - 1)
     series = []
-    while len(series) in values:
-        series.append(values[len(series)])
-    return series
+    while first + len(series) in values:
+        series.append(values[first + len(series)])
+    return first, series
 
 
 def _beats(path, cache, music, meta, video_lead, audio_lead):
@@ -153,8 +173,13 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
         else:
             measures["cut_to_beat"]["absent"] = grid[1]
         if has_audio:
-            # ebur128 times count from the file's start too; value k ends at first_end + k * step from the first video frame.
-            tracks["loudness"] = {"step_seconds": float(STEP), "first_end_seconds": float(STEP - video_lead), "momentary_lufs": _momentary(path)}
+            first, series = _momentary(path, audio_lead)
+            if series:
+                # ebur128 times count from the file's start too; value k ends at first_end + k * step from the first video frame.
+                tracks["loudness"] = {"step_seconds": float(STEP), "first_end_seconds": float((first + 1) * STEP - video_lead),
+                                      "momentary_lufs": series}
+            else:
+                measures["loudness"]["absent"] = "no 400 ms window of the sound was measured"
         else:
             measures["loudness"]["absent"] = "the file has no sound"
         measures["cuts"]["threshold"] = scenes["threshold"]
@@ -163,7 +188,8 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
                 "tracks": tracks, "measures": measures}
 
     # shape=2: frames counted, never estimated from the duration (frames_source), and the beat grid's covered span.
-    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=2)
+    # shape=3: decoded frames, not packets.
+    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=3)
     result = {key: value for key, value in media._cached(cache, key, build).items() if key not in ("kind", "cached")}
     tracks = result["tracks"]
     offsets, loudness = tracks.get("cut_to_beat", []), tracks.get("loudness", {}).get("momentary_lufs", [])
@@ -175,6 +201,14 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
                                    **_summary(start, end, rate, tracks["cuts"], offsets, loudness, first_end)}
                                   for name, start, end in spans if end > start]
     return {**result, "summaries": summaries}
+
+
+def job_seconds(meta, video, music):
+    """Seconds a background profile may run: the time limits of the passes it runs (scenes 1800, loudness 1800 and beats 600 when
+    there is sound or music, a decoded frame count when the container holds none), plus a minute."""
+    sound = any(stream["type"] == "audio" for stream in meta["streams"])
+    return (60 + 1800 + (1800 if sound else 0) + (600 if sound or music else 0)
+            + (0 if video.get("frames") else media.FRAME_COUNT_SECONDS))
 
 
 def _music_key(music):

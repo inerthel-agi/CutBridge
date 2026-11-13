@@ -49,7 +49,7 @@ Every call passes `action` and `workspace`.
 | `seal` | `id`, `project_token`?, `expected_revision`?, `timeline`? | Seals an intention |
 | `amend` | `document`, same as `seal` | Stores an intention that replaces a sealed one, and seals it |
 | `journal` | `entry` | Appends `{kind, text, refs?, revision?}`; `kind` is `decision`, `doubt`, `checkpoint`, `transfer_declared`, `export` or `stop` |
-| `verify` | — | Checks the chain, the head copy and every document; reports, never repairs |
+| `verify` | — | Checks the chain, the head copy and every document; reports, never repairs. Also gives `coherence` (Recipes and variants below) |
 | `export` | `ids` | C1 Moment forms for material items |
 | `schema` | `type` | The schema a document of that type is written with (`schema`), its `version`, and the `server_fields` the server adds; the workspace is checked as a path and never opened |
 
@@ -193,27 +193,39 @@ measures a constant-rate video (a render, usually). A variable-rate file is
 refused. It decodes the whole file several times: for a long edit pass
 `background: true` and poll `cutbridge_job_status`; the arguments are checked
 before the job exists, one profile job runs at a time, and a lost job is
-reported failed, never replayed.
+reported failed, never replayed. Its deadline adds up the passes it runs. Its
+profile document and its completed reply are recorded together; once a failure
+has been served, no profile document of that job is written.
 
 | Track | Content |
 |---|---|
 | `cuts` | Frames where FFmpeg `scdet` sees a scene change (score at least `threshold`, default 10), at the file's nominal rate |
 | `shot_durations` | Frames between consecutive cuts, from the first frame to the last |
 | `cut_to_beat` | Per cut inside the grid's span: signed offset to the nearest beat, in `ms` and `frames` (positive = after the beat). Beats come from `music {path, start}` (`start`: when the music's 0 s plays in this file; at least 10 s of music, the first 30 min analysed), else from the file's own sound (at least 10 s of it) |
-| `loudness` | EBU R128 momentary loudness every 0.5 s; value k is the 400 ms ending at `first_end_seconds` + k × 0.5 s; quieter than -70 LUFS reads -70; the series stops at the first step FFmpeg did not log |
+| `loudness` | EBU R128 momentary loudness every 0.5 s; value k is the 400 ms ending at `first_end_seconds` + k × 0.5 s; quieter than -70 LUFS reads -70; the series starts at the first step whose 400 ms lie wholly after the sound's first sample, and stops at the first step FFmpeg did not log |
 
 All times count from the file's first video frame, whatever the streams'
 start times: FFmpeg's scene and loudness times, which count from the file's
 start, are moved by the picture's lead, and beats by the sound's lead. When the
 picture starts after the sound, the file's own beats are not offered (the
 `cutbridge_beat_grid` analysis then loses the start of the sound): pass `music`.
-`loudness.first_end_seconds` says when value 0 ends.
+`loudness.first_end_seconds` says when value 0 ends: 0.5 s minus the picture's
+lead for a sound that starts with the file, later for a sound that starts later
+(a window not yet full of sound is not a measured silence). Before it, nothing
+was measured; nothing is drawn or summarised there. A file with sound but no
+full window gets `measures.loudness.absent` and no `loudness` track
+(`measures.loudness` version 2).
 
-`frames` is the picture's own frame count: the container's, else the video
-packets ffprobe counts (`frames_source`: `container` or `packets`, also in
-`measures.shot_durations`). It is never a duration times the rate, since a
-file's duration can be its sound's. A file whose count cannot be read is
-refused.
+`frames` is the picture's own frame count: the container's, else the frames
+ffprobe decodes (`frames_source`: `container` or `decoded`, also in
+`measures.shot_durations`, version 3). It is never a duration times the rate,
+since a file's duration can be its sound's, nor a count of packets, some of
+which decode to no picture (VP8 hidden frames). A file whose count cannot be
+read is refused. Decoding costs about one scene-detection pass, once per file
+version (cached): on a long Matroska recording, run `cutbridge_profile` with
+`background: true` first, and evidence packs then read the cached count.
+Profiles stored before these versions keep what they recorded
+(`frames_source: packets`, loudness version 1); profile again to replace them.
 
 `measures.cut_to_beat` (version 2) gives `covered: [start, end]`, the seconds
 from the first frame the beat grid was measured over; cuts outside it get no
@@ -246,7 +258,7 @@ the bottom left; no file path is burned in.
 
 | `kind` | Arguments | File |
 |---|---|---|
-| `clip` | `start_frame`, `frames` (≤ 600), `width`? (160 to 960, default 480), `audio`?, `crop`? | An MP4 of exactly those frames at the file's rate |
+| `clip` | `start_frame`, `frames` (≤ 600), `width`? (160 to 960, default 480), `audio`?, `crop`? | An MP4 of exactly those frames at the file's rate; with `audio`, the sound in its place against them (a later start keeps its delay) |
 | `cuts` | `cuts` (≤ 12 frame numbers), `around`? (1 to 4, default 2) | A JPEG, one row per cut: the cut frame in the middle, moved inside the file near its edges |
 | `score` | `threshold`?, `music`? | A PNG of the profile over the picture's length (frames / rate): cuts as white lines; along the top, a lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from -70 to 0 LUFS where it was measured; above the middle frame of up to 16 shots |
 
@@ -365,9 +377,9 @@ C2 and C6 are not done.
 
 ## Recipes and variants
 
-Conventions on fields that already exist. No code reads or executes them: the
-server stores them as given, and checks neither the names nor that a value was
-applied.
+Conventions on fields that already exist. No code executes them, and `put`
+stores them as given, refusing nothing. `verify` reports what can be checked
+(see Checking below); nothing applies a declared value by itself.
 
 **Declared values** sit in the intention, `intention.fx.tokens`:
 
@@ -400,6 +412,23 @@ preference}`. Technical measures (findings, `register: technical`), coherence
 with the intention (`register: coherence`) and appreciation (appraisals, in
 words) stay in three separate registers; no measure becomes a score.
 
+**Checking.** `verify` adds `coherence`, read from the documents that are
+neither superseded nor modified outside CutBridge. It reports and refuses
+nothing; `ok` stays about the journal's integrity.
+
+| Field | Content |
+|---|---|
+| `bindings` | Per proposal with `experimental.binding`: `unknown_tokens` (names in `applies` or `exceptions` that no current intention's `fx.tokens` declares) and, per `applied` entry, a `status`: `verified` when a bake's receipt has that `bake_key` (with `chain_differs` when `resolved.chain` is not the receipt's chain) or when a VEGAS job's reply is completed with that `revision_after`; else `key_mismatch`, `receipt_missing`, `receipt_unreadable`, `mismatch` (with the reply's `state`), `unverifiable` (no reply: the mailbox may have been cleaned) or `not_checked`. A binding not in the documented shape gives `binding_unreadable` |
+| `comparisons` | Per appraisal comparing two sketches: `same_region` and `same_shape` (width, height and rate of their outputs) |
+| `budget` | `directions` (proposals with scope `direction`) and `sketches`: `declared` in the latest brief, `recorded` in the workspace |
+
+A bake receipt is read only beside a file named like a baked clip
+(`*.fx-<12 hex>.mp4`), at an absolute path inside `CUTBRIDGE_OUTPUT_ROOT` when
+it is set; anything else is `not_checked`. What stays a convention: the type and
+meaning of a token's value, what `resolved` holds for a VEGAS call, and the
+decision entry in the journal. Not done: applying `intention.fx` by itself,
+counting `iterations`, refusing a binding at `put`.
+
 ## What this does not control
 
 - "Only the server writes documents" is a convention plus detection, not
@@ -407,6 +436,7 @@ words) stay in three separate registers; no measure becomes a score.
   included (cases have no journal).
 - Export approval is unchanged and lives in the VEGAS panel; a sketch's
   `export_mode_at_render` is what the agent declares.
-- Budgets in the brief are stored, not counted.
+- Budgets in the brief are counted by `verify` (directions and sketches), never
+  enforced; `iterations` is not counted.
 - `media_transfer` governs what CutBridge returns, not what an agent does with
   its own tools.

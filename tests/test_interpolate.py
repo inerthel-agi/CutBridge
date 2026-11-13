@@ -20,6 +20,7 @@ from cutbridge.bridge import Bridge, read_json, timestamp, utc_now, write_json
 from cutbridge.schemas import ToolError, validate_tool
 
 from test_media import FFMPEG, HAVE_MEDIA_TOOLS, SKIP_REASON, ffmpeg
+from test_profiles import alt_ref_webm
 
 FAKE_RIFE = r'''
 import shutil, sys
@@ -175,6 +176,20 @@ class InterpolationTests(unittest.TestCase):
         ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6", "-c:v", "mpeg4", "-q:v", "2",
                "-c:a", "aac", "-f", "matroska", str(source))
         self.assertEqual(interpolate.check(source, self.base / "media-cache", self.base / "short.mp4", 2, self.home)["frames"], 60)
+
+    def test_hidden_frames_are_not_planned(self):
+        # VP8 alt-ref packets decode to no picture: blocks follow the decoded frames, not the packets.
+        source = self.base / "alt-ref.webm"
+        counted = alt_ref_webm(source)
+        if counted is None:
+            self.skipTest("this FFmpeg has no libvpx encoder")
+        frames, packets = counted
+        if packets <= frames:
+            self.skipTest(f"this libvpx wrote no hidden frame ({packets} packets, {frames} frames)")
+        output = self.base / "alt-ref-2x.mp4"
+        _, reply = self.run_job(path=str(source), output=str(output), factor=2)
+        self.assertEqual((reply["state"], reply["result"]["frames_in"]), ("completed", frames), reply.get("error"))
+        self.assertEqual(probe(output, "nb_read_frames"), str(2 * frames))
 
     def test_block_planning(self):
         self.assertEqual(interpolate.plan_blocks(100, [10, 50, 70], 40), [0, 50, 100])

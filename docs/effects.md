@@ -134,7 +134,9 @@ whose files are wrong is listed with its error.
   The reply gives the clip's `path`, `frames`, `duration` and `encoder`; it is
   not sent as an image. The clip's frame count is checked after encoding.
 - `audio: true` (clip only) carries the source's first audio stream, trimmed
-  to the picture; a source without sound gives a silent clip and a warning.
+  to the picture and in its place against it: a sound that starts after the
+  range's first frame keeps that delay. A source without sound gives a silent
+  clip and a warning.
 - `beside: {path, start}` shows another range next to the result, in each
   strip tile or in the clip: the source's own path and `start` show the
   untouched picture, a reference shows the look to match. Its frames are
@@ -221,7 +223,10 @@ one clip per range (1 to 32 ranges, 1 to 3600 frames each) into `output_dir`:
 The 12 hex digits come from a key of the source file (path, size, date), the
 range, the shader text with its values, and the FFmpeg version. The same request
 therefore names the same clip: when it exists with its receipt, nothing is
-rendered and the reply says `cache_hit: true`. Editing the shader, a value, the
+rendered and the reply says `cache_hit: true`. Its `warnings` are the receipt's,
+followed by any warning about the source that this version gives and the receipt
+lacks (a receipt written before the HDR and alpha warnings); the receipt and the
+clip are not rewritten. Editing the shader, a value, the
 range or the source gives another clip; the old one stays until someone deletes
 it. CutBridge never deletes a baked clip, so `output_dir` must not be the media
 cache (refused), whose files are removed when it grows.
@@ -274,5 +279,9 @@ On an RTX 5070 Ti with FFmpeg 8.1 and the `identity` effect (pass-through):
 
 The picture goes to RGB and back to 4:2:0, so colour planes are resampled: on a
 test pattern with one-pixel colour edges the loss is larger (41 and 37 dB at
-1080p). These numbers are FFmpeg against FFmpeg; how a processed clip compares
-inside VEGAS is not measured.
+1080p; 34.5 and 32.0 dB on a 320x180 `testsrc2`, with luma 54.0 dB and SSIM
+0.989, 2026-11-12, kept as a test's floor). These numbers are FFmpeg against
+FFmpeg; how a processed clip compares inside VEGAS is not measured. A source
+tagged PQ or HLG is measured the same way, which says nothing of HDR fidelity:
+no HDR picture has been checked by eye or in VEGAS. No other finishing format
+(10-bit, alpha) is offered until a delivery needs one.

@@ -15,13 +15,16 @@ TIMING = re.compile(r"(\d{1,3}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,3}):(
 TAG = re.compile(r"<[^>]*>|\{\\[^}]*\}")  # <i>, <font ...> and {\an8}-style overrides; VEGAS would draw them as text
 
 # size is the Titles & Text point size (24 is about 9% of the frame height, measured at 3840x2160 only).
-# Location is the text centre as a frame fraction; the y axis direction is not measured yet (docs/verification.md).
+# Location is the text centre as a frame fraction, y counted from the bottom (measured in VEGAS 23, docs/verification.md).
 STYLES = {
     "clean": {"font": "Arial", "size": 16, "color": [1, 1, 1, 1]},
     "bold": {"font": "Arial Black", "size": 24, "color": [1, 0.85, 0.1, 1]},
     "minimal": {"font": "Segoe UI", "size": 13, "color": [1, 1, 1, 0.9]},
 }
 POSITIONS = {"bottom": [0.5, 0.15], "center": [0.5, 0.5], "top": [0.5, 0.85]}
+# A black outline on every style: white text without one vanished over a white picture (measured in VEGAS 23). OutlineWidth 8
+# drew a stroke of about 3 px around Arial 16 at 1080 lines; 2 was barely visible, 16 started to eat into the letters.
+OUTLINE = [{"name": "OutlineWidth", "number": 8}, {"name": "OutlineColor", "color": [0, 0, 0, 1]}]
 
 
 def _seconds(h, m, s, ms):
@@ -119,7 +122,7 @@ def connector_params(arguments):
     style = STYLES[arguments.get("style", "clean")]
     parameters = [{"name": "TextColor", "color": style["color"]},
                   {"name": "Location", "point": POSITIONS[arguments.get("position", "bottom")]},
-                  *arguments.get("parameters", [])]
+                  *OUTLINE, *arguments.get("parameters", [])]   # the caller's parameters come last, so they win
     params = {"cues": [{"start": cue["start"], "duration": round(cue["end"] - cue["start"], 3),
                         "text": wrap(cue["text"], width) if width else cue["text"]} for cue in cues],
               "font": arguments.get("font", style["font"]), "size": arguments.get("size", style["size"]),

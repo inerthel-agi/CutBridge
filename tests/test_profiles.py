@@ -8,11 +8,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
-from cutbridge import media
-from cutbridge.bridge import Bridge, read_json
+from cutbridge import media, profiles
+from cutbridge.bridge import Bridge, parse_time, read_json, write_json
 from cutbridge.schemas import ToolError
 
 FFMPEG = shutil.which("ffmpeg")
@@ -35,6 +37,21 @@ def shifted(path, video_offset, audio_offset):
                     "-f", "lavfi", "-i", f"aevalsrc='{KICKS}':s=44100:d=12", "-c:v", "mpeg4", "-q:v", "2", "-c:a", "pcm_s16le", "-y", str(path)],
                    check=True, capture_output=True, timeout=120)
     return path
+
+
+def alt_ref_webm(path):
+    """4 s of VP8 at 30 fps with hidden alt-ref frames (libvpx, two passes): packets that decode to no picture (measured:
+    126 packets, 120 frames). Returns (decoded frames, packets), or None when this FFmpeg has no libvpx encoder."""
+    if " libvpx " not in subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, timeout=30).stdout.decode():
+        return None
+    encode = ["-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=4", "-c:v", "libvpx", "-b:v", "150k", "-lag-in-frames", "25",
+              "-auto-alt-ref", "1", "-passlogfile", str(path.with_suffix("")), "-an"]
+    subprocess.run([FFMPEG, "-v", "error", "-y", *encode, "-pass", "1", "-f", "null", "-"], check=True, capture_output=True, timeout=120)
+    subprocess.run([FFMPEG, "-v", "error", "-y", *encode, "-pass", "2", str(path)], check=True, capture_output=True, timeout=120)
+    stream = json.loads(subprocess.run([shutil.which("ffprobe"), "-v", "error", "-count_frames", "-count_packets", "-select_streams", "v:0",
+                                        "-show_entries", "stream=nb_read_frames,nb_read_packets", "-of", "json", str(path)],
+                                       check=True, capture_output=True, timeout=60).stdout)["streams"][0]
+    return int(stream["nb_read_frames"]), int(stream["nb_read_packets"])
 
 
 def make(path, rate, cuts, seconds=12, audio=True):
@@ -95,6 +112,93 @@ class ProfileArithmeticTests(unittest.TestCase):
         whole = result["summaries"]["whole"]
         self.assertEqual((whole["cuts"], whole["shots"], whole["shot_frames"]), (2, 3, {"min": 68, "median": 74, "max": 218}))
         self.assertEqual(whole["cut_to_beat_abs_ms"], {"min": 16.7, "median": 16.7, "max": 16.7})
+
+    def late_sound(self, last_tenth):
+        """Profile of a file whose sound starts at 2 s: ebur128 logs from 2.1 s, its first three windows not yet full (M -120.7,
+        measured), and its log ends at last_tenth / 10 s."""
+        lines = [f"[Parsed_ebur128_0 @ 0000] t: {tenth / 10 - 0.00002:.6f}  TARGET:-23 LUFS    M:{'-120.7' if tenth < 24 else '-21.8'} S:-21.8"
+                 for tenth in range(21, last_tenth + 1)]
+        info = {"duration": 12.0, "streams": [{"type": "video", "fps": 30.0, "nominal_fps": 30.0, "variable_rate": False, "frames": 360,
+                                               "start_time": 0.0}, {"type": "audio", "start_time": 2.0, "duration": 10.0}]}
+        done = subprocess.CompletedProcess([], 0, b"", "\n".join(lines).encode())
+        with patch("cutbridge.media.info", return_value=info), patch("cutbridge.media._run", return_value=done):
+            return self.bridge.call("cutbridge_profile", {"path": str(self.clip)})
+
+    def test_a_sound_that_starts_late_keeps_its_loudness_from_its_first_full_window(self):
+        result = self.late_sound(120)
+        loudness = result["tracks"]["loudness"]
+        self.assertEqual((loudness["first_end_seconds"], loudness["momentary_lufs"]), (2.5, [-21.8] * 20))
+        self.assertEqual(result["summaries"]["whole"]["momentary_lufs"], {"min": -21.8, "median": -21.8, "max": -21.8})
+        self.assertEqual(result["measures"]["loudness"]["version"], 2)
+        # Values are placed by their own time: none in the first two seconds, where nothing was measured.
+        self.assertNotIn("momentary_lufs", profiles._summary(0, 60, Fraction(30), [], [], loudness["momentary_lufs"], Fraction(5, 2)))
+        self.assertIn("momentary_lufs", profiles._summary(90, 150, Fraction(30), [], [], loudness["momentary_lufs"], Fraction(5, 2)))
+
+    def test_a_sound_without_a_full_window_has_no_loudness(self):
+        result = self.late_sound(23)   # 0.3 s of sound: no window was full
+        self.assertNotIn("loudness", result["tracks"])
+        self.assertEqual(result["measures"]["loudness"]["absent"], "no 400 ms window of the sound was measured")
+
+    def workspace(self):
+        folder = Path(tempfile.mkdtemp(dir=self.temp.name))
+        self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(folder)})
+        return folder
+
+    def background(self, folder):
+        receipt = self.bridge.call("cutbridge_profile", {"path": str(self.clip), "workspace": str(folder), "background": True})
+        return receipt["job_id"], read_json(self.bridge.home / "responses" / f"{receipt['job_id']}.json")
+
+    def stored_profiles(self, folder):
+        listed = self.bridge.call("cutbridge_direction", {"action": "list", "workspace": str(folder)})["documents"]
+        return [document for document in listed if document["type"] == "profile"]
+
+    def test_a_profile_is_never_stored_after_its_job_was_served_failed(self):
+        # A poller finds the job past its deadline while the measurement still runs: in this process after the grace period, in
+        # another process (no owner thread there) at the deadline. No time passes: the poller's clock is moved.
+        original = profiles.profile
+        for poller, late in (("this process", 301), ("another process", 1)):
+            with self.subTest(poller=poller):
+                folder, gate = self.workspace(), threading.Event()
+                with patch("cutbridge.profiles.profile", side_effect=lambda *args, **kwargs: (gate.wait(30), original(*args, **kwargs))[1]):
+                    job, response = self.background(folder)
+                    polling = self.bridge if poller == "this process" else Bridge(self.bridge.home)
+                    with patch("cutbridge.assets.utc_now", return_value=parse_time(response["expires_utc"]) + timedelta(seconds=late)):
+                        self.assertEqual(polling.job_status(job)["state"], "failed")
+                    entries = sorted(path.name for path in (folder / "journal").iterdir())
+                    gate.set()
+                    self.bridge._profiles[job].join(30)
+                reply = self.bridge.job_status(job)
+                self.assertEqual((reply["state"], self.stored_profiles(folder)), ("failed", []))
+                self.assertEqual(sorted(path.name for path in (folder / "journal").iterdir()), entries)
+                self.assertEqual(list((folder / "documents").iterdir()), [])
+                self.assertTrue(self.bridge.call("cutbridge_direction", {"action": "verify", "workspace": str(folder)})["ok"])
+
+    def test_a_background_profile_is_stored_with_its_completed_reply(self):
+        folder = self.workspace()
+        job, response = self.background(folder)
+        # Scene, loudness and beat passes of a file with sound whose container holds its frame count, plus a minute.
+        self.assertEqual((parse_time(response["expires_utc"]) - parse_time(response["started_utc"])).total_seconds(), 4260)
+        reply = self.bridge.wait(job, 30, 0.05)
+        self.assertEqual(reply["state"], "completed", reply)
+        (stored,) = self.stored_profiles(folder)
+        self.assertEqual((reply["result"]["id"], reply["result"]["seq"]), (stored["id"], stored["seq"]))
+        entry = read_json(folder / "journal" / f"{stored['seq']:06d}.json")
+        self.assertEqual((entry["kind"], entry["refs"], entry["doc_type"]), ("put", [stored["id"]], "profile"))
+        # A profile that cannot be stored completes with not_stored, and the journal is left as it was.
+        entries = sorted(path.name for path in (folder / "journal").iterdir())
+        with patch("cutbridge.direction.put_server", side_effect=ToolError("A document holds at most 262144 bytes; split it.")):
+            job, _ = self.background(folder)
+            reply = self.bridge.wait(job, 30, 0.05)
+        self.assertEqual((reply["state"], "262144" in reply["result"]["not_stored"], "id" in reply["result"]), ("completed", True, False))
+        self.assertEqual(sorted(path.name for path in (folder / "journal").iterdir()), entries)
+
+    def test_a_background_profile_budget_counts_a_decoded_frame_count(self):
+        info = {"duration": 12.0, "streams": [{"type": "video", "fps": 30.0, "nominal_fps": 30.0, "variable_rate": False, "frames": None},
+                                              {"type": "audio"}]}
+        with patch("cutbridge.media.info", return_value=info):
+            job, response = self.background(self.workspace())
+            self.bridge.wait(job, 30, 0.05)
+        self.assertEqual((parse_time(response["expires_utc"]) - parse_time(response["started_utc"])).total_seconds(), 4260 + 1800)
 
     def test_a_profile_that_cannot_be_stored_is_still_returned(self):
         folder = Path(self.temp.name) / "direction"
@@ -220,7 +324,8 @@ class ProfileTests(unittest.TestCase):
         # frame 142 (4.733 s) 217 ms before 4.95 s; without the shift they would read +17 and -17 ms.
         late_sound = self.profile(self.late_sound)
         self.assertEqual(late_sound["tracks"]["cuts"], [68, 142])
-        self.assertEqual(late_sound["tracks"]["loudness"]["first_end_seconds"], 0.5)
+        # The window ending at 0.5 s holds 0.3 s of sound (ebur128: -120.7, read -70 before): the first full one ends at 1.0 s.
+        self.assertEqual(late_sound["tracks"]["loudness"]["first_end_seconds"], 1.0)
         for item, expected in zip(late_sound["tracks"]["cut_to_beat"], (-183.3, -216.7)):
             self.assertAlmostEqual(item["ms"], expected, delta=12)
         # Picture 0.3 s late: cuts still counted from the first frame; the file's own beats are not offered.
@@ -236,9 +341,14 @@ class ProfileTests(unittest.TestCase):
         subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=160x90:r=30:d=2,geq=lum='if(lt(N,30),40,200)':cb=128:cr=128,format=yuv420p",
                         "-f", "lavfi", "-i", f"aevalsrc='{KICKS}':s=44100:d=6", "-c:v", "mpeg4", "-q:v", "2", "-c:a", "pcm_s16le", "-f", "matroska",
                         "-y", str(path)], check=True, capture_output=True, timeout=60)
+        # A packet count cached by an earlier version is never read again (and its file is left to pruning).
+        legacy = self.bridge.media_cache() / f"{media._key(path, 'video_frames')}.json"
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        write_json(legacy, {"kind": "video_frames", "frames": 999})
         result = self.profile(path)
         self.assertEqual((result["frames"], result["frames_source"], result["measures"]["shot_durations"]),
-                         (60, "packets", {"version": 2, "frames_source": "packets"}))
+                         (60, "decoded", {"version": 3, "frames_source": "decoded"}))
+        self.assertTrue(legacy.is_file())
         self.assertEqual((result["tracks"]["cuts"], result["tracks"]["shot_durations"]), ([30], [30, 30]))
         with self.assertRaisesRegex(ToolError, "not all inside the file"):
             self.bridge.call("cutbridge_evidence", {"kind": "clip", "path": str(path), "start_frame": 55, "frames": 10})
@@ -247,11 +357,26 @@ class ProfileTests(unittest.TestCase):
         run = media._run
 
         def no_count(command, *args, **kwargs):
-            self.assertNotIn("-count_packets", command)
+            self.assertFalse({"-count_packets", "-count_frames"} & set(command))
             return run(command, *args, **kwargs)
         with patch.object(media, "_run", no_count):
             result = self.profile(counted)
         self.assertEqual((result["frames"], result["frames_source"]), (360, "container"))
+
+    def test_hidden_frames_are_not_counted(self):
+        path = self.root / "alt-ref.webm"
+        counted = alt_ref_webm(path)
+        if counted is None:
+            self.skipTest("this FFmpeg has no libvpx encoder")
+        frames, packets = counted
+        if packets <= frames:
+            self.skipTest(f"this libvpx wrote no hidden frame ({packets} packets, {frames} frames)")
+        result = self.profile(path)
+        self.assertEqual((result["frames"], result["frames_source"], sum(result["tracks"]["shot_durations"])), (frames, "decoded", frames))
+        clip = self.bridge.call("cutbridge_evidence", {"kind": "clip", "path": str(path), "start_frame": frames - 5, "frames": 5, "width": 160})
+        self.assertEqual((clip["start_frame"], clip["frames"]), (frames - 5, 5))
+        with self.assertRaisesRegex(ToolError, f"frames 0 to {frames - 1}"):
+            self.bridge.call("cutbridge_evidence", {"kind": "clip", "path": str(path), "start_frame": frames - 4, "frames": 5, "width": 160})
 
     def test_music_too_short_for_a_beat_grid_leaves_the_rest_of_the_profile(self):
         short = make(self.root / "short.mov", "30", [60], seconds=5, audio=False)

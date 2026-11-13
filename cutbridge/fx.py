@@ -18,7 +18,7 @@ from contextlib import nullcontext
 from fractions import Fraction
 from pathlib import Path
 
-from .profiles import leads, seek
+from .profiles import leads, seek, sound_filter, sound_offset
 from .schemas import ToolError
 
 FORMAT = 1
@@ -299,7 +299,7 @@ def _range(cache, home, source, start, span, chain):
         raise ToolError(f"{span} frames from {start}s run past the end of the media ({meta['duration']:.3f}s)")
     items = resolve_chain(chain, home)
     lead = leads(meta)[0]
-    return {"meta": meta, "video": video, "fps": fps, "rate": rate, "first": first, "shader": compose(items, fps), "seek": seek(first, rate, lead),
+    return {"meta": meta, "video": video, "fps": fps, "rate": rate, "first": first, "shader": compose(items, fps), "seek": seek(first, rate, lead), "lead": lead,
             # The file's start is not 0: before the shared seek, a range of such a file showed later frames than its start_frame.
             "shifted": round((video.get("start_time") or 0) - float(lead), 6) != 0,
             "chain": [{"effect": item["effect"]["name"], "version": item["effect"]["version"], "anchor_frame": item["anchor_frame"],
@@ -489,9 +489,9 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
                     raise ToolError(f"Not enough free space for the preview clip in {cache}: about {2 * needed / 1e6:.0f} MB needed, {free / 1e6:.0f} MB free")
                 colour, _ = _probe(source)
                 tags = [part for field, value in colour.items() for part in (COLOUR_OPTIONS[field], value)]
-                # Input seek starts the sound half a frame before frame `first`; trim it so picture and sound start together.
-                sound = (["-map", "0:a:0", *(["-af", f"atrim=start={0.5 / fps:.6f},asetpts=PTS-STARTPTS"] if facts["seek"] else []),
-                          "-c:a", "aac", "-b:a", "160k"] if with_audio else ["-an"])
+                # The sound keeps its place against the picture, a later start included.
+                sound = (["-map", "0:a:0", *sound_filter(sound_offset(first, rate, facts["lead"])), "-c:a", "aac", "-b:a", "160k"]
+                         if with_audio else ["-an"])
                 errors = []
                 for encoder, options in CLIP_ENCODERS:
                     try:
@@ -576,7 +576,8 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
                 "notes": "Frames are samples to look at. An effect is accepted by the user, not by this tool."}
     signature = hashlib.sha256(shader.encode("utf-8")).hexdigest()
     return _cached(cache, _key(source, "fx_preview", first=first, frames=frames, step=step, columns=columns, tile_width=tile_width, shader=signature,
-                               measures=2, seek=2, output=output, beside=other and other["key"], audio=clip and audio, roi=roi), build)
+                               measures=2, seek=2, output=output, beside=other and other["key"], audio=clip and audio, roi=roi,
+                               **({"sync": 2} if with_audio else {})), build)   # sync=2: a later sound keeps its delay
 
 
 ENGINE = 1   # part of a clip's key: raise it when the same request would write a different clip
@@ -600,6 +601,20 @@ def _probe(path, count=False):
     colour = {field: stream[field] for field in COLOUR_OPTIONS
               if isinstance(stream.get(field), str) and stream[field] not in ("unknown", "unspecified") and COLOUR_VALUE.fullmatch(stream[field])}
     return colour, int(stream["nb_read_frames"]) if str(stream.get("nb_read_frames", "")).isdigit() else None
+
+
+def _source_warnings(video, colour):
+    """What a clip cannot keep from this source: its pixel format, an HDR transfer, an alpha channel."""
+    warnings = []
+    pix_fmt = video.get("pix_fmt") or ""
+    if pix_fmt not in ("yuv420p", "yuvj420p"):   # yuvj420p is yuv420p with the full range, which the tags carry
+        warnings.append(f"The source is {pix_fmt or 'of an unknown pixel format'}; the clip is 8-bit 4:2:0 (yuv420p).")
+    if colour.get("color_transfer") in ("smpte2084", "arib-std-b67"):   # PQ and HLG
+        warnings.append(f"The source's transfer is {colour['color_transfer']} (HDR): the clip carries the same tags, but its pixels went through "
+                        "an 8-bit path without tone mapping; check it before use.")
+    if pix_fmt.startswith(("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya")):
+        warnings.append(f"The source has an alpha channel ({pix_fmt}); the clip has none.")
+    return warnings
 
 
 def plan_bake(cache, home, item, output_dir):
@@ -640,20 +655,16 @@ def bake(cache, home, item, output_dir, guard=None, plan=None):
         except (OSError, ValueError):
             stored = None
         if isinstance(stored, dict) and stored.get("key") == plan["key"]:
-            return {**stored, "cache_hit": True}
+            # The same pixels: the receipt stays as written, and the reply adds what is known now about the source and was not
+            # warned of then (a receipt from before the HDR and alpha warnings). Warnings of that run (the encoder) are kept.
+            past = stored.get("warnings") if isinstance(stored.get("warnings"), list) else []
+            current = _source_warnings(plan["video"], _probe(source)[0])
+            return {**stored, "warnings": past + [warning for warning in current if warning not in past], "cache_hit": True}
         raise ToolError(f"{output} exists without the receipt of this bake; it was not replaced. Move it away or use another output_dir.")
     token = uuid.uuid4().hex
     staged, hook = output.with_name(f".{output.stem}.{token}.cutbridge-fx.mp4"), output_dir / f".{token}.cutbridge-fx.hook"
     colour, _ = _probe(source)
-    warnings = []
-    pix_fmt = plan["video"].get("pix_fmt") or ""
-    if pix_fmt not in ("yuv420p", "yuvj420p"):   # yuvj420p is yuv420p with the full range, which the tags carry
-        warnings.append(f"The source is {pix_fmt or 'of an unknown pixel format'}; the clip is 8-bit 4:2:0 (yuv420p).")
-    if colour.get("color_transfer") in ("smpte2084", "arib-std-b67"):   # PQ and HLG
-        warnings.append(f"The source's transfer is {colour['color_transfer']} (HDR): the clip carries the same tags, but its pixels went through "
-                        "an 8-bit path without tone mapping; check it before use.")
-    if pix_fmt.startswith(("yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya")):
-        warnings.append(f"The source has an alpha channel ({pix_fmt}); the clip has none.")
+    warnings = _source_warnings(plan["video"], colour)
     try:
         hook.write_text(plan["shader"], "utf-8", newline="\n")
         # The shader is named without its folder (FFmpeg runs in output_dir), as in preview. Colour tags are the source's own,

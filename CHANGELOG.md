@@ -16,12 +16,38 @@
   (0.5 s in the test); the sound
   of an evidence clip or an effects preview clip from frame 0 started before
   the picture.
-- Fixed: a file whose container holds no frame count (Matroska) was counted as
-  its duration times the rate, and the duration can be the sound's (a 2 s
-  picture with 6 s of sound gave 180 frames instead of 60). Profiles, evidence
-  packs and interpolation now read the container's count or let ffprobe count
-  the video packets, never an estimate. A profile gives `frames_source`
-  (`container` or `packets`); `measures.shot_durations` is version 2.
+- Fixed: a file whose container holds no frame count (Matroska, WebM) was
+  counted as its duration times the rate, and the duration can be the sound's
+  (a 2 s picture with 6 s of sound gave 180 frames instead of 60). Profiles,
+  evidence packs and interpolation now read the container's count or let
+  ffprobe decode and count the frames, never an estimate and never the packets
+  (a VP8 WebM with hidden frames has 126 packets for 120 frames). A profile
+  gives `frames_source` (`container` or `decoded`); `measures.shot_durations`
+  is version 3. Decoding takes about one scene-detection pass, once per file.
+- Fixed: the sound of an evidence clip or an effects preview clip lost its
+  delay when it started after the range's first frame (a sound 0.8 s after the
+  picture played at 0 s). It now keeps its place against the picture; a sound
+  in step with the picture is unchanged.
+- Fixed: a profile's loudness series was empty when the sound started after
+  0.5 s, and a sound starting late began with -70 LUFS values that were windows
+  not yet full of sound, not silences. The series now starts at the first full
+  window, wherever the sound starts (`first_end_seconds` says when);
+  `measures.loudness` is version 2, with `absent` when no window is full.
+  **Changed on purpose:** a sound 0.2 s late now starts its series at 1.0 s,
+  not 0.5 s.
+- Fixed: a background profile could write its document after its job had been
+  reported failed (past its deadline). The document and the completed reply are
+  now recorded together, and nothing is written once a failure was served. The
+  job's deadline adds up the passes it runs (up to 6060 s when the frames must
+  be decoded to be counted).
+- `cutbridge_direction action=verify` adds `coherence`: token names a recipe
+  uses that no intention declares, whether each applied bake or VEGAS change is
+  confirmed by its receipt or job reply, whether two compared sketches share
+  their region and picture shape, and the directions and sketches recorded
+  against the brief's budget. It reports and refuses nothing.
+- Fixed: an effects bake reused from an earlier receipt lacked the HDR, alpha
+  and pixel-format warnings its source now gets; the reply adds them without
+  rewriting the receipt or the clip.
 - Fixed: a music under 10 s made the whole profile fail; it now leaves the rest
   of the profile and says why in `measures.cut_to_beat.absent`, and a music
   over 30 min is analysed over its first 30 min. `measures.cut_to_beat`
@@ -35,6 +61,24 @@
   stored shape. They now follow the display shape, with square pixels and even
   sizes; square-pixel sources keep the sizes they had. `cutbridge_media_info`
   gives each video stream's `sar` and `dar`.
+- Fixed: subtitles vanished over a light picture (white text, no outline or
+  shadow, measured in VEGAS 23). Every style now draws a black outline
+  (`OutlineWidth` 8: about 3 px around Arial 16 at 1080p); a caller's own
+  `parameters` still win. Server only.
+- Fixed (connector): long subtitles on a portrait frame ran past both edges
+  (measured in VEGAS 23 at 1080x1920): a title's size follows the frame's
+  height. Subtitle sizes now count against the frame's short side, so a
+  portrait frame draws them at the pixel size of a landscape frame that wide
+  (receipt `size_drawn`; landscape unchanged), and a line wider than 90 % of
+  the frame is broken further at spaces (receipt `refitted`); a block that
+  would still run past the top or bottom edge moves just enough to stay
+  inside (receipt `moved`). **Rebuild, reinstall the connector and restart
+  VEGAS.** Checked in VEGAS on 2026-11-13.
+- Fixed (connector): the panel's chips (export mode, encoder, frame rate, log
+  filters) told screen readers their name and role but never that they were
+  selected (measured through MSAA in VEGAS). They now expose `Checked` and
+  announce a change. **Rebuild, reinstall the connector and restart VEGAS**.
+  Checked through MSAA in VEGAS on 2026-11-13; not listened to with Narrator.
 - Fixed (connector): the primary button's white text on blue was 3.65:1; it is
   now the panel's base colour (4.67:1, 6.02:1 hovered), and the contrast test
   covers every text drawn on a filled background.
@@ -48,8 +92,10 @@
   colour in place: `text` (keeping the font and size CutBridge wrote unless
   given), a preset or parameters. A media shown by several events is refused
   unless `include_shared: true`. **Connector change: rebuild, reinstall the
-  connector and restart VEGAS** for this and the chain reading above. Simulated
-  only; not run in VEGAS.
+  connector and restart VEGAS** for this and the chain reading above. Checked
+  in VEGAS 23 on 2026-11-12 (`docs/verification.md`); not checked there: a
+  title typed in VEGAS, a preset on a generator, keyframed title parameters and
+  a render of an edited title.
 - Effects bake receipts warn when the source is HDR (PQ or HLG: the tags are
   copied, the pixels are 8-bit without tone mapping) or has an alpha channel;
   `docs/effects.md` lists what a bake does not keep.

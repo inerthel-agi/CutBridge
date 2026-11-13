@@ -620,8 +620,8 @@ def journal(ws, entry, author):
         return ws.append(entry, author)
 
 
-def verify(ws):
-    """Check the chain, the head copy and every journaled document. Reports; never repairs."""
+def verify(ws, bridge):
+    """Check the chain, the head copy and every journaled document, then report the conventions' coherence. Reports; never repairs."""
     problems, previous, expected, last = [], None, 1, 0
     numbered = []
     for path in ws.journal.iterdir():
@@ -674,7 +674,104 @@ def verify(ws):
         match = DOCUMENT_NAME.fullmatch(path.name)
         if not match or match[1] not in docs:
             problems.append(f"documents/{path.name} has no journal entry.")
-    return {"ok": not problems, "entries": last, "documents": len(docs), "problems": problems, "limit": LIMIT}
+    return {"ok": not problems, "entries": last, "documents": len(docs), "problems": problems, "limit": LIMIT,
+            "coherence": _coherence(ws, docs, bridge)}
+
+
+BAKED_CLIP = re.compile(r".+\.fx-[0-9a-f]{12}\.mp4")   # the only files whose receipt verify reads (fx.plan_bake names them)
+JOB_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _coherence(ws, docs, bridge):
+    """What can be checked of the recipe, comparison and budget conventions (docs/art-direction.md, Recipes and variants), from
+    documents not superseded nor modified outside CutBridge. Reports, never refuses; ok stays about integrity."""
+    current = {}
+    for doc_id, info in docs.items():
+        document, modified = ws.read(doc_id, info)
+        if "superseded_by" not in info and isinstance(document, dict) and not modified:
+            current[doc_id] = (info.get("type"), document)
+    of = lambda kind: [(doc_id, document) for doc_id, (doc_type, document) in current.items() if doc_type == kind]
+    tokens = set()
+    for _, document in of("intention"):
+        fx = document.get("fx")
+        if isinstance(fx, dict) and isinstance(fx.get("tokens"), dict):
+            tokens |= fx["tokens"].keys()
+    bindings = [{"proposal": doc_id, **_binding(document["experimental"]["binding"], tokens, bridge)} for doc_id, document in of("proposal")
+                if isinstance(document.get("experimental"), dict) and "binding" in document["experimental"]]
+    sketches = dict(of("sketch"))
+    comparisons = []
+    for _, document in of("evaluation"):
+        for appraisal in document.get("appraisals", []):
+            pair = appraisal.get("comparison", {}).get("pair", [])
+            if len(pair) == 2 and all(item in sketches for item in pair):
+                first, second = (sketches[item] for item in pair)
+                shape = _shape(first["output"]["path"], bridge)
+                comparisons.append({"pair": pair, "same_region": first.get("region") == second.get("region"),
+                                    "same_shape": shape is not None and shape == _shape(second["output"]["path"], bridge)})
+    briefs = of("brief")
+    declared = briefs[-1][1].get("budget", {}) if briefs else {}
+    recorded = {"directions": sum(1 for _, document in of("proposal") if document.get("scope") == "direction"), "sketches": len(sketches)}
+    return {"bindings": bindings, "comparisons": comparisons,
+            "budget": {name: {"declared": declared.get(name), "recorded": count} for name, count in recorded.items()}}
+
+
+def _shape(path, bridge):
+    """(width, height, rate) of a file's first video stream, or None when it cannot be read."""
+    from . import media
+    try:
+        video = next(stream for stream in media.info(Path(path), bridge.media_cache())["streams"] if stream["type"] == "video")
+        return video.get("width"), video.get("height"), video.get("nominal_fps") or video.get("fps")
+    except (StopIteration, ToolError, OSError, KeyError, TypeError):
+        return None
+
+
+def _binding(binding, tokens, bridge):
+    """Token names the intentions do not declare, and for each applied entry whether its bake receipt or VEGAS reply says so."""
+    lists = [binding.get(key, []) for key in ("applies", "exceptions", "applied")] if isinstance(binding, dict) else None
+    if lists is None or not all(isinstance(value, list) for value in lists):
+        return {"binding_unreadable": True}
+    applies, exceptions, applied = lists
+    names = [*applies, *(item.get("token") if isinstance(item, dict) else None for item in exceptions)]
+    if not all(isinstance(name, str) for name in names):
+        return {"binding_unreadable": True}
+    resolved = binding.get("resolved") if isinstance(binding.get("resolved"), dict) else {}
+    return {"unknown_tokens": sorted(set(names) - tokens), "applied": [_applied(entry, resolved, bridge) for entry in applied]}
+
+
+def _applied(entry, resolved, bridge):
+    if not isinstance(entry, dict):
+        return {"status": "unreadable"}
+    if "bake_key" in entry:
+        output = entry.get("output")
+        found = {"output": output, "bake_key": entry["bake_key"]}
+        # Only a baked clip's receipt, at an absolute path inside CUTBRIDGE_OUTPUT_ROOT when it is set: a document names the path.
+        if not (isinstance(output, str) and BAKED_CLIP.fullmatch(Path(output).name) and Path(output).is_absolute()
+                and within_output_root(Path(output))):
+            return {**found, "status": "not_checked"}
+        try:
+            receipt = read_json(Path(output).with_suffix(".json"), MAX_DOCUMENT)
+        except FileNotFoundError:
+            return {**found, "status": "receipt_missing"}
+        except (OSError, ValueError, ToolError):
+            return {**found, "status": "receipt_unreadable"}
+        if not isinstance(receipt, dict) or receipt.get("key") != entry["bake_key"]:
+            return {**found, "status": "key_mismatch"}
+        differs = "chain" in resolved and resolved["chain"] != receipt.get("chain")
+        return {**found, "status": "verified", **({"chain_differs": True} if differs else {})}
+    if "job_id" in entry:
+        job = entry["job_id"]
+        found = {"job_id": job, "revision_after": entry.get("revision_after")}
+        if not isinstance(job, str) or not JOB_ID.fullmatch(job):
+            return {**found, "status": "not_checked"}
+        try:
+            reply = read_json(bridge.home / "responses" / f"{job}.json")
+        except (OSError, ValueError, ToolError):
+            return {**found, "status": "unverifiable"}   # replies can be cleaned from the mailbox
+        result = reply.get("result") if isinstance(reply, dict) and isinstance(reply.get("result"), dict) else {}
+        if reply.get("state") == "completed" and entry.get("revision_after") in (result.get("revision"), result.get("revision_after")):
+            return {**found, "status": "verified"}
+        return {**found, "status": "mismatch", "state": reply.get("state") if isinstance(reply, dict) else None}
+    return {"status": "unreadable"}
 
 
 def export(ws, ids):
@@ -715,7 +812,9 @@ def profile_call(bridge, arguments, author):
     from . import media, profiles
     path, cache = Path(arguments["path"]), bridge.media_cache()
     ws = Workspace(workspace_folder(arguments["workspace"], bridge), bridge.home) if "workspace" in arguments else None
-    rate = profiles.nominal_rate(profiles._video(media.info(path, cache)))   # an unusable file is refused before any work
+    meta = media.info(path, cache)
+    video = profiles._video(meta)   # an unusable file is refused before any work
+    rate = profiles.nominal_rate(video)
     sequences = ()
     if "intention" in arguments:
         info = ws.index().get(arguments["intention"])
@@ -727,9 +826,10 @@ def profile_call(bridge, arguments, author):
         sequences = profiles.sequences_in_file(document, info["sealed"]["timeline"], rate, arguments.get("region_start", 0))
     target = identity(path)
 
-    def work():
-        measured = profiles.profile(path, cache, arguments.get("threshold"), arguments.get("music"), sequences)
-        result = {"target": target, **measured}
+    def measure():
+        return {"target": target, **profiles.profile(path, cache, arguments.get("threshold"), arguments.get("music"), sequences)}
+
+    def store(result):
         if ws is not None:
             try:
                 stored = put_server(ws, "profile", {key: result[key] for key in ("target", "rate", "tracks", "summaries", "measures")}, author)
@@ -738,7 +838,9 @@ def profile_call(bridge, arguments, author):
             else:
                 result.update(id=stored["id"], seq=stored["seq"])
         return result
-    return bridge.profile_job(work) if arguments.get("background") else work()
+    if arguments.get("background"):
+        return bridge.profile_job(measure, store, profiles.job_seconds(meta, video, arguments.get("music")))
+    return store(measure())
 
 
 REACH = ("this_video", "similar_context", "always")   # a case is narrowed towards the start of this list, never widened
@@ -862,5 +964,5 @@ def call(bridge, name, arguments, author=None):
     if action == "journal":
         return journal(ws, arguments["entry"], author)
     if action == "verify":
-        return verify(ws)
+        return verify(ws, bridge)
     return export(ws, arguments["ids"])

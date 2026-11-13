@@ -68,9 +68,9 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None):
         if crop:
             chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
         chain += f",scale={width}:-2,{_number(start_frame, max(12, width // 30))},format=yuv420p[v]"
-        # The seek starts the sound half a frame before the picture; a picture starting after the sound is reached by a seek too.
-        trim = f"atrim=start={0.5 / float(rate):.6f}," if _seek(start_frame, rate, video) else ""
-        sound = (["-map", "0:a:0", "-af", f"{trim}asetpts=PTS-STARTPTS", "-c:a", "aac", "-b:a", "128k"] if with_audio else ["-an"])
+        # The sound keeps its place against the picture, a later start included.
+        sound = (["-map", "0:a:0", *profiles.sound_filter(profiles.sound_offset(start_frame, rate, video["lead"])), "-c:a", "aac",
+                  "-b:a", "128k"] if with_audio else ["-an"])
         errors = []
         for encoder, options in ENCODERS:
             try:
@@ -91,8 +91,9 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None):
                 "frames": frames, "rate": f"{rate.numerator}/{rate.denominator}", "audio": with_audio,
                 "labels": "each frame shows its source frame number at the bottom left"}
     # seek=2: the sound of a clip from frame 0 of a picture starting after its sound now starts with the picture.
-    return media._cached(cache, media._key(path, "evidence_clip", start=start_frame, frames=frames, width=width, audio=with_audio, crop=crop, seek=2),
-                         build)
+    # sync=2 (clips with sound only): a sound that starts after the picture keeps its delay.
+    return media._cached(cache, media._key(path, "evidence_clip", start=start_frame, frames=frames, width=width, audio=with_audio, crop=crop, seek=2,
+                                           **({"sync": 2} if with_audio else {})), build)
 
 
 def cut_rows(path, cache, cuts, around=2, tile_width=192):
@@ -191,8 +192,8 @@ def score(path, cache, threshold=None, music=None):
                 "layout": "top: the picture's length from left to right; cuts as white lines over the whole height; along the top edge, a "
                           "lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from "
                           "-70 LUFS (empty) to 0 LUFS where it was measured; bottom: the middle frame of shots, labelled with its frame number"}
-    # shape=2: one time axis (the picture's frames), beats and loudness drawn only where measured.
-    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=2)
+    # shape=2: one time axis (the picture's frames), beats and loudness drawn only where measured. shape=3: decoded frames.
+    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=3)
     return media._cached(cache, key, build)
 
 

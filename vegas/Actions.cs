@@ -2123,6 +2123,29 @@ namespace CutBridge.VegasConnector
         // Burned-in subtitles: one Titles & Text event per cue, in one undo block. By default on a new video track inserted at
         // index 0, so they draw over the footage (new typed tracks go below the others); video_track uses an existing one, refused
         // when one of its events overlaps a cue (two titles overlapping on one track crossfade). Cues must not overlap.
+        // Pixels a Titles & Text line takes per point of size and per line of frame height, for a font drawn by GDI at 1 px: Arial 16
+        // at 1080 lines drew a 1393 px line that GDI measures 1666 px at 100 px (VEGAS 23, 2026-11-12; a shorter line gave 0.76 of
+        // that ratio, so the wider one is kept and lines are fitted a little early rather than late).
+        private const double TitlePixelsPerPoint = 1393.0 / 1666.0 * 100.0 / 16.0 / 1080.0;
+
+        // The cue's parameters, with Location's y moved when the block would otherwise leave the frame (OutputRules.KeepInside).
+        private static object[] Placed(object[] parameters, double halfHeight, ref int moved)
+        {
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                Dictionary<string, object> spec = parameters[i] as Dictionary<string, object>;
+                if (spec == null || !spec.ContainsKey("point") || !"Location".Equals(spec.ContainsKey("name") ? spec["name"] as string : null)) continue;
+                double[] point = Numbers(spec, "point", 2, 2);
+                double y = OutputRules.KeepInside(point[1], halfHeight, 0.02);
+                if (y == point[1]) return parameters;
+                object[] copy = (object[])parameters.Clone();
+                copy[i] = new Dictionary<string, object> { { "name", "Location" }, { "point", new object[] { point[0], y } } };
+                moved++;
+                return copy;
+            }
+            return parameters;
+        }
+
         private object AddSubtitles(Dictionary<string, object> p, DateTime expires)
         {
             Protocol.Keys(p, "cues", "video_track", "font", "size", "parameters", "name");
@@ -2135,12 +2158,38 @@ namespace CutBridge.VegasConnector
             object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
             string name = p.ContainsKey("name") ? Protocol.String(p, "name") : "Subtitle";
             List<double[]> spans = new List<double[]>(); List<string> rtfs = new List<string>();
-            foreach (object item in raw)
+            int refitted = 0, moved = 0;
+            List<object[]> cueParameters = new List<object[]>();
+            // A title's size follows the frame's height, so on a portrait frame the same size drew lines wider than the frame (measured:
+            // cut at both edges in 1080x1920). Subtitle sizes count against the frame's short side instead: unchanged in landscape, the
+            // pixel size of a landscape frame of the same width in portrait. Lines are then fitted to 90 % of the frame's width, since
+            // the server wraps by characters without knowing the frame.
+            int frameWidth = project.Video.Width, frameHeight = project.Video.Height;
+            double drawn = size * Math.Min(frameWidth, frameHeight) / frameHeight;
+            double scale = drawn * frameHeight * TitlePixelsPerPoint / 100.0, maxWidth = 0.9 * frameWidth;
+            using (System.Drawing.Font measure = new System.Drawing.Font(String.IsNullOrEmpty(font) ? "Verdana" : font, 100f, System.Drawing.GraphicsUnit.Pixel))
             {
-                Dictionary<string, object> cue = Protocol.Object(item, "cue"); Protocol.Keys(cue, "start", "duration", "text");
-                double start = Protocol.Number(cue, "start", 0, 2592000);
-                spans.Add(new double[] { start, start + Protocol.Number(cue, "duration", 0.001, 86400) });
-                rtfs.Add(OutputRules.TitleRtf(Protocol.String(cue, "text"), font, size));
+                Func<string, double> width = delegate(string line)
+                {
+                    return System.Windows.Forms.TextRenderer.MeasureText(line, measure, System.Drawing.Size.Empty,
+                        System.Windows.Forms.TextFormatFlags.NoPadding | System.Windows.Forms.TextFormatFlags.SingleLine).Width * scale;
+                };
+                // GDI's line spacing overestimates VEGAS's (2 lines: 192 px estimated, 179 px of ink at 1080): a block moves a little early.
+                Func<string, double> halfHeight = delegate(string block)
+                {
+                    return System.Windows.Forms.TextRenderer.MeasureText(block, measure, System.Drawing.Size.Empty,
+                        System.Windows.Forms.TextFormatFlags.NoPadding).Height * scale / frameHeight / 2.0;
+                };
+                foreach (object item in raw)
+                {
+                    Dictionary<string, object> cue = Protocol.Object(item, "cue"); Protocol.Keys(cue, "start", "duration", "text");
+                    double start = Protocol.Number(cue, "start", 0, 2592000);
+                    spans.Add(new double[] { start, start + Protocol.Number(cue, "duration", 0.001, 86400) });
+                    string text = Protocol.String(cue, "text"), fitted = OutputRules.FitLines(text, width, maxWidth);
+                    if (fitted != text) refitted++;
+                    rtfs.Add(OutputRules.TitleRtf(fitted, font, drawn));
+                    cueParameters.Add(Placed(parameters, halfHeight(fitted), ref moved));
+                }
             }
             Track existing = null;
             List<double[]> occupied = new List<double[]>();
@@ -2171,7 +2220,7 @@ namespace CutBridge.VegasConnector
                     for (int i = 0; i < spans.Count; i++)
                     {
                         Protocol.EnsureFresh(expires);
-                        Media media = AddGeneratedEvent(generator, null, track, spans[i][0], spans[i][1] - spans[i][0], name, rtfs[i], parameters, added);
+                        Media media = AddGeneratedEvent(generator, null, track, spans[i][0], spans[i][1] - spans[i][0], name, rtfs[i], cueParameters[i], added);
                         if (first == null) first = media;
                     }
                 }
@@ -2191,6 +2240,9 @@ namespace CutBridge.VegasConnector
                 { "track_index", track.Index }, { "created_track", existing == null }, { "added", added.Count }, { "events", events }
             };
             if (existing == null) receipt["note"] = "The subtitle track went to index 0: every other track index moved down by one.";
+            if (refitted > 0) receipt["refitted"] = refitted;   // cues whose lines were broken further to fit the frame's width
+            if (drawn != size) receipt["size_drawn"] = drawn;   // a portrait frame: the size counted against its width
+            if (moved > 0) receipt["moved"] = moved;   // cues whose Location y moved so that the block stays inside the frame
             try { receipt["parameters"] = ParametersInfo(first.Generator); }
             catch (Exception error) { receipt["parameters_error"] = error.Message; }
             return receipt;

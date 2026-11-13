@@ -809,8 +809,12 @@ class Bridge:
         return {"job_id": job_id, "state": "running", "bakes": len(plans), "frames": frames,
                 "next": "Poll cutbridge_job_status for the clips and their receipts. Do not start another graphics-card job meanwhile."}
 
-    def profile_job(self, work):
-        """cutbridge_profile background: true, as a job of this process; the arguments were checked before it exists."""
+    def profile_job(self, measure, store, seconds):
+        """cutbridge_profile background: true, as a job of this process; the arguments were checked before it exists.
+
+        measure() runs first; store(measured) writes the profile document and returns the result. It runs under the reply's lock
+        and its completed reply is stored before the lock is released: a failure a poller served first refuses it, so no
+        document appears after a served failure, and none without its completed reply."""
         self._profiles = {key: thread for key, thread in self._profiles.items() if thread.is_alive()}
         if self._profiles:
             raise ToolError("A profile is already being measured. Poll it before starting another.")
@@ -818,14 +822,19 @@ class Bridge:
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started = utc_now()
-        # Scene, loudness and beat passes of up to 1800, 1800 and 600 s, plus a minute.
         write_json(response, {"id": job_id, "state": "running", "kind": "profile", "owner_pid": os.getpid(), "started_utc": timestamp(started),
-                              "expires_utc": timestamp(started + timedelta(seconds=4260))}, replace=False)
+                              "expires_utc": timestamp(started + timedelta(seconds=seconds))}, replace=False)
 
         def run():
-            from .assets import finish_download
+            from .assets import _store, finish_download, unsettled
             try:
-                reply = {"id": job_id, "state": "completed", "kind": "profile", "result": work()}
+                measured = measure()
+                with unsettled(response):
+                    reply = {"id": job_id, "state": "completed", "kind": "profile", "result": store(measured)}
+                    try:
+                        _store(response, reply)
+                    except OSError:
+                        pass   # stored by finish_download below; the LOST text says to list the workspace if that fails too
             except Exception as error:
                 reply = {"id": job_id, "state": "failed", "kind": "profile",
                          "error": str(error) if isinstance(error, ToolError) else f"Profile failed ({type(error).__name__})."}

@@ -6,6 +6,7 @@ where its libplacebo filter cannot run (no Vulkan device, as on a build server).
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from cutbridge import fx, media
 from cutbridge.bridge import Bridge
 from cutbridge.schemas import ToolError, validate_tool
 
-from test_evidence import first_loud
+from test_evidence import delayed_sound, first_loud
 from test_media import FFMPEG, HAVE_MEDIA_TOOLS, SKIP_REASON, ffmpeg, white_source
 from test_profiles import shifted
 
@@ -442,6 +443,32 @@ class BakeTests(unittest.TestCase):
         self.assertIn("The source has an alpha channel (yuva420p); the clip has none.", receipt["warnings"])
         self.assertFalse(any("HDR" in warning for warning in receipt["warnings"]))
 
+    def test_a_reused_clip_carries_the_current_warnings_of_its_source(self):
+        # A receipt written before a warning existed: the reply on reuse adds it, without encoding or writing anything.
+        streams = self.META["streams"][0]
+        cases = ((self.META, {"color_transfer": "smpte2084", "color_primaries": "bt2020"}, "smpte2084"),
+                 (self.META, {"color_transfer": "arib-std-b67"}, "arib-std-b67"),
+                 ({**self.META, "streams": [{**streams, "pix_fmt": "yuva420p"}]}, {}, "alpha channel"),
+                 ({**self.META, "streams": [{**streams, "pix_fmt": "yuv420p10le"}]}, {}, "yuv420p10le"))
+        for start, (meta, colour, word) in enumerate(cases, 1):
+            with self.subTest(word=word), patch.object(media, "info", return_value=meta):
+                tools = self.tools(colour=colour, failing=("h264_nvenc",))   # the processor fallback: a warning of that run, kept
+                fresh = fx.bake(self.cache, self.home, self.item(start=float(start)), self.out)
+                current = [warning for warning in fresh["warnings"] if word in warning]
+                self.assertEqual(len(current), 1, fresh["warnings"])
+                clip, receipt = Path(fresh["output"]), Path(fresh["output"]).with_suffix(".json")
+                old = json.loads(receipt.read_text("utf-8"))
+                old["warnings"] = [warning for warning in old["warnings"] if word not in warning]
+                receipt.write_text(json.dumps(old), "utf-8")
+                before = (receipt.read_bytes(), clip.read_bytes(), clip.stat().st_mtime_ns)
+                again = fx.bake(self.cache, self.home, self.item(start=float(start)), self.out)
+                self.assertEqual((again["cache_hit"], again["warnings"]), (True, old["warnings"] + current))
+                self.assertTrue(any("Encoded on the processor" in warning for warning in again["warnings"]))
+                self.assertEqual((len(tools.encodes()), (receipt.read_bytes(), clip.read_bytes(), clip.stat().st_mtime_ns)), (2, before))
+        self.tools(colour={"color_range": "tv"})   # an opaque 8-bit SDR source gains nothing on reuse
+        fresh = fx.bake(self.cache, self.home, self.item(start=6.0), self.out)
+        self.assertEqual((fresh["warnings"], fx.bake(self.cache, self.home, self.item(start=6.0), self.out)["warnings"]), ([], []))
+
     def test_a_bake_writes_the_clip_and_its_receipt_and_the_same_request_reuses_them(self):
         tools = self.tools(colour={"color_range": "tv", "color_space": "bt709"})
         receipt = fx.bake(self.cache, self.home, self.item(), self.out)
@@ -719,6 +746,12 @@ class RenderTests(unittest.TestCase):
         # The picture 0.3 s after the sound: the clip's sound starts with its first frame (first loud kick at 0.45 s, see test_evidence).
         late = self.clip(shifted(self.base / "picture-late.mov", 0.3, 0), chain=[{"effect": "identity"}], frames=30, audio=True)
         self.assertAlmostEqual(first_loud(late["path"]), 0.45, delta=0.02)
+        # A sound that starts 0.8 s after the picture keeps its place: 0.8 s into a clip from 0, 0.3 s into one from 0.5 s.
+        delayed = delayed_sound(self.base / "delayed-sound.mov")
+        for start, expected in ((0, 0.8), (0.5, 0.3)):
+            with self.subTest(start=start):
+                moved = self.clip(delayed, start=start, chain=[{"effect": "identity"}], frames=60, audio=True)
+                self.assertAlmostEqual(first_loud(moved["path"], 0.05), expected, delta=0.02)
         silent = self.clip(self.grey, chain=[{"effect": "identity"}], frames=5, audio=True)
         self.assertEqual((silent["audio"], [stream["codec_type"] for stream in self.streams(silent["path"])]), (False, ["video"]))
         self.assertIn("no audio stream", " ".join(silent["warnings"]))
@@ -944,6 +977,38 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(self.pattern.read_bytes()).hexdigest(), digest)   # the source is never written
         _, again = self.bake(self.pattern, start=0.5, frames=12)
         self.assertEqual((again["result"]["bakes"][0]["cache_hit"], again["result"]["bakes"][0]["output"]), (True, clip["output"]))
+
+    def test_an_identity_bake_of_a_pq_tagged_source_measures_and_warns_on_reuse(self):
+        # The one finishing path (H.264, 8-bit 4:2:0), identity against a synthetic 8-bit source: measured 2026-11-12 with NVENC,
+        # PSNR y 54.0, u 34.5, v 32.0 dB and SSIM 0.989 (the chroma is resampled through RGB); thresholds 3 dB and 0.01 below.
+        # The tags are PQ but the pixels are 8-bit SDR test pictures: this measures the path, not HDR fidelity.
+        pq = self.base / "pq.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=2,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+               "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", str(pq))
+        tags = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                               "stream=color_transfer,color_primaries", "-of", "json", str(pq)], capture_output=True, check=True).stdout
+        self.assertEqual(json.loads(tags)["streams"][0], {"color_transfer": "smpte2084", "color_primaries": "bt2020"})   # the source really is tagged
+        _, reply = self.bake(pq, start=0.5, frames=30)
+        self.assertEqual(reply["state"], "completed", reply)
+        clip = reply["result"]["bakes"][0]
+        hdr = [warning for warning in clip["warnings"] if "smpte2084" in warning]
+        self.assertEqual(len(hdr), 1, clip["warnings"])
+        done = subprocess.run([FFMPEG, "-hide_banner", "-i", clip["output"], "-ss", f"{14.5 / 30:.6f}", "-i", str(pq), "-lavfi",
+                               "[1:v]trim=end_frame=30,setpts=PTS-STARTPTS,split[a][b];[0:v]split[c][d];[c][a]psnr;[d][b]ssim", "-f", "null", "-"],
+                              capture_output=True, text=True).stderr
+        psnr = {key: float(value) for key, value in re.findall(r"\b([yuv]):([\d.]+)", done.split("PSNR ", 1)[-1].splitlines()[0])}
+        self.assertTrue(psnr and psnr["y"] > 51 and psnr["u"] > 31.5 and psnr["v"] > 29, (psnr, done[-300:]))
+        self.assertGreater(float(done.split("All:")[1].split()[0]), 0.978, done[-300:])
+        # A receipt from before the HDR warning existed: the reused clip's reply carries it, and nothing is rewritten.
+        receipt = Path(clip["output"]).with_suffix(".json")
+        old = json.loads(receipt.read_text("utf-8"))
+        old["warnings"] = [warning for warning in old["warnings"] if warning not in hdr]
+        receipt.write_text(json.dumps(old), "utf-8")
+        before = (receipt.read_bytes(), Path(clip["output"]).read_bytes())
+        _, again = self.bake(pq, start=0.5, frames=30)
+        reused = again["result"]["bakes"][0]
+        self.assertEqual((reused["cache_hit"], reused["warnings"]), (True, old["warnings"] + hdr))
+        self.assertEqual((receipt.read_bytes(), Path(clip["output"]).read_bytes()), before)
 
     def test_a_file_that_does_not_start_at_0_shows_the_frame_asked(self):
         # Neighbouring frames of late.mkv differ by about 3 levels; the old seek (absolute start_time added) showed frame 75.

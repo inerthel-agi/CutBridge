@@ -40,6 +40,7 @@ STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png|mp4)")
 STALE_STAGING = 3600
 FILE_KINDS = ("image", "video")   # cached results published as a file beside their metadata
 CACHE_VERSION = 4  # bump when a stored result changes shape (3: images published complete, never written in place; 4: unexpected_black capped, with its total)
+FRAME_COUNT_SECONDS = 1800  # a decoded frame count is one decoding pass, like a scene detection
 MAX_LISTED_MEDIA = 2000
 MAX_LISTED_ENTRIES = 10000
 NAME_SURROGATE = 0x20000000  # reparse tag bit set for symlinks and junctions only
@@ -210,20 +211,23 @@ def info(path, cache):
 
 
 def video_frames(path, cache, video):
-    """(frames of the first video stream, "container" or "packets"): the container's own count, else the packets ffprobe
-    counts. Never estimated from a duration, which can be the sound's (measured: a 2 s picture in a 6 s Matroska file)."""
+    """(frames of the first video stream, "container" or "decoded"): the container's own count, else the frames ffprobe decodes.
+    Never estimated from a duration, which can be the sound's (measured: a 2 s picture in a 6 s Matroska file), nor counted as
+    packets, which are not all pictures (measured: VP8 alt-ref, 126 packets for 120 frames). Decoding costs about one scene
+    detection pass (5.8 s for a minute of 1080p60 with -threads 0, 67 s without), once per file version: cached."""
     if video.get("frames"):
         return video["frames"], "container"
 
     def build(_):
-        done = _run([_tool("ffprobe"), "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets",
-                     "-of", "csv=p=0", str(path)], 600)
+        done = _run([_tool("ffprobe"), "-v", "error", "-threads", "0", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                     "stream=nb_read_frames", "-of", "csv=p=0", str(path)], FRAME_COUNT_SECONDS)
         text = done.stdout.decode().strip().rstrip(",")
         return {"kind": "video_frames", "frames": int(text) if text.isdigit() else 0}
-    counted = _cached(cache, _key(path, "video_frames"), build)["frames"]
+    # count="decoded": a packet count cached by an earlier version is never read again.
+    counted = _cached(cache, _key(path, "video_frames", count="decoded"), build)["frames"]
     if not counted:
-        raise ToolError(f"The number of video frames of {Path(path).name} could not be read (the container holds none and ffprobe counted none).")
-    return counted, "packets"
+        raise ToolError(f"The number of video frames of {Path(path).name} could not be read (the container holds none and ffprobe decoded none).")
+    return counted, "decoded"
 
 
 def _need_video(meta):

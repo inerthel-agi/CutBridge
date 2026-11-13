@@ -39,10 +39,19 @@ def pixels(path):
 
 
 def first_loud(path, level=0.4):
-    """Seconds from a file's start to the first sample of its first audio stream above `level` of full scale."""
-    data = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
-                          check=True, capture_output=True, timeout=60).stdout
+    """Seconds from a file's start to the first sample of its first audio stream above `level` of full scale. first_pts=0 writes
+    the silence before a sound that starts late, so its delay is measured instead of skipped."""
+    data = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-map", "0:a:0", "-af", "aresample=8000:first_pts=0", "-ac", "1",
+                           "-f", "s16le", "-"], check=True, capture_output=True, timeout=60).stdout
     return next(index for index, value in enumerate(memoryview(data).cast("h")) if abs(value) > level * 32767) / 8000
+
+
+def delayed_sound(path, delay=0.8, picture=3, sound=2):
+    """`picture` s of grey at 30 fps and a `sound` s 440 Hz tone (amplitude 1/8, 48 kHz PCM) starting `delay` s after the picture."""
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=gray:s=160x90:r=30:d={picture}", "-itsoffset", str(delay),
+                    "-f", "lavfi", "-i", f"sine=f=440:r=48000:d={sound}", "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-c:a", "pcm_s16le",
+                    str(path)], check=True, capture_output=True, timeout=60)
+    return path
 
 
 @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg and ffprobe are not on PATH")
@@ -144,6 +153,31 @@ class EvidenceTests(unittest.TestCase):
         picture_late = shifted(self.root / "picture-late-sound.mov", 0.3, 0)
         clip = self.evidence(kind="clip", path=str(picture_late), start_frame=0, frames=30, width=160, audio=True)
         self.assertAlmostEqual(first_loud(clip["path"]), 0.45, delta=0.02)
+
+    def test_a_sound_that_starts_after_the_picture_keeps_its_delay(self):
+        # 20 ms: an AAC frame is 21.3 ms at 48 kHz, its priming undone by the MP4 edit list (measured within 1 ms).
+        late = delayed_sound(self.root / "delayed-sound.mov")
+        self.assertAlmostEqual(first_loud(late, 0.05), 0.8, delta=0.02)
+        for start, frames, expected in ((0, 60, 0.8), (15, 60, 0.3), (45, 30, 0.0)):
+            with self.subTest(start_frame=start):
+                clip = self.evidence(kind="clip", path=str(late), start_frame=start, frames=frames, width=160, audio=True)
+                self.assertEqual((clip["start_frame"], clip["frames"], clip["audio"]), (start, frames, True))
+                self.assertAlmostEqual(first_loud(clip["path"], 0.05), expected, delta=0.02)
+        # A sound in step with the picture gains no offset: kicks at 0.25 + 0.5 k s, so a clip from frame 30 (1 s) hears one at 0.25 s.
+        synced = make(self.root / "synced.mov", "30", [60, 120])
+        clip = self.evidence(kind="clip", path=str(synced), start_frame=30, frames=30, width=160, audio=True)
+        self.assertAlmostEqual(first_loud(clip["path"]), 0.25, delta=0.02)
+
+    def test_a_sound_that_starts_late_is_measured_and_drawn_from_its_first_full_window(self):
+        # 12 s of picture, 10 s of tone from 2 s: values end at 2.5, 3.0 ... 12.0 s (20 of them), none drawn before 2 s.
+        late = delayed_sound(self.root / "sound-at-2s.mov", 2, 12, 10)
+        loudness = self.bridge.call("cutbridge_profile", {"path": str(late)})["tracks"]["loudness"]
+        self.assertEqual((loudness["first_end_seconds"], len(loudness["momentary_lufs"])), (2.5, 20))
+        self.assertTrue(all(value > -70 for value in loudness["momentary_lufs"]), loudness)
+        width, _, data = pixels(self.evidence(kind="score", path=str(late))["path"])
+        bars = [data[155 * width + x] for x in range(width)]
+        self.assertTrue(all(level < 60 for level in bars[:round(2.0 / 12 * width)]))
+        self.assertTrue(all(80 <= level <= 110 for level in bars[round(2.6 / 12 * width):width - 2]))
 
     def test_score_draws_cuts_beats_loudness_and_thumbnails(self):
         score = self.evidence(kind="score", path=str(self.cuts))

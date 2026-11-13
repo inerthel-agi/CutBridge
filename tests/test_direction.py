@@ -145,6 +145,45 @@ class DirectionTests(unittest.TestCase):
         entry = read_json(self.folder / "journal" / f"{written['seq']:06d}.json")
         self.assertEqual((entry["kind"], entry["refs"], entry["revision"]), ("decision", [intention["id"], proposal["id"]], REV))
 
+    def test_verify_reports_what_can_be_checked_of_recipes_comparisons_and_budgets(self):
+        # Reports only: ok stays about integrity, nothing is refused or written, and no field is a verdict.
+        self.put("brief", mode="guided", budget={"sketches": 1, "directions": 2})
+        self.intention(fx={"tokens": {"accent": {"value": "#ff3b30", "by": "agent"}}})
+        clip = self.root / "edit" / "clip one.fx-0123456789ab.mp4"
+        clip.write_bytes(b"clip")
+        clip.with_suffix(".json").write_text(json.dumps({"key": "c" * 64, "chain": [{"effect": "impact_bloom"}]}), "utf-8")
+        done, failed = "d" * 32, "e" * 32
+        write_json(self.bridge.home / "responses" / f"{done}.json", {"id": done, "state": "completed", "result": {"revision": REV}})
+        write_json(self.bridge.home / "responses" / f"{failed}.json", {"id": failed, "state": "failed", "result": {}, "error": "x"})
+        binding = {"applies": ["accent", "speed"], "resolved": {"chain": [{"effect": "glow"}]},
+                   "applied": [{"bake_key": "c" * 64, "output": str(clip)}, {"bake_key": "f" * 64, "output": str(clip)},
+                               {"bake_key": "c" * 64, "output": str(self.clip)},
+                               {"event_id": "1", "job_id": done, "revision_after": REV}, {"event_id": "1", "job_id": failed, "revision_after": REV},
+                               {"event_id": "1", "job_id": "9" * 32, "revision_after": REV}]}
+        proposal = self.put("proposal", scope="direction", kind="alternative", starting_point="Red.", experimental={"binding": binding})
+        odd = self.put("proposal", scope="edit", kind="enrichment", starting_point="Odd.", experimental={"binding": ["not", "an", "object"]})
+        sketches = [self.put("sketch", proposal=proposal["id"], output=self.source(), kind="vegas_render", region=region)["id"]
+                    for region in ({"start": 0, "end": 5}, {"start": 0, "end": 6})]
+        self.put("evaluation", level="edit", evaluator={"blind": True},
+                 appraisals=[{"text": "The first reads better.", "by": "evaluator", "comparison": {"pair": sketches, "preference": sketches[0]}}])
+        before = self.files()
+        with patch("cutbridge.media.info", return_value={**info(), "streams": [{**info()["streams"][0], "width": 1920, "height": 1080}]}):
+            report = self.call("verify")
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(self.files(), before)
+        coherence = report["coherence"]
+        self.assertEqual([item["proposal"] for item in coherence["bindings"]], [proposal["id"], odd["id"]])
+        bound, unreadable = coherence["bindings"]
+        self.assertEqual(bound["unknown_tokens"], ["speed"])
+        self.assertEqual([item["status"] for item in bound["applied"]],
+                         ["verified", "key_mismatch", "not_checked", "verified", "mismatch", "unverifiable"])
+        self.assertEqual((bound["applied"][0].get("chain_differs"), unreadable["binding_unreadable"]), (True, True))
+        self.assertEqual(coherence["comparisons"], [{"pair": sketches, "same_region": False, "same_shape": True}])
+        self.assertEqual(coherence["budget"], {"directions": {"declared": 2, "recorded": 1}, "sketches": {"declared": 1, "recorded": 2}})
+        from test_profiles import VERDICT
+        import re
+        self.assertEqual(set(re.findall(r"[a-z]+", json.dumps(coherence).lower())) & VERDICT, set())
+
     def test_workspace_stays_inside_the_output_root(self):
         allowed = self.root / "allowed"
         outside = self.root / "outside"

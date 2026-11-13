@@ -1,5 +1,138 @@
 # Verification record
 
+## A black outline on subtitles, 2026-11-13 (connector 9587f3bc, VEGAS Pro 23)
+
+White subtitles over a white Solid Color, ink measured through FFmpeg (dark pixels, luma under 64, and the median length of
+dark runs along rows), no image opened. `OutlineWidth` with a black `OutlineColor`, Arial 16 at 1920x1080: 1 drew a grey
+trace (darkest pixel 62), 2 a 1 px edge (615 dark pixels), 4 about 1 px (2301), 8 about 3 px (5723), 16 about 8 px (12146,
+starting to fill the letters' inside). 8 was kept for every style. With it, as the server now sends it (passed as
+`parameters` here: the running MCP server was older than the sources): `clean` about 3 px, `bold` 5 px, `minimal` 3 px in
+landscape; `clean` 3 px and `bold` 5 px in 1080x1920, the text still inside the frame (x 104 to 975 and 116 to 964).
+Over black the outline cannot be seen and changes nothing. Not looked at by eye. Cleanup: test events deleted (revision
+e12757ec32eed2f8), project back to 1920x1080, not saved.
+
+## Tall subtitle blocks moved inside the frame, 2026-11-13 (connector 9587f3bc, VEGAS Pro 23)
+
+The connector built from the current sources (`build_sha256` 9587f3bc…, the same as `bin/CutBridge.Vegas.dll`), installed
+by the user; VEGAS started with `scripts/Start-Vegas.ps1`. New empty unsaved project, black Solid Color; ink boxes
+measured through FFmpeg, no image opened.
+
+- Portrait 1080x1920, style `bold`, the 70-character cue: `size_drawn` 13.5, `refitted` 1, `moved` 1, 7 lines. At
+  `bottom` its `Location` y went from 0.15 to 0.342 and the ink ran from y 768 to 1780 (140 px above the bottom edge);
+  at `top`, 0.85 to 0.658, ink from y 162 to 1175. Both inside the frame. Passed. The estimate is generous: 1238 px
+  estimated, 1013 px of ink.
+- Portrait, style `clean`: no `moved`; the short cue (x 359 to 721, y 1599 to 1663) and the 4-line cue (x 108 to 971,
+  y 1452 to 1828) drew exactly as in the previous check. Unchanged, as intended.
+- Landscape 1920x1080, style `bold` (Arial Black 24): the same cue was `refitted` (4 lines) and `moved` (y 0.347): with
+  42 characters per line it would have been wider than the frame. Not measured on a snapshot (the project was switched
+  to portrait before the snapshot).
+
+Cleanup: the 6 test events deleted (revision e12757ec32eed2f8, 0 events), project set back to 1920x1080, not saved.
+
+## Portrait subtitles and chip state after the fixes, 2026-11-13 (connector 186d092c, VEGAS Pro 23)
+
+The connector built from the sources of 2026-11-12 (`build_sha256` 186d092c…, the same as `bin/CutBridge.Vegas.dll`),
+installed by the user. Empty unsaved project, black Solid Color background; ink boxes measured through FFmpeg, no image
+opened (`media_transfer` none).
+
+- Landscape 1920x1080, style `clean`: no `refitted` or `size_drawn` in the receipt; ink boxes identical to the day before
+  (short cue x 779 to 1141, y 885 to 949; long cue x 264 to 1656, y 837 to 1016). Unchanged, as intended.
+- Portrait 1080x1920, style `clean`: `size_drawn` 9, `refitted` 1. Short cue x 359 to 721 (the landscape width in pixels);
+  the 70-character cue on 4 lines, x 108 to 971, y 1452 to 1828 at `bottom` and 108 to 484 at `top`: inside the frame.
+  Passed.
+- Portrait, style `bold` (Arial Black, `size_drawn` 13.5): 7 lines inside the width (x 123 to 957) but from y 1137 to the
+  frame's last line (1919): the bottom line ran past the edge. **Failed**; fixed afterwards in the sources (the block's
+  Location y moves just enough to stay 2 % inside the frame, receipt `moved`), built, simulated suites pass (301 rule
+  checks); not installed nor checked in VEGAS yet.
+- Checked state, read through MSAA: `Keep media open`, `GPU` and `Off` now report `checked` (0x10) and the others do not,
+  matching `cutbridge_status` (`keep_media_open` true, `encoder_preference` gpu, `interpolation` off). Passed. Narrator's
+  announcement was not listened to.
+
+Cleanup: the 7 test events deleted (revision e12757ec32eed2f8, 0 events), project set back to 1920x1080, not saved.
+
+## Subtitles, generators and the panel's accessibility in VEGAS, 2026-11-12 (connector f1eae2e0, VEGAS Pro 23)
+
+Run in VEGAS itself through the MCP server, on the empty unsaved project left by the lots F and G check (1920x1080,
+29.97 fps), with Solid Color backgrounds made for the purpose. Snapshots were measured as numbers (pixel bounding
+boxes through FFmpeg), none opened (`media_transfer` none). The MCP server process ran the code before the R1 to R5
+fixes (`restart_needed` true); none of those fixes touches subtitles or generators.
+
+Passed:
+
+- Subtitle positions: `Location` y counts from the bottom. Short cue (style `clean`, Arial 16) over black, centre of its
+  ink box at 0.849, 0.499 and 0.149 of the height from the top for `bottom`, `center` and `top` in 1920x1080, the same
+  in 1080x1920. The 70-character cue wrapped to two centred lines (box x 264 to 1656 in 1920x1080).
+- Contrast over black: text luma 255 on 0.
+- `vegas_set_effect generator:true preset: "Red"` on a Solid Color: `Color` read back `[1,0,0,1]`. An unknown preset on
+  a title was refused ("Generator 'Titles & Text' has no preset …"), revision unchanged.
+- Shared media: after splitting a Solid Color, a change without `include_shared` was refused with both event IDs,
+  revision unchanged; with it, `shared_events: 2` and both read `[0,0,1,1]`.
+- `set_effect generator:true text` on a subtitle title: RTF kept Arial and `\fs32`, the new text written.
+
+Failed or found:
+
+- **Unreadable over a light picture**: style `clean` (and the other styles) set white text with no outline and no shadow
+  (`OutlineWidth 0`, `ShadowEnable false` read back), so over a white background every snapshot was uniform white.
+  `OutlineWidth 1` with a black `OutlineColor` drew only a thin grey edge (darkest pixel 62, one pixel under 64 in the
+  text box). Not changed then: the styles' look is the user's choice. The user then asked for a black outline: added
+  2026-11-13 (section above).
+- **Portrait overflow**: in 1080x1920 the same 70-character cue at the default `max_line_chars` 42 has ink from x 0 to
+  1079, so both lines are cut at the frame's edges (size follows the frame height). Fixed in the sources afterwards
+  (`Actions.AddSubtitles`, `OutputRules.FitLines`): the size counts against the frame's short side and lines wider than
+  90 % of the frame are broken further; GDI predicts 4 lines within 972 px for that cue at 1080x1920 and no change at
+  1920x1080. Built, simulated suites pass (297 rule checks); not installed nor checked in VEGAS yet.
+- **Checked state not exposed** (`vegas/BridgeWindow.cs`, `Chip`): read through MSAA (`oleacc`
+  `AccessibleObjectFromWindow` on each control window), every chip has its name and role 44 (check button), but its
+  state is only `focusable` (0x100000), never `checked` (0x10), including `GPU` and `Off`, which were selected
+  (`encoder_preference` gpu, `interpolation` off). Read only, nothing clicked. Fixed in the sources: `Chip.Checked`
+  notifies a state change and its accessible object adds `Checked`; built, simulated suites pass; **not installed nor
+  checked in VEGAS yet** (needs VEGAS closed, `Install-Vegas.ps1`, a restart). The .NET managed UI Automation client
+  showed every control as an unnamed pane: it does not show what screen readers read here.
+- The preset name VEGAS reports does not describe the generator (seen again): after preset "Red" it reported "Green".
+- A snapshot whose title had a thin outline over white was reported `uniform: true` though it held a drawn title.
+
+Not run: a title typed in VEGAS by the user, keyframed generator parameters, Narrator, Windows high contrast, a baked
+clip opened in VEGAS, and the render of an edited title: the 2 s render (1080x1920, NVENC template) waited in the panel
+and was not approved; its job failed with `approval: timed_out` after 30 minutes, nothing rendered, not resubmitted.
+Cleanup: the 22 test events were deleted with `vegas_delete_event` (revision e12757ec32eed2f8, 0 events), the project
+set back to 1920x1080; the two tracks CutBridge created stay, empty, and the project was not saved.
+
+## Review defects R1 to R5, 2026-11-12 (Python with the real FFmpeg 8.1 on synthetic files; not in VEGAS)
+
+Each defect was first reproduced by a failing test, then fixed. 445 Python tests pass (433 before, none skipped on this
+machine); `scripts/check-publication.py`: 0 findings; `git diff --check` clean; tool list unchanged at 60 tools,
+63596 bytes. No connector code changed, so `Test-Vegas.ps1` and `Build-Vegas.ps1` were not run.
+
+- R1, frame count: a VP8 WebM with hidden alt-ref frames (libvpx, two passes) has 126 packets for 120 decoded frames;
+  profiles said 126, evidence accepted frames past 119, interpolation failed ("Extracted 120 frames for a block of 126").
+  Now `ffprobe -threads 0 -count_frames` when the container holds no count: 120, `frames_source: decoded`, and the
+  interpolation doubles it to 240. Cost on a minute of 1080p60 H.264 in Matroska: 0.46 s for the packet count, 67 s for
+  `-count_frames` alone, 5.8 s with `-threads 0` (a scene-detection pass: 5.7 s). A packet count cached before is
+  not read (new key); its file stays until pruning. A 2 s picture with 6 s of sound: still 60. An MP4 runs no count.
+- R2, sound delay: a MOV whose tone starts 0.8 s after the picture gave clips whose sound started at 0.0003 s. Now
+  0.80 s from frame 0 and 0.30 s from frame 15 (evidence) and from 0.5 s (effects preview); a sound in step is
+  unchanged (a kick 0.25 s into a clip from 1 s). The measuring helper now writes the silence before a late sound
+  (`aresample=first_pts=0`); measured within 1 ms, tests allow 20 ms (an AAC frame).
+- R3 and R3b, loudness: a tone starting at 2 s gave an empty series; ebur128 logs from 2.1 s, and its first windows
+  of a late sound read -120.7 LUFS until 400 ms of sound are in (they were stored as -70, a silence). The series now
+  starts at the first full window: `first_end_seconds` 2.5, 20 values, no score bar before 2 s. A sound 0.2 s late now
+  starts at 1.0 s instead of 0.5 s (changed on purpose). Synchronous sound, a late picture, a gap and NaN unchanged.
+- R4, background profile: with the measurement held, a poll past the deadline (this process after its grace, another
+  process at the deadline; clocks moved, no waiting) served `failed`, then the owner wrote a profile document. Now the
+  document and the completed reply are written under the reply's lock: after a served failure, no document, no journal
+  entry, `verify` ok. The deadline is the sum of the passes run: 4260 s for a file with sound and a frame count,
+  6060 s when the frames must be decoded.
+- R5, bake warnings: a receipt without its HDR warning (simulating one from before that warning) was reused without it.
+  The reply now adds the current source warnings (PQ, HLG, alpha, pixel format), keeps the earlier ones (processor
+  encoder), and neither the receipt nor the clip is rewritten. Stubbed tests, and one with the real FFmpeg on a source
+  whose PQ tags were checked by ffprobe first.
+- M1: `verify` reports `coherence` (unknown token names, bake and VEGAS entries confirmed or not by their receipt or
+  job reply, compared sketches' region and shape, budget counts). Simulated workspace only.
+- M2: an identity bake of a 320x180 `testsrc2` (8-bit, PQ-tagged and untagged) measured PSNR y 54.0, u 34.5, v 32.0 dB
+  and SSIM 0.989 with NVENC; the test keeps 3 dB and 0.01 below. This is not HDR fidelity.
+- Not checked: VEGAS (the new section of `docs/live-checks.md` lists subtitles, generators, accessibility and a baked
+  clip), the real RIFE, HDR pictures by eye.
+
 ## Lots F and G in VEGAS, live check 2026-11-12 (connector 0f9f3daa, VEGAS Pro 23)
 
 Run in VEGAS itself through the MCP server, on an empty unsaved project (1920x1080, 29.97 fps), with test events made

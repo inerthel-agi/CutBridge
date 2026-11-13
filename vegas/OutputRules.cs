@@ -391,6 +391,36 @@ namespace CutBridge.VegasConnector
         // The Text parameter of VEGAS's Titles & Text generator is RTF: plain text was stored but rendered nothing (probe
         // 2026-10-21; the RTF title rendered). Backslash and braces are escaped, characters beyond ASCII become \uN? (RTF's
         // signed 16-bit form, with ? as the fallback), line breaks become \par. Size is in points (RTF \fs counts half-points).
+        // Breaks each line further, at spaces, until none measures more than maxWidth: a portrait frame holds fewer characters
+        // than the server's max_line_chars at the same size (measured in VEGAS 23: a 39-character line ran past both edges of a
+        // 1080x1920 frame). Lines that fit and the breaks already there are kept; a single word wider than maxWidth stays whole.
+        internal static string FitLines(string text, Func<string, double> width, double maxWidth)
+        {
+            List<string> lines = new List<string>();
+            foreach (string line in (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+            {
+                if (width(line) <= maxWidth) { lines.Add(line); continue; }
+                string current = "";
+                foreach (string word in line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string longer = current.Length == 0 ? word : current + " " + word;
+                    if (current.Length > 0 && width(longer) > maxWidth) { lines.Add(current); current = word; }
+                    else current = longer;
+                }
+                lines.Add(current);
+            }
+            return String.Join("\n", lines.ToArray());
+        }
+
+        // A block centred at y (a frame fraction, counted from the bottom like Location) whose half height is `half`, moved just
+        // enough to stay `margin` inside the frame; centred when it is taller than the frame (measured in VEGAS 23: a 7-line
+        // portrait subtitle centred at 0.15 ran past the bottom edge).
+        internal static double KeepInside(double y, double half, double margin)
+        {
+            if (2 * (half + margin) >= 1) return 0.5;
+            return Math.Max(half + margin, Math.Min(1 - half - margin, y));
+        }
+
         internal static string TitleRtf(string text, string font, double sizePoints)
         {
             StringBuilder body = new StringBuilder();

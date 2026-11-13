@@ -226,14 +226,19 @@ taste is the user's: ask before planning, unless the brief already says it.
 
 Subtitle details: styles set the font, the size (Titles & Text points: 24 is
 about 9% of the frame height) and `TextColor`; `position` sets `Location`.
-`max_line_chars` (default 42) wraps long cues; `words_per_cue` splits each cue
+`max_line_chars` (default 42) wraps long cues, and the connector breaks a line
+further when it would not fit the frame's width (portrait frames draw the size
+against their width: `size_drawn`, `refitted` in the receipt; a block too tall for its
+place moves inside the frame: `moved`); `words_per_cue` splits each cue
 into short groups timed by their length. Cues that overlap the next one are
 shortened (the receipt's `warnings` counts them). By default the cues go on a
 new video track at the top, so every other track index moves down by one:
 read `vegas_get_project` again before targeting tracks by index. Ctrl+Z in
-VEGAS, or `vegas_undo_last`, removes the whole batch. Add an outline or a
-shadow through `parameters`, with the names read from the receipt's
-`parameters` (the Titles & Text names were not recorded yet).
+VEGAS, or `vegas_undo_last`, removes the whole batch. Every style draws a
+black outline (`OutlineWidth` 8, `OutlineColor` black: about 3 px around Arial
+16 at 1080p, 5 px around the bold style), so text stays readable over light
+pictures; pass your own `OutlineWidth` (0 for none), `OutlineColor` or
+`ShadowEnable` in `parameters`, which are applied after the style's.
 
 What stays human: choosing the best take, the humour and the story. Propose a
 cut list and let the user correct it before building the timeline.

@@ -402,8 +402,10 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   its media is generated: `{plugin, preset, ofx, parameters, shared_by}`, where
   `shared_by` lists the `event_id` of every event with a take on that media.
   Audio plug-ins give `ofx: false` and `parameters: []`. A locked event can be
-  read. No undo block, nothing written. Simulated only so far (built, not run in
-  VEGAS).
+  read. No undo block, nothing written. Checked in VEGAS 23 on 2026-11-12
+  (connector 0f9f3daa, [verification.md](verification.md)): a title, a solid
+  colour, a still with keyframes and audio tracks. Not checked: a title typed
+  in VEGAS (RTF not written by CutBridge).
 - Audio effects: `add_effect`, `set_effect`, `remove_effect` and `list_effects kind=audio` accept audio events and audio
   tracks (`track_index` alone). Audio plug-ins are DirectX/VST, not OFX (probe 2026-10-22: 51 installed; Track
   Compressor on a track and on an event took a preset, read it back as the current preset, bypassed and was removed), so
@@ -502,8 +504,13 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   server shortens overlaps first. A failure removes the events added and the track created. Refused while "Close
   media files when not the active application" is on, like `add_generated`. The receipt gives `track_index`,
   `created_track`, `added`, each event's `event_id`, `start` and `duration`, and the first title's parameters read
-  back. Not yet checked in VEGAS: the track position (index 0), and which way the `Location` y axis goes (the
-  styles put `bottom` at y 0.15).
+  back. The size counts against the frame's short side (unchanged in landscape; on a portrait frame the title is drawn
+  at `size` x width / height, the pixel size of a landscape frame that wide, given as `size_drawn`), and a line wider
+  than 90 % of the frame (measured with GDI, calibrated on VEGAS 23) is broken further at spaces (`refitted` counts
+  those cues); the server's breaks are kept. A block whose estimated height would take it past the frame's top or
+  bottom edge has its `Location` y moved just enough to stay 2 % inside (`moved` counts those cues). Checked in VEGAS 23 on 2026-11-12: index 0, and `Location` y counts
+  from the bottom (`bottom` at y 0.15 drew at 0.85 of the height from the top). The size and refitting rules were
+  checked in VEGAS on 2026-11-13 (connectors 186d092c, then 9587f3bc for the move of tall blocks).
 - `generate_proxies`: `{paths}`, video files already in the project. `Media.GenerateVideoProxy` returned in 19 ms and
   VEGAS wrote `<file>.sfvp0` next to the source in the background (3.9 MB for a 0.5 s 4K clip). Renders use the originals.
   It is a write (the files appear next to the sources) but not a timeline change.
@@ -554,8 +561,12 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   `event_id`s unless `include_shared: true`. The event's length, fades, effects,
   pan/crop and the parameters not named are not touched. The receipt is the
   event's, plus `generator`, `parameters`, `shared_by` and `shared_events`. A
-  failure keeps what was already set, as above. Simulated only so far (built,
-  not run in VEGAS).
+  failure keeps what was already set, as above. Checked in VEGAS 23 on
+  2026-11-12 (connector 0f9f3daa, then f1eae2e0 for the solid-colour refusal;
+  [verification.md](verification.md)): text, font and size, parameters, a solid
+  colour, refusals and shared media. Not checked: a `preset` on a generator, a
+  title typed in VEGAS, keyframed generator parameters, a render of an edited
+  title.
 - `set_transition`: `{event_id|indices, side: in|out, plugin, preset?,
   duration}`. Sets that fade's length and attaches the transition. Between two
   shots the events must overlap by `duration` (lengthen the outgoing one with

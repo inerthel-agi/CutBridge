@@ -685,7 +685,28 @@ namespace CutBridge.VegasConnector
 
         private sealed class Chip : Surface
         {
-            internal bool Checked;
+            private bool isChecked;
+            // Screen readers read the state from the accessible object: a CheckButton role alone left every chip unchecked for
+            // them (measured through MSAA on 2026-11-12: GPU and Off were selected, their state lacked Checked).
+            internal bool Checked
+            {
+                get { return isChecked; }
+                set
+                {
+                    if (isChecked == value) return;
+                    isChecked = value; Invalidate();
+                    if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.StateChange, -1);
+                }
+            }
+            protected override AccessibleObject CreateAccessibilityInstance() { return new ChipAccessible(this); }
+            private sealed class ChipAccessible : ControlAccessibleObject
+            {
+                internal ChipAccessible(Chip owner) : base(owner) { }
+                public override AccessibleStates State
+                {
+                    get { return ((Chip)Owner).Checked ? base.State | AccessibleStates.Checked : base.State; }
+                }
+            }
             internal bool Warn;     // caption in orange: something needs the user's attention
             internal event EventHandler Toggled;
             private readonly string caption; private readonly bool showState; private bool hover;
@@ -704,7 +725,7 @@ namespace CutBridge.VegasConnector
             }
             protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
             protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
-            protected override void OnClick(EventArgs e) { Checked = !Checked; Invalidate(); if (Toggled != null) Toggled(this, EventArgs.Empty); base.OnClick(e); }
+            protected override void OnClick(EventArgs e) { Checked = !Checked; if (Toggled != null) Toggled(this, EventArgs.Empty); base.OnClick(e); }
             protected override void Render(PaintEventArgs e)
             {
                 Graphics g = e.Graphics; g.Clear(Bg); g.SmoothingMode = SmoothingMode.AntiAlias;

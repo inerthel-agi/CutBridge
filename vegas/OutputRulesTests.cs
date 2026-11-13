@@ -359,6 +359,16 @@ namespace CutBridge.VegasConnector
             Assert(!OutputRules.TitleStyle("FRAG 03", out font, out size) && !OutputRules.TitleStyle(null, out font, out size), "plain text or nothing is not a title style");
 
             List<double[]> cues = new List<double[]> { new double[] { 0, 1 }, new double[] { 1, 2.5 } }, free = new List<double[]>();
+            Func<string, double> chars = delegate(string s) { return s.Length; };
+            Equal("A long subtitle line that runs to about", OutputRules.FitLines("A long subtitle line that runs to about", chars, 42), "a line that fits is kept");
+            Equal("A long subtitle\nline that runs to\nabout\nseventy characters", OutputRules.FitLines("A long subtitle line that runs to about\nseventy characters", chars, 18),
+                  "only lines that do not fit are broken further, at spaces, keeping the breaks already there");
+            Equal("extraordinarily\nlong", OutputRules.FitLines("extraordinarily long", chars, 6), "a word wider than the frame stays whole");
+            Equal("", OutputRules.FitLines("", chars, 10), "nothing stays nothing");
+            Assert(OutputRules.KeepInside(0.15, 0.09, 0.02) == 0.15, "a block that fits keeps its place");
+            Assert(Math.Abs(OutputRules.KeepInside(0.15, 0.32, 0.02) - 0.34) < 1e-9, "a tall block near the bottom moves up just enough");
+            Assert(Math.Abs(OutputRules.KeepInside(0.85, 0.32, 0.02) - 0.66) < 1e-9, "a tall block near the top moves down just enough");
+            Assert(OutputRules.KeepInside(0.15, 0.6, 0.02) == 0.5, "a block taller than the frame is centred");
             Assert(OutputRules.SubtitleConflict(cues, free) == null, "touching cues on an empty track pass");
             Assert(OutputRules.SubtitleConflict(new List<double[]> { new double[] { 0, 1.2 }, new double[] { 1, 2 } }, free).StartsWith("Cue 1"), "overlapping cues are refused");
             Assert(OutputRules.SubtitleConflict(cues, new List<double[]> { new double[] { 2, 4 } }).Contains("already on that track"), "a clip under a cue is refused");
