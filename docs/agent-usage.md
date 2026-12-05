@@ -294,18 +294,20 @@ CutBridge lists files and probes media metadata. It also measures media with
 FFmpeg, as plain tools that do not use the VEGAS queue:
 
 - `cutbridge_media_info`: ffprobe metadata (duration, streams, real frame rate,
-  `variable_rate`). Use it instead of trusting a filename.
+  `variable_rate`, stream `tags` such as `title`/`name`/`handler_name`/`language`,
+  and active `disposition` flags). Use it instead of trusting a filename.
 - `cutbridge_extract_frame {path,time,width?,format?}`: one still. Returns its
   path, the observed frame time and, when the image is 1 MiB or smaller and the
   user's `media_transfer` setting is not `none`, an image block (the same holds
   for `cutbridge_contact_sheet` and `cutbridge_fx_preview`). Frames are temporary cache files: copy one before using it as a
   clip. The tool itself looks at nothing.
-- `cutbridge_contact_sheet {path,start?,end?,count?,columns?,tile_width?}`: up
+- `cutbridge_contact_sheet {path,start?,end?,count?,columns?,tile_width?,output?}`: up
   to 36 evenly spaced frames in one JPEG with burned timecodes, plus the
   observed `times` in reading order. Each tile is one seek, so long files are
   fast. Unused cells are grey; across a gap in the file tile times repeat and
-  `repeated_tiles` says so. Start with a coarse sheet of the whole file, then a
-  finer one on the range that matters.
+  `repeated_tiles` says so. Pass `output` (a new `.jpg`/`.jpeg` path whose
+  parent exists) to save a copy outside the pruned cache. Start with a coarse
+  sheet of the whole file, then a finer one on the range that matters.
 - `cutbridge_audio_levels {path,start?,end?,window?,audio_stream?,series?}`: the
   eight loudest windows, `rms_db_min`/`rms_db_max` and `silent_windows` (the
   window is chosen automatically and returned); `series: true` adds every window
@@ -385,16 +387,19 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   `duration`, `source.start` and `cache_hit`; it usually arrives in the call,
   otherwise poll `cutbridge_job_status`. The same request reuses its clip. A
   failure keeps the clips already written (`result.bakes`) and is not retried.
-  Use a folder next to the montage for `output_dir`, never the media cache. The
-  source is never written. Place a baked clip (checked in VEGAS 2026-11-10) with
+  Use a folder next to the montage for `output_dir`, never the media cache or a
+  folder inside it. The source is never written. Place a baked clip (checked in
+  VEGAS 2026-11-10) with
   `vegas_add_clips` on the video track above the source
   event, at the same timeline start and `duration`, with `include_audio: false`,
   leaving the source event and its sound in place.
-- `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?}`:
+- `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?,output?}`:
   one JPEG of chosen frames, from one or several files, each in a 16:9 cell
   (grey bars keep its shape) with its label (default: number, file, time). Use it
   for an audit board: the planned moment of each shot next to the render's, or a
   kill banner crop across clips. Labels are drawn as written, nothing interpreted.
+  Pass `output` (a new `.jpg`/`.jpeg` path whose parent exists) to save a copy
+  outside the pruned cache.
 - `cutbridge_detect {path,kind: scenes|silence,start?,end?,threshold?,min_duration?}`:
   `scenes` lists scene changes (FFmpeg `scdet`; `threshold` 0-100, default 10;
   fast motion and flashes score too) and `short_shots`, shots of one or two
@@ -427,7 +432,8 @@ set), by file path, size, modification time and parameters (`cached: true` on
 a hit; 512 MiB cap, least recently used removed first; only CutBridge's own
 files are deleted). Calls run synchronously and block this MCP session until
 FFmpeg returns: normally a second or a few, but `cutbridge_check_render` decodes
-the whole file and can take minutes. FFmpeg and FFprobe must be on PATH.
+the whole file and can take minutes (pass `background: true` for long renders
+and poll `cutbridge_job_status`). FFmpeg and FFprobe must be on PATH.
 
 These are samples and measurements, not understanding. CutBridge does not
 recognize highlights or emotions, or listen to music; its transcripts are

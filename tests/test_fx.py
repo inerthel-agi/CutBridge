@@ -575,11 +575,15 @@ class BakeTests(unittest.TestCase):
         with patch.object(fx.shutil, "disk_usage", return_value=SimpleNamespace(free=1000)), self.assertRaisesRegex(ToolError, "Not enough free space"):
             fx.plan_bake(self.cache, self.home, self.item(), self.out)
         self.cache.mkdir()
+        cache_child = self.bridge.media_cache() / "clips"
+        cache_child.mkdir()
         with self.assertRaisesRegex(ToolError, "media cache"):
             self.bridge.call("cutbridge_fx_bake", {"output_dir": str(self.bridge.media_cache()), "bakes": [self.item()]})
+        with self.assertRaisesRegex(ToolError, "media cache"):
+            self.bridge.call("cutbridge_fx_bake", {"output_dir": str(cache_child), "bakes": [self.item()]})
         with self.assertRaisesRegex(ToolError, "no level"):   # the second bake is wrong: the first is not started either
             self.bridge.call("cutbridge_fx_bake", {"output_dir": str(self.out), "bakes": [self.item(), self.item(chain=[{"effect": "dim", "level": "none"}])]})
-        self.assertEqual((tools.commands, list(self.out.iterdir()), list(self.cache.iterdir()), self.bridge._bakes), ([], [], [], {}))
+        self.assertEqual((tools.commands, list(self.out.iterdir()), list(cache_child.iterdir()), self.bridge._bakes), ([], [], [], {}))
 
     def test_tool_arguments(self):
         valid = {"output_dir": str(self.out), "bakes": [self.item(frames=4.0, chain=[{"effect": "dim", "anchor_frame": 2.0}])]}

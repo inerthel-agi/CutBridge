@@ -95,12 +95,47 @@ class DirectionTests(unittest.TestCase):
         cache = self.bridge.media_cache()
         cache.mkdir(parents=True)
         for value, pattern in (("relative\\folder", "absolute"), ("\\\\server\\share\\edit", "UNC"),
-                               (str(self.root / "missing"), "does not exist"), (str(cache), "media cache"),
+                               (str(self.root / "missing" / "direction"), "does not exist"), (str(cache), "media cache"),
+                               (str(cache / "new-direction"), "media cache"),
                                (str(SERVER_ROOT / "tests"), "CutBridge folder")):
             with self.subTest(value=value), self.assertRaisesRegex(ToolError, pattern):
                 self.bridge.call("cutbridge_direction", {"action": "init", "workspace": value})
+        with self.assertRaisesRegex(ToolError, "does not exist"):
+            self.bridge.call("cutbridge_direction", {"action": "list", "workspace": str(self.root / "missing")})
+        self.assertFalse((cache / "new-direction").exists())
         self.assertFalse((SERVER_ROOT / "tests" / "journal").exists())
         self.assertFalse((SERVER_ROOT / "tests" / direction.LOCK).exists())
+
+    def test_init_creates_a_missing_workspace_folder_when_its_parent_exists(self):
+        fresh = self.root / "edit" / "fresh-direction"
+        self.assertFalse(fresh.exists())
+        reply = self.call("init", folder=fresh)
+        self.assertEqual(reply["seq"], 1)
+        self.assertTrue((fresh / "journal" / "000001.json").is_file())
+        self.assertTrue((fresh / "documents").is_dir())
+        with self.assertRaisesRegex(ToolError, "not a directory"):
+            self.call("init", folder=self.clip)
+        allowed, outside = self.root / "out-root", self.root / "outside-root"
+        allowed.mkdir()
+        outside.mkdir()
+        os.environ["CUTBRIDGE_OUTPUT_ROOT"] = str(allowed)
+        inside_new = allowed / "new-ws"
+        self.assertEqual(self.call("init", folder=inside_new)["seq"], 1)
+        outside_new = outside / "new-ws"
+        with self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+            self.call("init", folder=outside_new)
+        self.assertFalse(outside_new.exists())
+        link = allowed / "link-out"
+        try:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+            else:
+                os.symlink(outside, link)
+        except (OSError, subprocess.CalledProcessError):
+            return
+        with self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+            self.call("init", folder=link / "escaped-ws")
+        self.assertFalse((outside / "escaped-ws").exists())
 
     def test_schema_action_describes_each_type_without_opening_the_workspace(self):
         examples = {"brief": {"mode": "guided", "budget": {"sketches": 2}},

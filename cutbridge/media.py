@@ -24,7 +24,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .bridge import publish_new, write_json
-from .schemas import ToolError, within_output_root
+from .schemas import ToolError, output_path, within_output_root
 
 CACHE_LIMIT = 512 * 1024 * 1024
 MAX_WINDOWS = 1000
@@ -181,6 +181,19 @@ def _width(width):
     return f"scale={width}:'round({width}/dar/2)*2',setsar=1"
 
 
+STREAM_TAGS = ("title", "name", "handler_name", "language")
+
+
+def _stream_tags(raw):
+    tags = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            lowered = str(key).lower()
+            if lowered in STREAM_TAGS and isinstance(value, str) and value and lowered not in tags:
+                tags[lowered] = value[:256]
+    return tags
+
+
 def info(path, cache):
     def build(_):
         ffprobe = _tool("ffprobe")
@@ -188,9 +201,12 @@ def info(path, cache):
         version = _run([ffprobe, "-version"], 15).stdout.decode().splitlines()[0]
         streams = []
         for item in raw.get("streams", []):
+            raw_disp = item.get("disposition")
+            disposition = [str(key) for key, value in raw_disp.items() if value] if isinstance(raw_disp, dict) else []
             stream = {"index": item["index"], "type": item.get("codec_type"), "codec": item.get("codec_name"),
                       "start_time": float(item["start_time"]) if "start_time" in item else None,
-                      "duration": float(item["duration"]) if "duration" in item else None}
+                      "duration": float(item["duration"]) if "duration" in item else None,
+                      "tags": _stream_tags(item.get("tags")), "disposition": disposition}
             if stream["type"] == "video":
                 average, nominal = _rate(item.get("avg_frame_rate")), _rate(item.get("r_frame_rate"))
                 stream.update(width=item.get("width"), height=item.get("height"), pix_fmt=item.get("pix_fmt"),
@@ -207,7 +223,7 @@ def info(path, cache):
                 "duration": float(form["duration"]) if "duration" in form else None,
                 "bytes": int(form["size"]) if "size" in form else None,
                 "bit_rate": int(form["bit_rate"]) if "bit_rate" in form else None, "streams": streams}
-    return _cached(cache, _key(path, "info", shape=2), build)   # shape=2: sar and dar
+    return _cached(cache, _key(path, "info", shape=3), build)   # shape=3: stream tags and disposition
 
 
 def video_frames(path, cache, video):
@@ -299,9 +315,25 @@ def _media_time(path, cache, time):
         raise ToolError(f"time {time} is not before the end of {path} ({meta['duration']:.3f}s)")
 
 
-def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
+def _publish_sheet(result, target):
+    if target is None:
+        return result
+    staged = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.cutbridge-sheet{target.suffix}")
+    try:
+        shutil.copyfile(result["path"], staged)
+        try:
+            publish_new(staged, target)
+        except FileExistsError as error:
+            raise ToolError(f"{target} appeared while writing; it was not replaced. Choose another name.") from error
+    finally:
+        staged.unlink(missing_ok=True)
+    return {**result, "path": str(target)}
+
+
+def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=None):
     """A sheet of chosen frames, from one or several files: {path, time, crop?, label?} per tile, in reading order. Tiles
     keep their aspect ratio inside a 16:9 cell (grey bars), so files of any size line up."""
+    dest = output_path(str(output), label="arguments.output") if output is not None else None
     for item in items:
         _media_time(item["path"], cache, item["time"])
     columns = min(columns, len(items))
@@ -337,11 +369,13 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
                                                                    "observed_time": round(item["time"] + found[k][1], 3)}
                                                                   for k, item in enumerate(items)],
                 "labels_burned": use_labels, "order": "left to right, top to bottom"}
-    return _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
-                   build)
+    result = _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                     build)
+    return _publish_sheet(result, dest)
 
 
-def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_width=320, labels=True):
+def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_width=320, labels=True, output=None):
+    dest = output_path(str(output), label="arguments.output") if output is not None else None
     meta = info(path, cache)
     _need_video(meta)
     end = meta["duration"] if end is None else min(end, meta["duration"])
@@ -382,8 +416,9 @@ def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_wi
         if len(seen) < count:
             result["warning"] = f"Only {len(seen)} of {count} positions produced a frame; the rest are grey."
         return result
-    return _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
-                   build)
+    result = _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                     build)
+    return _publish_sheet(result, dest)
 
 
 STATS_SIZE = (320, 180)
@@ -578,11 +613,17 @@ def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0, 
     end = meta["duration"] if end is None else min(end, meta["duration"])
     if end <= start:
         raise ToolError("end must be greater than start and inside the media")
+    span = end - start
+    smallest = math.ceil(span / MAX_WINDOWS * 10) / 10
+    if span / smallest > MAX_WINDOWS:
+        smallest = round(smallest + 0.1, 1)
     if window is None:
         # Smallest window (0.1 s steps, at least 1 s, at most 60 s) that keeps the range within MAX_WINDOWS.
-        window = min(60.0, max(1.0, math.ceil((end - start) / MAX_WINDOWS * 10) / 10))
-    if (end - start) / window > MAX_WINDOWS:
-        raise ToolError(f"More than {MAX_WINDOWS} windows requested; narrow the range or enlarge the window")
+        window = min(60.0, max(1.0, smallest))
+    if span / window > MAX_WINDOWS:
+        if smallest > 60.0:
+            raise ToolError(f"More than {MAX_WINDOWS} windows requested; narrow the range to at most {MAX_WINDOWS * 60} s (window is capped at 60 s)")
+        raise ToolError(f"More than {MAX_WINDOWS} windows requested; narrow the range or use window >= {max(0.1, smallest):g} s")
 
     def build(_):
         samples = round(48000 * window)

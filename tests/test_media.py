@@ -102,6 +102,21 @@ class MediaTests(unittest.TestCase):
         self.assertGreaterEqual(min(window["times"]), 4)
         self.assertLess(max(window["times"]), 6)
 
+    def test_contact_sheet_can_write_to_an_output_path(self):
+        out_dir = Path(self.temp.name) / "sheets"
+        out_dir.mkdir(exist_ok=True)
+        first_out = out_dir / "contact-1.jpg"
+        second_out = out_dir / "contact-2.jpg"
+        saved = self.call("cutbridge_contact_sheet", count=4, columns=2, tile_width=120, output=str(first_out))
+        self.assertEqual(saved["path"], str(first_out))
+        self.assertTrue(first_out.is_file())
+        self.assertEqual(first_out.stat().st_size, saved["bytes"])
+        with self.assertRaisesRegex(ToolError, "file exists"):
+            self.call("cutbridge_contact_sheet", count=4, columns=2, tile_width=120, output=str(first_out))
+        again = self.call("cutbridge_contact_sheet", count=4, columns=2, tile_width=120, output=str(second_out))
+        self.assertEqual((again["path"], again["cached"]), (str(second_out), True))
+        self.assertEqual(second_out.read_bytes(), first_out.read_bytes())
+
     def test_audio_levels_show_the_silence(self):
         compact = self.call("cutbridge_audio_levels", window=1)
         self.assertNotIn("levels", compact)
@@ -407,6 +422,28 @@ class MultiStreamTests(unittest.TestCase):
         check = media.render_check(self.multi, self.cache)
         self.assertEqual(check["audio_stream_count"], 2)
         self.assertTrue(any("audio streams" in text for text in check["warnings"]))
+
+    def test_info_reports_stream_tags_and_disposition(self):
+        for ext, title_key in (("mkv", "title"), ("mp4", "name")):
+            tagged = self.base / f"tagged.{ext}"
+            ffmpeg("-f", "lavfi", "-i", "color=c=black:s=64x36:r=30:d=1",
+                   "-f", "lavfi", "-i", "sine=f=440:d=1", "-f", "lavfi", "-i", "sine=f=880:d=1",
+                   "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                   "-metadata:s:a:0", "title=Game Audio", "-metadata:s:a:0", "language=eng",
+                   "-metadata:s:a:1", "title=Mic", "-metadata:s:a:1", "language=fre",
+                   "-disposition:a:0", "default", "-disposition:a:1", "comment",
+                   "-c:v", "mpeg4", "-c:a", "aac", str(tagged))
+            meta = media.info(tagged, self.cache)
+            audio = [stream for stream in meta["streams"] if stream["type"] == "audio"]
+            with self.subTest(ext=ext):
+                self.assertEqual(audio[0]["tags"].get(title_key), "Game Audio")
+                self.assertEqual(audio[0]["tags"].get("language"), "eng")
+                self.assertIn("default", audio[0]["disposition"])
+                self.assertEqual(audio[1]["tags"].get(title_key), "Mic")
+                self.assertEqual(audio[1]["tags"].get("language"), "fre")
+                self.assertIn("comment", audio[1]["disposition"])
+                if ext == "mp4":
+                    self.assertIn("handler_name", audio[0]["tags"])
 
 
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
@@ -814,6 +851,30 @@ class WindowTests(unittest.TestCase):
             with patch.object(media, "info", return_value=long_meta), self.assertRaisesRegex(ToolError, "windows"):
                 media.audio_levels(source, Path(folder) / "cache")
 
+    def test_too_many_windows_error_reports_smallest_accepted_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "long.wav"
+            source.write_bytes(b"x")
+            cache = Path(folder) / "cache"
+            meta = {"duration": 10537.0, "streams": [{"type": "audio"}]}
+            with patch.object(media, "info", return_value=meta), self.assertRaisesRegex(ToolError, r"10\.6"):
+                media.audio_levels(source, cache, window=10.0)
+            stdout = b"frame:0 pts:0 pts_time:0\nlavfi.astats.Overall.RMS_level=-20.0\n"
+            with patch.object(media, "info", return_value=meta), patch.object(media, "_tool", return_value="ffmpeg"), \
+                    patch.object(media, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, b"")):
+                self.assertEqual(media.audio_levels(source, cache, window=10.6)["window"], 10.6)
+            # 2300.0 / 2.3 is 1000.0000000000001 in binary float: automatic mode and error hint must avoid it.
+            edge = {"duration": 2300.0, "streams": [{"type": "audio"}]}
+            with patch.object(media, "info", return_value=edge), patch.object(media, "_tool", return_value="ffmpeg"), \
+                    patch.object(media, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, b"")):
+                auto = media.audio_levels(source, cache)
+            self.assertEqual(auto["window"], 2.4)
+            with patch.object(media, "info", return_value=edge), self.assertRaisesRegex(ToolError, r"2\.4"):
+                media.audio_levels(source, cache, window=1.0)
+            over_cap = {"duration": 100000.0, "streams": [{"type": "audio"}]}
+            with patch.object(media, "info", return_value=over_cap), self.assertRaisesRegex(ToolError, r"60000"):
+                media.audio_levels(source, cache)
+
 
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
 class AnalysisToolTests(unittest.TestCase):
@@ -857,6 +918,22 @@ class AnalysisToolTests(unittest.TestCase):
         self.assertTrue(Path(sheet["path"]).is_file())
         with self.assertRaisesRegex(ToolError, "not before the end"):
             self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.square), "time": 5}]})
+
+    def test_frame_sheet_can_write_to_an_output_path(self):
+        out_dir = Path(self.temp.name) / "saved-sheets"
+        out_dir.mkdir(exist_ok=True)
+        first_out = out_dir / "board-1.jpg"
+        second_out = out_dir / "board-2.jpeg"
+        items = [{"path": str(self.pattern), "time": 1}, {"path": str(self.square), "time": 2}]
+        saved = self.bridge.call("cutbridge_frame_sheet", {"columns": 2, "items": items, "output": str(first_out)})
+        self.assertEqual(saved["path"], str(first_out))
+        self.assertTrue(first_out.is_file())
+        self.assertEqual(first_out.stat().st_size, saved["bytes"])
+        with self.assertRaisesRegex(ToolError, "file exists"):
+            self.bridge.call("cutbridge_frame_sheet", {"columns": 2, "items": items, "output": str(first_out)})
+        again = self.bridge.call("cutbridge_frame_sheet", {"columns": 2, "items": items, "output": str(second_out)})
+        self.assertEqual((again["path"], again["cached"]), (str(second_out), True))
+        self.assertEqual(second_out.read_bytes(), first_out.read_bytes())
 
     def test_detect_finds_cuts_flash_frames_and_silences(self):
         scenes = self.bridge.call("cutbridge_detect", {"path": str(self.cuts), "kind": "scenes"})

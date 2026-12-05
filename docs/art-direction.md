@@ -20,8 +20,10 @@ code.
 
 ## Workspace
 
-A workspace is an existing folder, given as an absolute path, usually next to
-the edit (for example `direction\` beside the effects engine's `fx\`).
+A workspace is a folder, given as an absolute path, usually next to
+the edit (for example `direction\` beside the effects engine's `fx\`). `init`
+creates it if its parent directory already exists; other actions require it to
+exist.
 
 - It must be inside `CUTBRIDGE_OUTPUT_ROOT` when that is set, links resolved.
 - It is refused inside the media cache (pruned) and inside the CutBridge folder.
@@ -42,7 +44,7 @@ Every call passes `action` and `workspace`.
 
 | Action | Arguments | Does |
 |---|---|---|
-| `init` | — | Creates the journal; refused when the folder already holds one |
+| `init` | — | Creates the workspace folder (if its parent exists) and the journal; refused when the folder already holds one |
 | `put` | `document` | Validates and stores a new document; returns its `id`, the ids assigned to its sub-items, its hash and journal entry |
 | `get` | `id` | The document, `modified_outside_cutbridge`, `sealed`, `superseded_by` |
 | `list` | `type`? | Documents as the journal records them |

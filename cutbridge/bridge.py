@@ -20,7 +20,7 @@ else:
     import fcntl
 
 from . import __version__
-from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, validate_tool
+from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
 EXPECTED_CONNECTOR = "0.8.0"
@@ -819,8 +819,8 @@ class Bridge:
         """Start a bake job (a thread of this process, like an interpolation): one clip per requested range, in order."""
         from . import fx
         cache, output_dir = self.media_cache(), Path(arguments["output_dir"])
-        if os.path.normcase(os.path.realpath(output_dir)) == os.path.normcase(os.path.realpath(cache)):
-            raise ToolError("arguments.output_dir is the media cache, whose files are deleted when it grows; choose a folder next to the montage")
+        if inside_dir(output_dir, cache):
+            raise ToolError("arguments.output_dir cannot be in or inside the media cache, whose files are treated as temporary cache; choose a folder next to the montage")
         plans = [fx.plan_bake(cache, self.home, item, output_dir) for item in arguments["bakes"]]   # refuse before any work
         self._ensure_dirs()
         self._graphics_card_free()

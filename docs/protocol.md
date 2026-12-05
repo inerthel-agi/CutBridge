@@ -710,7 +710,9 @@ destination and its sidecar must not exist.
   max_luma?, max_white_percent?}` measured like `frame_stats`, listed under
   `frames`). Thresholds come from the caller.
 - Analysis tools (Python only, no VEGAS job): `frame_sheet` (chosen frames from
-  several files, 16:9 cells, labels drawn from a text file with expansion off),
+  several files, 16:9 cells, labels drawn from a text file with expansion off;
+  optional `output` `.jpg`/`.jpeg` writes a new copy outside the cache using the
+  usual output-path rules, as `contact_sheet` also accepts),
   `detect` (`scdet` scene changes and one- or two-frame shots, or `silencedetect`
   silences), `beat_grid` (standard-library port of the montage scripts'
   `beat_grid.py`: 8 kHz mono, 40-160 Hz and 40-4000 Hz onsets from 40 ms windows
@@ -736,7 +738,7 @@ destination and its sidecar must not exist.
   deleted with it. Format and rules: `docs/effects.md`.
 - Effects bake: `cutbridge_fx_bake` checks every requested range before any
   work (effect, values, range inside the source, constant frame rate, free
-  space, `output_dir` not the media cache), then writes one clip per range:
+  space, `output_dir` not the media cache or inside it), then writes one clip per range:
   H.264 (`h264_nvenc`, else `libx264`), 8-bit 4:2:0, video only, the source's
   size and nominal frame rate, frames stamped by rank, the source's own colour
   tags and none when it has none. A clip is staged under a hidden name in

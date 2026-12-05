@@ -18,7 +18,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .bridge import SERVER_ROOT, file_lock, media_transfer, read_json, timestamp, utc_now, write_json
-from .schemas import MAX_SECONDS, TEXT, ToolError, absolute_path, obj, validate, validate_crop, within_output_root
+from .schemas import MAX_SECONDS, TEXT, ToolError, absolute_path, inside_dir, obj, validate, validate_crop, within_output_root
 
 ID_PATTERN = "^[a-z0-9][a-z0-9_]{0,39}$"   # a subset of the effects engine's names ([a-z0-9_]{1,40})
 MAX_DOCUMENT = 262144
@@ -152,18 +152,21 @@ def check_version(doc_type, version, label, writing=False):
         raise ToolError(f"{label}: write {doc_type} version {versions[-1]} (got {version}).")
 
 
-def _inside(path, parent):
-    path, parent = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(parent)).rstrip("\\/")
-    return path == parent or path.startswith(parent + os.sep)
-
-
-def workspace_folder(value, bridge):
-    """An existing absolute folder, never the media cache (pruned) or the CutBridge folder (published)."""
-    folder = absolute_path(value, directory=True, label="arguments.workspace")
+def workspace_folder(value, bridge, *, create=False):
+    """An absolute folder (existing, or whose parent exists when create=True), never the media cache or CutBridge folder."""
+    if create:
+        folder = absolute_path(value, label="arguments.workspace")
+        if folder.exists():
+            if not folder.is_dir():
+                raise ToolError(f"arguments.workspace: path exists and is not a directory: {folder}")
+        elif not folder.parent.is_dir():
+            raise ToolError(f"arguments.workspace: parent directory does not exist: {folder.parent}")
+    else:
+        folder = absolute_path(value, directory=True, label="arguments.workspace")
     if not within_output_root(folder / "journal"):
         raise ToolError(f"arguments.workspace must be inside CUTBRIDGE_OUTPUT_ROOT ({os.environ.get('CUTBRIDGE_OUTPUT_ROOT')}).")
     for label, place in (("the media cache", bridge.media_cache()), ("the CutBridge folder", SERVER_ROOT)):
-        if _inside(folder, place):
+        if inside_dir(folder, place):
             raise ToolError(f"arguments.workspace cannot be inside {label} ({place}); choose a folder next to the edit.")
     return folder
 
@@ -285,6 +288,7 @@ def new_id(taken=()):
 
 
 def init(folder, home, author):
+    folder.mkdir(exist_ok=True)
     with file_lock(folder / LOCK, timeout=10):
         try:
             (folder / "journal").mkdir()
@@ -979,7 +983,7 @@ def call(bridge, name, arguments, author=None):
         doc_type = arguments["type"]
         return {"type": doc_type, "version": VERSIONS[doc_type][-1], "schema": schema(doc_type),
                 "server_fields": [key for key in SERVER_FIELDS if key != "media_transfer" or doc_type == "brief"]}
-    folder = workspace_folder(arguments["workspace"], bridge)
+    folder = workspace_folder(arguments["workspace"], bridge, create=action == "init")
     if action == "init":
         return init(folder, bridge.home, author)
     ws = Workspace(folder, bridge.home)

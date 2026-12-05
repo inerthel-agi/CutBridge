@@ -551,6 +551,11 @@ class InstructionsTests(unittest.TestCase):
         for needle in ("cutbridge_check_render", "disconnected", "NVENC", "never replay", "untrusted"):
             self.assertIn(needle, INSTRUCTIONS.replace("never replay automatically", "never replay"))
 
+    def test_instructions_mention_background_for_check_render(self):
+        from cutbridge.server import INSTRUCTIONS
+        sentence = next((part for part in INSTRUCTIONS.split(". ") if "cutbridge_check_render" in part), "")
+        self.assertIn("background", sentence)
+
 
 if __name__ == "__main__":
     unittest.main()

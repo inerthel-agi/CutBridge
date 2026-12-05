@@ -417,6 +417,28 @@ class SchemaTests(unittest.TestCase):
                 validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [span]}})
         validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [{"start": 1, "end": 2}]}})
 
+    def test_sheet_output_path_validation(self):
+        existing = self.dir / "existing.jpg"
+        existing.write_bytes(b"keep")
+        valid_out = str(self.dir / "sheet.jpg")
+        cases = [("cutbridge_contact_sheet", {"path": str(self.clip)}),
+                 ("cutbridge_frame_sheet", {"items": [{"path": str(self.clip), "time": 0}]})]
+        for name, base in cases:
+            with self.subTest(tool=name):
+                self.assertEqual(validate_tool(name, {**base, "output": valid_out})["output"], valid_out)
+                validate_tool(name, {**base, "output": str(self.dir / "sheet.JPEG")})
+                for bad, pattern in (("sheet.jpg", "absolute"), (str(self.dir / "sheet.png"), r"\.jpg"),
+                                     (str(self.dir / "missing" / "sheet.jpg"), "output parent does not exist"),
+                                     (str(self.dir), "is a directory"),
+                                     (str(existing), "file exists")):
+                    with self.assertRaisesRegex(ToolError, pattern, msg=bad):
+                        validate_tool(name, {**base, "output": bad})
+                outside = self.dir / "outside"
+                outside.mkdir(exist_ok=True)
+                with patch.dict(os.environ, {"CUTBRIDGE_OUTPUT_ROOT": str(outside)}), \
+                        self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+                    validate_tool(name, {**base, "output": valid_out})
+
     # PROTO-15
     def test_tool_list_stays_within_its_size_budget(self):
         # Every tools/list turn pays for this in client context. Measured 27557 bytes with vegas_merge_project and
