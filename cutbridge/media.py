@@ -853,7 +853,7 @@ def _compare_reference(reference, reference_time, meta, target):
     done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}",
                  "-t", f"{stop - begin:.6f}", "-i", str(reference), "-map", "0:v:0", "-vf", chain,
                  "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], 120)   # no picture repeated to hold a constant rate
-    shown =[(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
+    shown = [(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
     if not shown:
         done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}",
                      "-i", str(reference), "-map", "0:v:0", "-frames:v", "1", "-vf", chain,
