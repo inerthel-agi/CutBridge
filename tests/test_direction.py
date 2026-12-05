@@ -665,6 +665,50 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "absolute"):
             self.add(user_words="x")
 
+    def test_list_warns_on_unreadable_oversized_and_non_object_cases_without_creating_folder(self):
+        import cutbridge.bridge as bridge_module
+        os.environ.pop("CUTBRIDGE_HOME", None)
+        missing_sidecar = Path(self.temp.name) / "missing" / "CutBridge.home"
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar):
+            empty = self.memory("list")
+        self.assertEqual(empty, {"cases": [], "folder": str(self.folder)})
+        self.assertFalse(self.folder.exists())
+        kept = self.add(user_words="Keep the bass clean.", scope="edit")
+        (self.folder / "broken.json").write_text("{not json", "utf-8")
+        (self.folder / "notobj.json").write_text("[1, 2]", "utf-8")
+        (self.folder / "oversized.json").write_text('{"x":"' + "a" * (direction.MAX_DOCUMENT * 2 + 16) + '"}', "utf-8")
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar):
+            listed = self.memory("list")
+        self.assertEqual([case["id"] for case in listed["cases"]], [kept["id"]])
+        joined = "\n".join(listed.get("warnings", []))
+        for name in ("broken.json", "notobj.json", "oversized.json"):
+            self.assertIn(name, joined)
+
+    def test_list_warns_when_connector_home_differs_without_cutbridge_memory(self):
+        import cutbridge.bridge as bridge_module
+        os.environ.pop("CUTBRIDGE_HOME", None)
+        old_home = Path(self.temp.name) / "old-clone" / "work" / "bridge"
+        sidecar = Path(self.temp.name) / "CutBridge.home"
+        sidecar.write_text(str(old_home), "utf-8")
+        with patch.object(bridge_module, "sidecar_path", return_value=sidecar):
+            listed = self.memory("list")
+        joined = "\n".join(listed.get("warnings", []))
+        self.assertIn(str(old_home.parent / "memory"), joined)
+        self.assertIn("CUTBRIDGE_MEMORY", joined)
+        # Also warns when a stale heartbeat in this folder came from a moved home, even with no sidecar.
+        missing_sidecar = Path(self.temp.name) / "missing" / "CutBridge.home"
+        moved_home = Path(self.temp.name) / "moved-clone" / "work" / "bridge"
+        write_json(self.bridge.home / "heartbeat.json", {"connector": "VEGAS", "version": bridge_module.EXPECTED_CONNECTOR,
+                   "updated_utc": "2020-01-01T00:00:00Z", "busy": False, "home": str(moved_home)})
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar):
+            moved = self.memory("list")
+        self.assertIn(str(moved_home.parent / "memory"), "\n".join(moved.get("warnings", [])))
+        # Pinning CUTBRIDGE_MEMORY suppresses the moved-home warning.
+        os.environ["CUTBRIDGE_MEMORY"] = str(Path(self.temp.name) / "pinned")
+        with patch.object(bridge_module, "sidecar_path", return_value=sidecar):
+            pinned = self.memory("list")
+        self.assertNotIn("warnings", pinned)
+
 
 if __name__ == "__main__":
     unittest.main()

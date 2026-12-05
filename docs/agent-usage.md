@@ -15,7 +15,8 @@ unknown. Never guess a model from an application name or subscription.
 2. Call `cutbridge_status`. If offline, ask the user to open VEGAS and
    `Tools > Extensions > CutBridge`. Do not queue edits into an offline editor.
    If `server.restart_needed` is true, your tool list is outdated: ask the user
-   to restart the CutBridge MCP connection. Report a `version_mismatch`.
+   to restart the CutBridge MCP connection. Report a `version_mismatch` or
+   `home_mismatch`.
 3. Call `cutbridge_list_media`, then `vegas_probe_media` to obtain actual source
    durations. The listing is paged (`limit`, default 100, at most 500): follow
    `next_offset` and pass the `token` of the same reply with it, with the same

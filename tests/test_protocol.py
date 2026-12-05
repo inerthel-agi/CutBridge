@@ -456,6 +456,49 @@ class ProtocolTests(unittest.TestCase):
         with patch.object(bridge_module, "sidecar_path", return_value=sidecar), patch.dict(os.environ, {"CUTBRIDGE_HOME": str(self.home)}):
             self.assertNotIn("home_mismatch", self.bridge.status())
 
+    def test_home_mismatch_reports_heartbeat_home_and_unreadable_sidecar(self):
+        missing_sidecar = Path(self.temp.name) / "missing" / "CutBridge.home"
+        old_home = str(Path(self.temp.name) / "old-profile" / "work" / "bridge")
+        stale = {"connector": "VEGAS", "version": EXPECTED_CONNECTOR,
+                 "updated_utc": timestamp(utc_now() - timedelta(days=5)), "busy": False, "home": old_home}
+        write_json(self.home / "heartbeat.json", stale)
+        environment = {key: value for key, value in os.environ.items() if key != "CUTBRIDGE_HOME"}
+        # Stale heartbeat copied/moved with the folder is caught even when the sidecar is absent or CUTBRIDGE_HOME is set.
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar), patch.dict(os.environ, environment, clear=True):
+            mismatch = self.bridge.status()["home_mismatch"]
+        self.assertEqual((mismatch["server_home"], mismatch["heartbeat_home"]), (str(self.home), old_home))
+        self.assertNotIn("extension_home", mismatch)
+        self.assertNotIn("sidecar_error", mismatch)
+        self.assertIn("moved or copied", mismatch["detail"])
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar), patch.dict(os.environ, {"CUTBRIDGE_HOME": str(self.home)}):
+            self.assertEqual(self.bridge.status()["home_mismatch"]["heartbeat_home"], old_home)
+        # Renamed profile: both the sidecar and the stale heartbeat point to the old path.
+        sidecar = Path(self.temp.name) / "CutBridge.home"
+        sidecar.write_text(old_home, "utf-8")
+        with patch.object(bridge_module, "sidecar_path", return_value=sidecar), patch.dict(os.environ, environment, clear=True):
+            combined = self.bridge.status()["home_mismatch"]
+        self.assertEqual((combined["extension_home"], combined["heartbeat_home"]), (old_home, old_home))
+        self.assertIn("moved or copied", combined["detail"])
+        self.assertIn("Install-Vegas.ps1", combined["detail"])
+        # Fresh heartbeat carrying another home reports a live mismatch.
+        write_json(self.home / "heartbeat.json", {**stale, "updated_utc": timestamp(utc_now())})
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar), patch.dict(os.environ, environment, clear=True):
+            live = self.bridge.status()["home_mismatch"]
+        self.assertEqual(live["heartbeat_home"], old_home)
+        self.assertIn("running VEGAS connector", live["detail"])
+        # Matching heartbeat home clears the heartbeat mismatch; unreadable sidecar is reported, not silenced.
+        write_json(self.home / "heartbeat.json", {**stale, "updated_utc": timestamp(utc_now()), "home": str(self.home)})
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar), patch.dict(os.environ, environment, clear=True):
+            self.assertNotIn("home_mismatch", self.bridge.status())
+        sidecar.write_bytes(b"\xff\xfeinvalid")
+        with patch.object(bridge_module, "sidecar_path", return_value=sidecar), patch.dict(os.environ, environment, clear=True):
+            broken = self.bridge.status()["home_mismatch"]
+        self.assertEqual(broken["server_home"], str(self.home))
+        self.assertIn("UnicodeDecodeError", broken["sidecar_error"])
+        self.assertIn("CutBridge.home", broken["detail"])
+        self.assertNotIn("extension_home", broken)
+        self.assertNotIn("heartbeat_home", broken)
+
     # OBS-01
     def test_a_status_bridge_without_create_does_not_build_a_mailbox(self):
         missing = Path(self.temp.name) / "typo"

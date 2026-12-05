@@ -274,7 +274,7 @@ not tied to a workspace.
 | Action | Arguments | Does |
 |---|---|---|
 | `add` | `case` | Stores `{cutbridge_doc: {type: case, version: 1}, user_words, scope?, applies_to?, shown?, context?, before_after?}`; scope `effect_item` adds `item_id`, `decision`, `changes?` |
-| `list` | `scope`? | Every case, with the first 160 characters of its words |
+| `list` | `scope`? | Every case, with the first 160 characters of its words, plus `warnings` when case files are unreadable/oversized or the connector home differs without `CUTBRIDGE_MEMORY` |
 | `get` | `id` | One case |
 | `narrow` | `id`, `applies_to` | Moves `applies_to` towards `this_video`; widening is refused (a wider case is a new one, in the user's words) |
 | `delete` | `id` | Removes the case's file |
@@ -282,7 +282,8 @@ not tied to a workspace.
 
 `user_words` is required and verbatim. `applies_to` is `this_video` unless the
 user said otherwise. An agent never records words or approvals the user did not
-give. Cases are stored, not yet used to decide.
+give. Read-only actions do not create an empty `memory\` folder. Cases are
+stored, not yet used to decide.
 
 ## Media sent to models
 

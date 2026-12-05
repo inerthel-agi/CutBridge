@@ -378,16 +378,17 @@ class Bridge:
                   "heartbeat_age_seconds": None, "connector": None, "server": self._server_info(), "media_transfer": transfer}
         if note:
             result["media_transfer_note"] = note
-        mismatch = self._home_mismatch()
-        if mismatch:
-            result["home_mismatch"] = mismatch
         active = self._active_vegas_job(details=True)
         if active:
             result["active_job"] = active
+        heartbeat = None
         try:
             heartbeat = read_json(self.home / "heartbeat.json")
             age = (utc_now() - parse_time(heartbeat["updated_utc"])).total_seconds()
         except FileNotFoundError:
+            mismatch = self._home_mismatch()
+            if mismatch:
+                result["home_mismatch"] = mismatch
             result["detail"] = DISCONNECTED_DETAIL
             if not self.home.is_dir() or not (self.home / "connector.lock").exists():
                 result["detail"] += " This directory has never been used by a connector."
@@ -396,12 +397,18 @@ class Bridge:
                 result["detail"] = "The connector stopped while a job was queued or running. It is reported failed, never replayed, only if it was already claimed (in processing) when the extension restarts; a request still queued is refused as stale."
             return result
         except (OSError, ValueError, TypeError, KeyError, ToolError) as error:
+            mismatch = self._home_mismatch(heartbeat)
+            if mismatch:
+                result["home_mismatch"] = mismatch
             result["state"] = "uncertain"
             result["detail"] = (f"Heartbeat is unreadable or invalid ({type(error).__name__} reading heartbeat.json). "
                                 "Do not resubmit; check VEGAS and the connector.")
             return result
         result["heartbeat_age_seconds"] = round(age, 3)
         result["online"] = heartbeat.get("connector") == "VEGAS" and -2 <= age <= 10
+        mismatch = self._home_mismatch(heartbeat, online=result["online"])
+        if mismatch:
+            result["home_mismatch"] = mismatch
         rendering = (heartbeat.get("connector") == "VEGAS" and heartbeat.get("state") == "rendering") or (active or {}).get("action") == "render"
         if result["online"]:
             result["connector"] = heartbeat
@@ -440,20 +447,54 @@ class Bridge:
             result["detail"] = "VEGAS holds the connector but stopped refreshing it (modal dialog, long operation or freeze). Do not resubmit; poll the job or check VEGAS."
         return result
 
-    def _home_mismatch(self):
-        """The extension reads its mailbox from CutBridge.home; report when it differs from ours.
+    @staticmethod
+    def _same_path(first, second):
+        return os.path.normcase(os.path.normpath(first)) == os.path.normcase(os.path.normpath(second))
 
-        Skipped when CUTBRIDGE_HOME is set (both processes honour it, and the sidecar is then unused).
+    def _home_mismatch(self, heartbeat=None, *, online=False):
+        """Report when CutBridge.home or heartbeat.json disagrees with this server's mailbox.
+
+        CutBridge.home is skipped when CUTBRIDGE_HOME is set (both processes honour it, and the sidecar is then unused);
+        an unreadable sidecar is reported rather than silenced. heartbeat["home"] is always checked when present.
         """
-        if os.environ.get("CUTBRIDGE_HOME"):
+        server_home = str(self.home)
+        extension_home = None
+        sidecar_error = None
+        if not os.environ.get("CUTBRIDGE_HOME"):
+            try:
+                text = sidecar_path().read_text("utf-8").strip()
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeError) as error:
+                sidecar_error = f"{type(error).__name__}: {error}"
+            else:
+                if not text or not self._same_path(text, server_home):
+                    extension_home = text
+        heartbeat_home = None
+        if isinstance(heartbeat, dict):
+            raw_home = heartbeat.get("home")
+            if isinstance(raw_home, str) and raw_home.strip():
+                candidate = raw_home.strip()
+                if not self._same_path(candidate, server_home):
+                    heartbeat_home = candidate
+        if extension_home is None and sidecar_error is None and heartbeat_home is None:
             return None
-        try:
-            text = sidecar_path().read_text("utf-8").strip()
-        except (OSError, UnicodeError):
-            return None
-        same = os.path.normcase(os.path.normpath(text)) == os.path.normcase(os.path.normpath(str(self.home)))
-        return None if same else {"server_home": str(self.home), "extension_home": text,
-                                  "detail": "The VEGAS extension watches a different folder. Run scripts/Install-Vegas.ps1 from this CutBridge folder and restart the extension."}
+        mismatch = {"server_home": server_home}
+        parts = []
+        if heartbeat_home is not None:
+            mismatch["heartbeat_home"] = heartbeat_home
+            parts.append(f"The running VEGAS connector reports a different mailbox ({heartbeat_home}) than this server ({server_home})."
+                         if online else
+                         f"The stale heartbeat.json in this folder was written for another mailbox ({heartbeat_home}); "
+                         "this folder appears to have been moved or copied.")
+        if extension_home is not None:
+            mismatch["extension_home"] = extension_home
+            parts.append("The VEGAS extension watches a different folder. Run scripts/Install-Vegas.ps1 from this CutBridge folder and restart the extension.")
+        if sidecar_error is not None:
+            mismatch["sidecar_error"] = sidecar_error
+            parts.append(f"CutBridge.home could not be read ({sidecar_error}). Run scripts/Install-Vegas.ps1 from this CutBridge folder or check the file's permissions and encoding.")
+        mismatch["detail"] = " ".join(parts)
+        return mismatch
 
     @staticmethod
     def _server_info():

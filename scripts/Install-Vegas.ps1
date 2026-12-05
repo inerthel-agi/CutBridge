@@ -8,7 +8,9 @@ param(
     # Install the existing bin\ output without rebuilding (it must come from Build-Vegas.ps1).
     [switch]$SkipBuild,
     # Empty = <Documents>\Vegas Application Extensions. Mostly useful for tests.
-    [string]$ExtensionDirectory = ''
+    [string]$ExtensionDirectory = '',
+    # Override the guard when CutBridge.home points to another existing clone.
+    [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -60,11 +62,35 @@ function Read-Text([string]$Path) {
     if (Test-Path -LiteralPath $Path -PathType Leaf) { return [System.IO.File]::ReadAllText($Path, $utf8).Trim() }
     return $null
 }
+function Normalize-PathText([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    try { return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/') }
+    catch { return $Path.Trim().TrimEnd('\', '/') }
+}
+function Test-SamePath([string]$First, [string]$Second) {
+    return [string]::Equals((Normalize-PathText $First), (Normalize-PathText $Second), [System.StringComparison]::OrdinalIgnoreCase)
+}
+function Test-LocalPathExists([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    $trimmed = $Path.Trim()
+    # Never trigger network probes for UNC or device paths; treat them as existing so -Force is required.
+    if ($trimmed.StartsWith('\\') -or $trimmed.StartsWith('//')) { return $true }
+    try { return (Test-Path -LiteralPath $trimmed) }
+    catch { return $false }
+}
 
+$installedHome = Read-Text $mailboxSettingPath
 if ($Uninstall) {
-    $installedHome = Read-Text $mailboxSettingPath
-    if ($null -ne $installedHome -and $installedHome -ne $mailboxPath) {
-        throw "The installed extension points to another CutBridge clone ($installedHome). Nothing was removed."
+    if ($installedHome -and -not (Test-SamePath $installedHome $mailboxPath)) {
+        if (Test-LocalPathExists $installedHome) {
+            if (-not $Force) {
+                throw "The installed extension points to another CutBridge clone ($installedHome). Uninstall from there, or pass -Force to remove it anyway. Nothing was removed."
+            }
+            Write-Warning "Removing extension installed for another CutBridge clone ($installedHome) because -Force was set."
+        }
+        else {
+            Write-Output "Note: CutBridge.home points to $installedHome, which no longer exists; removing extension files."
+        }
     }
     $targets = @($destinationPath, $installedDigestPath, $mailboxSettingPath) | Where-Object { Test-Path -LiteralPath $_ }
     if ($targets.Count -eq 0) { Write-Output "Nothing to remove in $ExtensionDirectory"; return }
@@ -79,6 +105,18 @@ if ($Uninstall) {
     return
 }
 
+if ($installedHome -and -not (Test-SamePath $installedHome $mailboxPath)) {
+    if (Test-LocalPathExists $installedHome) {
+        if (-not $Force) {
+            throw "The installed extension points to another CutBridge clone ($installedHome). Uninstall from there first, or pass -Force to switch VEGAS to this clone. Nothing was changed."
+        }
+        Write-Warning "Switching CutBridge from another clone ($installedHome) to $mailboxPath because -Force was set."
+    }
+    else {
+        Write-Output "Note: CutBridge.home points to $installedHome, which no longer exists; updating it to $mailboxPath."
+    }
+}
+
 if (-not $SkipBuild) {
     & (Join-Path $PSScriptRoot 'Build-Vegas.ps1') -VegasAppPath (Resolve-VegasAppPath -Requested $VegasAppPath)
 }
@@ -91,7 +129,7 @@ New-Item -ItemType Directory -Path $ExtensionDirectory -Force | Out-Null
 $backupPath = $null
 if (Test-Path -LiteralPath $destinationPath) {
     # The compiler output differs from build to build, so compare the digest of the build inputs.
-    if ((Read-Text $installedDigestPath) -eq $newDigest -and (Read-Text $mailboxSettingPath) -eq $mailboxPath) {
+    if ((Read-Text $installedDigestPath) -eq $newDigest -and (Test-SamePath (Read-Text $mailboxSettingPath) $mailboxPath)) {
         Write-Output "Already installed: $destinationPath"
         return
     }

@@ -278,10 +278,55 @@ class ScriptHarness(unittest.TestCase):
     def test_uninstall_refuses_an_extension_that_belongs_to_another_clone(self):
         self.prepare_build()
         self.assertEqual(self.install().returncode, 0)
-        (self.documents / "CutBridge.home").write_text(str(self.temp / "other" / "work" / "bridge"), encoding="utf-8")
+        other_home = self.temp / "other" / "work" / "bridge"
+        other_home.mkdir(parents=True)
+        (self.documents / "CutBridge.home").write_text(str(other_home), encoding="utf-8")
         done = self.install("-Uninstall")
         self.assertNotEqual(done.returncode, 0)
+        self.assertIn("-Force", done.text)
         self.assertTrue((self.documents / "CutBridge.Vegas.dll").exists())
+        forced = self.install("-Uninstall", "-Force")
+        self.assertEqual(forced.returncode, 0, forced.text)
+        self.assertFalse((self.documents / "CutBridge.Vegas.dll").exists())
+        self.assertFalse((self.documents / "CutBridge.home").exists())
+
+    def test_uninstall_removes_extension_when_previous_clone_no_longer_exists(self):
+        self.prepare_build()
+        self.assertEqual(self.install().returncode, 0)
+        (self.documents / "CutBridge.home").write_text(str(self.temp / "renamed-away" / "work" / "bridge"), encoding="utf-8")
+        done = self.install("-Uninstall")
+        self.assertEqual(done.returncode, 0, done.text)
+        self.assertIn("no longer exists", done.text)
+        self.assertFalse((self.documents / "CutBridge.Vegas.dll").exists())
+        self.assertFalse((self.documents / "CutBridge.home").exists())
+
+    def test_install_refuses_another_existing_clone_unless_forced_and_updates_a_missing_one(self):
+        self.prepare_build()
+        self.assertEqual(self.install().returncode, 0)
+        other_home = self.temp / "other-clone" / "work" / "bridge"
+        other_home.mkdir(parents=True)
+        (self.documents / "CutBridge.home").write_text(str(other_home), encoding="utf-8")
+        self.prepare_build(b"connector-2", "digest-2")
+        refused = self.install()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("-Force", refused.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-1")
+        self.assertEqual((self.documents / "CutBridge.home").read_text(encoding="utf-8"), str(other_home))
+        self.assertEqual(self.backups(), [])
+        forced = self.install("-Force")
+        self.assertEqual(forced.returncode, 0, forced.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-2")
+        written = (self.documents / "CutBridge.home").read_text(encoding="utf-8")
+        self.assertEqual(os.path.normcase(os.path.realpath(written)), os.path.normcase(os.path.realpath(str(self.project / "work" / "bridge"))))
+        # A moved/renamed previous folder that no longer exists updates cleanly without -Force.
+        (self.documents / "CutBridge.home").write_text(str(self.temp / "gone-clone" / "work" / "bridge"), encoding="utf-8")
+        self.prepare_build(b"connector-3", "digest-3")
+        updated = self.install()
+        self.assertEqual(updated.returncode, 0, updated.text)
+        self.assertIn("no longer exists", updated.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-3")
+        written = (self.documents / "CutBridge.home").read_text(encoding="utf-8")
+        self.assertEqual(os.path.normcase(os.path.realpath(written)), os.path.normcase(os.path.realpath(str(self.project / "work" / "bridge"))))
 
     # --- Test-Vegas.ps1 (TEST-01) ---
 

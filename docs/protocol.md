@@ -237,8 +237,12 @@ and `heartbeat_age_seconds` reports its age.
 `cutbridge_status` also reports `server`: its `version`, the connector version
 it expects, `root` (the project folder) and `restart_needed` when the package
 files on disk changed after this MCP process started (its tool list is then
-outdated). `home_mismatch` appears when the extension's `CutBridge.home` points
-elsewhere than the server's mailbox (skipped when `CUTBRIDGE_HOME` is set).
+outdated). `home_mismatch` appears when the extension's `CutBridge.home` points elsewhere
+than the server's mailbox (`extension_home`) or cannot be read (`sidecar_error`)
+— skipped when `CUTBRIDGE_HOME` is set — or when `heartbeat.json` in the
+server's mailbox carries a `home` that differs from it (`heartbeat_home`,
+distinguishing a stale heartbeat moved or copied with the folder from a live
+connector mismatch).
 `version_mismatch` appears when the heartbeat version differs from the expected
 one. Mutations, `save_project` and `render` are refused when the connector is
 older than 0.5.0, missing or unreadable; read actions still run and carry

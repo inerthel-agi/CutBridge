@@ -848,11 +848,12 @@ MEMORY_ACTIONS = {"add": (("case",), ()), "list": ((), ("scope",)), "get": (("id
                   "delete": (("id",), ()), "export": (("ids",), ())}
 
 
-def memory_folder(bridge):
+def memory_folder(bridge, *, create=True):
     """The user's memory: CUTBRIDGE_MEMORY, else memory/ beside the mailbox folder (like the effects folder)."""
     value = os.environ.get("CUTBRIDGE_MEMORY")
     folder = absolute_path(value, trusted=True, label="CUTBRIDGE_MEMORY") if value else bridge.home.parent / "memory"
-    folder.mkdir(parents=True, exist_ok=True)
+    if create:
+        folder.mkdir(parents=True, exist_ok=True)
     return folder
 
 
@@ -872,7 +873,7 @@ def memory_call(bridge, arguments, author):
     given = arguments.keys() - {"action"}
     if not set(required) <= given or given - set(required) - set(optional):
         raise ToolError(f"action {action} takes {', '.join([*required, *(key + '?' for key in optional)]) or 'nothing else'}.")
-    folder = memory_folder(bridge)
+    folder = memory_folder(bridge, create=False)
     if action == "add":
         case = arguments["case"]
         doc_type, version = _declared(case)
@@ -887,24 +888,55 @@ def memory_call(bridge, arguments, author):
         if effect != ("item_id" in case and "decision" in case) or (not effect and {"item_id", "decision", "changes"} & case.keys()):
             raise ToolError("arguments.case: scope effect_item takes item_id and decision (and changes?); other scopes take none of them.")
         canonical(case)
-        case_id = new_id({path.stem for path in folder.glob("*.json")})
+        case_id = new_id({path.stem for path in folder.glob("*.json")} if folder.is_dir() else set())
         stored = {"cutbridge_doc": case.pop("cutbridge_doc"), "id": case_id, "created_utc": timestamp(utc_now()), "author": author,
                   "applies_to": "this_video", **case}
         if len(canonical(stored)) > MAX_DOCUMENT:
             raise ToolError(f"A case holds at most {MAX_DOCUMENT} bytes; nothing was stored.")
+        folder.mkdir(parents=True, exist_ok=True)
         write_json(folder / f"{case_id}.json", stored, replace=False)
         return {"id": case_id, "applies_to": stored["applies_to"], "folder": str(folder)}
     if action == "list":
         cases = []
-        for path in sorted(folder.glob("*.json")):
-            try:
-                case = read_json(path, MAX_DOCUMENT * 2)
-            except (OSError, ValueError, ToolError):
-                continue
-            if isinstance(case, dict) and arguments.get("scope") in (None, case.get("scope")):
-                cases.append({key: case[key] for key in ("id", "scope", "applies_to", "created_utc", "item_id") if key in case}
-                             | {"user_words": str(case.get("user_words", ""))[:160]})
-        return {"cases": cases, "folder": str(folder)}
+        warnings = []
+        if folder.is_dir():
+            for path in sorted(folder.glob("*.json")):
+                try:
+                    case = read_json(path, MAX_DOCUMENT * 2)
+                except ToolError as error:
+                    warnings.append(f"{path.name}: skipped ({error}).")
+                    continue
+                except (OSError, ValueError) as error:
+                    warnings.append(f"{path.name}: skipped ({type(error).__name__}).")
+                    continue
+                if not isinstance(case, dict):
+                    warnings.append(f"{path.name}: skipped (not a JSON object).")
+                    continue
+                if arguments.get("scope") in (None, case.get("scope")):
+                    cases.append({key: case[key] for key in ("id", "scope", "applies_to", "created_utc", "item_id") if key in case}
+                                 | {"user_words": str(case.get("user_words", ""))[:160]})
+        if not os.environ.get("CUTBRIDGE_MEMORY"):
+            mismatch = bridge.status().get("home_mismatch")
+            if mismatch:
+                others, seen = [], set()
+                for key in ("extension_home", "heartbeat_home"):
+                    other = mismatch.get(key)
+                    if other:
+                        norm = os.path.normcase(os.path.normpath(other))
+                        if norm not in seen:
+                            seen.add(norm)
+                            others.append(other)
+                if others:
+                    candidates = ", ".join(str(Path(other).parent / "memory") for other in others)
+                    warnings.append(f"Memory follows the CutBridge home (CUTBRIDGE_MEMORY is not set), and the connector home differs "
+                                    f"({', '.join(others)}); earlier cases may live in {candidates}. Set CUTBRIDGE_MEMORY to pin one folder.")
+                elif mismatch.get("sidecar_error"):
+                    warnings.append(f"Memory follows the CutBridge home (CUTBRIDGE_MEMORY is not set), and CutBridge.home could not be read "
+                                    f"({mismatch['sidecar_error']}); earlier cases may live beside another mailbox. Set CUTBRIDGE_MEMORY to pin one folder.")
+                else:
+                    warnings.append("Memory follows the CutBridge home (CUTBRIDGE_MEMORY is not set), and the connector home configuration has a mismatch; "
+                                    "earlier cases may live beside another mailbox. Set CUTBRIDGE_MEMORY to pin one folder.")
+        return {"cases": cases, "folder": str(folder), **({"warnings": warnings} if warnings else {})}
     if action == "get":
         return {"case": _case(folder, arguments["id"])}
     if action == "narrow":
