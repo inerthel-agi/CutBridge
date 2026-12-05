@@ -1205,6 +1205,10 @@ namespace CutBridge.VegasConnector
             catch (Exception error)
             {
                 Dictionary<string, object> diagnostic = FailureDiagnostic(action);
+                ActionFailureException partial = error as ActionFailureException;
+                if (partial != null && partial.Details != null)
+                    foreach (KeyValuePair<string, object> item in partial.Details)
+                        if (!diagnostic.ContainsKey(item.Key)) diagnostic[item.Key] = item.Value;
                 bool? changed = null; object flag;
                 if (diagnostic.TryGetValue("timeline_changed", out flag) && flag is bool) changed = (bool)flag;
                 // Guard refusals leave the timeline untouched; only uncertain failures need inspection advice.

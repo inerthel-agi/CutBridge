@@ -727,6 +727,36 @@ class ServerTests(unittest.TestCase):
         self.assertIn("its own render or operation", str(refused_plain.exception))
         self.assertIn("peaks", str(refused_plain.exception).lower())
 
+    def test_failed_reply_preserves_partial_added_events_and_started_proxies(self):
+        clips_job = uuid.uuid4().hex
+        write_json(self.home / "responses" / f"{clips_job}.json", {
+            "id": clips_job, "state": "failed",
+            "result": {
+                "action": "add_clips", "project_token": "a" * 32,
+                "revision_before": "0" * 16, "revision_after": "1" * 16, "timeline_changed": True,
+                "added_events": [{"track_index": 0, "event_index": 0, "event_id": "77", "type": "video"}],
+            },
+            "error": "boom. 1 event was already added before this failure (see added_events).",
+        })
+        clips_status = self.bridge.job_status(clips_job)
+        self.assertEqual(clips_status["state"], "failed")
+        self.assertEqual(clips_status["result"]["added_events"],
+                         [{"track_index": 0, "event_index": 0, "event_id": "77", "type": "video"}])
+
+        proxy_job = uuid.uuid4().hex
+        write_json(self.home / "responses" / f"{proxy_job}.json", {
+            "id": proxy_job, "state": "failed",
+            "result": {
+                "action": "generate_proxies", "project_token": "a" * 32, "revision_before": None,
+                "started": [{"path": "C:\\media\\a.mp4", "proxy": "C:\\media\\a.mp4.sfvp0", "exists": False}],
+            },
+            "error": "boom. 1 proxy was already started before this failure (see started).",
+        })
+        proxy_status = self.bridge.job_status(proxy_job)
+        self.assertEqual(proxy_status["state"], "failed")
+        self.assertEqual(proxy_status["result"]["started"],
+                         [{"path": "C:\\media\\a.mp4", "proxy": "C:\\media\\a.mp4.sfvp0", "exists": False}])
+
 
 if __name__ == "__main__":
     unittest.main()

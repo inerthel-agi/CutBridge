@@ -483,6 +483,50 @@ namespace CutBridge.VegasConnector
                 string thrown = Submit(home, "get_project", none, 0, 120);
                 bridge.Tick();
                 Assert(Protocol.String(Response(home, thrown), "state") == "failed" && Protocol.String(Response(home, thrown), "error").Contains("boom") && bridge.IsRunning, "throwing executor fails the job, not the connector");
+
+                // A6 / B5: partial failure details carried by ActionFailureException appear in the failed reply result without overwriting core diagnostics.
+                int revCalls = 0;
+                bridge.RevisionReader = delegate { return (++revCalls == 1) ? "rev0" : "rev1"; };
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
+                {
+                    List<object> partialAdded = new List<object>
+                    {
+                        new Dictionary<string, object> { { "track_index", 0 }, { "event_index", 0 }, { "event_id", "77" }, { "type", "video" } }
+                    };
+                    throw new ActionFailureException("clip 2 failed. 1 event was already added before this failure (see added_events).",
+                        new Dictionary<string, object> { { "added_events", partialAdded }, { "action", "spoofed" } },
+                        new InvalidOperationException("clip 2 failed."));
+                };
+                string partialClips = Submit(home, "add_clips", none, 0, 120);
+                bridge.Tick();
+                reply = Response(home, partialClips);
+                Dictionary<string, object> partialClipResult = Protocol.Object(reply["result"], "result");
+                object[] addedEvents = partialClipResult.ContainsKey("added_events") ? partialClipResult["added_events"] as object[] : null;
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(partialClipResult, "action") == "add_clips"
+                    && Protocol.String(partialClipResult, "revision_before") == "rev0" && Protocol.String(partialClipResult, "revision_after") == "rev1"
+                    && Protocol.Boolean(partialClipResult, "timeline_changed", false)
+                    && addedEvents != null && addedEvents.Length == 1
+                    && Protocol.String(Protocol.Object(addedEvents[0], "event"), "event_id") == "77",
+                    "A6: failed add_clips reply preserves added_events alongside revision diagnostics without overwriting action");
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
+                {
+                    List<object> partialProxies = new List<object>
+                    {
+                        new Dictionary<string, object> { { "path", "C:\\media\\a.mp4" }, { "proxy", "C:\\media\\a.mp4.sfvp0" }, { "exists", false } }
+                    };
+                    throw new ActionFailureException("proxy 2 failed. 1 proxy was already started before this failure (see started).",
+                        new Dictionary<string, object> { { "started", partialProxies } },
+                        new InvalidOperationException("proxy 2 failed."));
+                };
+                string partialProxyJob = Submit(home, "generate_proxies", none, 0, 120);
+                bridge.Tick();
+                reply = Response(home, partialProxyJob);
+                Dictionary<string, object> partialProxyResult = Protocol.Object(reply["result"], "result");
+                object[] startedProxies = partialProxyResult.ContainsKey("started") ? partialProxyResult["started"] as object[] : null;
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(partialProxyResult, "action") == "generate_proxies"
+                    && startedProxies != null && startedProxies.Length == 1
+                    && Protocol.String(Protocol.Object(startedProxies[0], "proxy"), "path") == "C:\\media\\a.mp4",
+                    "B5: failed generate_proxies reply preserves started proxies");
                 executed = 0;
                 bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline) { executed++; return new Dictionary<string, object>(); };
                 bridge.RevisionReader = delegate { throw new NullReferenceException("no project"); };

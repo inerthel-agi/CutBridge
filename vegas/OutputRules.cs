@@ -606,8 +606,12 @@ namespace CutBridge.VegasConnector
         {
             const double slack = 1e-6;
             for (int i = 1; i < cues.Count; i++)
+            {
+                if (cues[i][0] < cues[i - 1][0] - slack)
+                    return "Cue " + i + " is out of order: it starts at " + N(cues[i][0]) + " s, before cue " + (i - 1) + " starts at " + N(cues[i - 1][0]) + " s. Sort cues by start time.";
                 if (cues[i][0] < cues[i - 1][1] - slack)
-                    return "Cue " + i + " starts at " + N(cues[i][0]) + " s, before cue " + (i - 1) + " ends at " + N(cues[i - 1][1]) + " s.";
+                    return "Cue " + i + " overlaps cue " + (i - 1) + ": it starts at " + N(cues[i][0]) + " s, before cue " + (i - 1) + " ends at " + N(cues[i - 1][1]) + " s.";
+            }
             foreach (double[] cue in cues)
                 foreach (double[] ev in occupied)
                     if (cue[0] < ev[1] - slack && ev[0] < cue[1] - slack)
@@ -915,6 +919,165 @@ namespace CutBridge.VegasConnector
         internal static bool CanClosePanel(bool busy, bool awaitingApproval)
         {
             return !busy || awaitingApproval;
+        }
+
+        // ---- Validation and rollback rules (Batch 6) ------------------------------------------------------
+
+        internal sealed class EffectParameterInfo
+        {
+            internal string Type;
+            internal bool CanAnimate;
+            internal string[] Choices;
+        }
+
+        internal sealed class EffectParameterRequest
+        {
+            internal string Name, Field;
+            internal double Number;
+            internal string Choice;
+            internal double[] Color;
+            internal double[] KeyframeTimes;
+        }
+
+        // Parameter keyframe times (seconds from the event start): strictly increasing and inside the target duration.
+        internal static string ParameterKeyframeTimeProblem(double time, double previous, double duration)
+        {
+            if (time <= previous) return "Parameter keyframe times must be strictly increasing.";
+            if (time > duration + 0.000001) return "Parameter keyframe time " + N(time) + " s is beyond the target duration (" + N(duration) + " s).";
+            return null;
+        }
+
+        // Validates every parameter in a batch against the effect's OFX descriptors before any preset or parameter is written.
+        internal static string ValidateEffectParameters(string plugInName, bool isOfx,
+            IDictionary<string, EffectParameterInfo> available, string availableText,
+            IList<EffectParameterRequest> requests, double duration)
+        {
+            if (requests == null || requests.Count == 0) return null;
+            if (!isOfx) return "Plug-in '" + plugInName + "' has no OFX parameters; use a preset.";
+            foreach (EffectParameterRequest req in requests)
+            {
+                EffectParameterInfo info;
+                if (available == null || !available.TryGetValue(req.Name, out info) || info == null)
+                    return "Plug-in '" + plugInName + "' has no parameter '" + req.Name + "'." + (String.IsNullOrEmpty(availableText) ? "" : " " + availableText);
+                string wrong = "Parameter '" + req.Name + "' is " + info.Type + "; supply a matching value field.";
+                if (req.Field == "keyframes")
+                {
+                    if (info.Type != "Double" || !info.CanAnimate)
+                        return "Only animatable Double parameters take keyframes. " + wrong;
+                    double previous = -1;
+                    if (req.KeyframeTimes != null)
+                        foreach (double time in req.KeyframeTimes)
+                        {
+                            string problem = ParameterKeyframeTimeProblem(time, previous, duration);
+                            if (problem != null) return problem;
+                            previous = time;
+                        }
+                }
+                else if (req.Field == "number")
+                {
+                    if (info.Type != "Double" && !(info.Type == "Integer" && req.Number == Math.Floor(req.Number) && req.Number >= Int32.MinValue && req.Number <= Int32.MaxValue))
+                        return wrong;
+                }
+                else if (req.Field == "boolean")
+                {
+                    if (info.Type != "Boolean") return wrong;
+                }
+                else if (req.Field == "choice")
+                {
+                    if (info.Type != "Choice") return wrong;
+                    bool found = false;
+                    if (info.Choices != null)
+                        foreach (string candidate in info.Choices)
+                            if (candidate == req.Choice) { found = true; break; }
+                    if (!found) return "Parameter '" + req.Name + "' has no choice '" + req.Choice + "'.";
+                }
+                else if (req.Field == "color")
+                {
+                    if (req.Color == null || req.Color.Length < 3 || req.Color.Length > 4) return "color needs 3 or 4 numbers.";
+                    foreach (double channel in req.Color)
+                        if (channel < 0 || channel > 1) return "color channels are 0..1.";
+                    if (info.Type != "RGBA" && info.Type != "RGB") return wrong;
+                }
+                else if (req.Field == "text")
+                {
+                    if (info.Type != "String") return wrong;
+                }
+                else if (req.Field == "point")
+                {
+                    if (info.Type != "Double2D") return wrong;
+                }
+                else return wrong;
+            }
+            return null;
+        }
+
+        // Matches every requested pan/crop keyframe time to a distinct stored VEGAS keyframe within tolerance (seconds)
+        // before any keyframe bounds are written.
+        internal static string MatchKeyframeTimes(IList<double> requested, IList<double> stored, double tolerance, out int[] matchedIndices)
+        {
+            matchedIndices = new int[requested.Count];
+            bool[] used = new bool[stored.Count];
+            for (int i = 0; i < requested.Count; i++)
+            {
+                int best = -1; double bestDiff = tolerance;
+                for (int j = 0; j < stored.Count; j++)
+                {
+                    if (used[j]) continue;
+                    double diff = Math.Abs(stored[j] - requested[i]);
+                    if (diff < bestDiff) { best = j; bestDiff = diff; }
+                }
+                if (best < 0) return "VEGAS did not keep the keyframe at " + N(requested[i]) + " s.";
+                used[best] = true;
+                matchedIndices[i] = best;
+            }
+            return null;
+        }
+
+        // Combines a primary action error with any rollback failures so partial cleanup errors are never swallowed.
+        internal static string RollbackFailureMessage(string primaryError, IList<string> rollbackErrors)
+        {
+            if (rollbackErrors == null || rollbackErrors.Count == 0) return primaryError;
+            string[] parts = new string[rollbackErrors.Count];
+            for (int i = 0; i < rollbackErrors.Count; i++) parts[i] = rollbackErrors[i];
+            return primaryError + " Rollback also failed: " + String.Join("; ", parts) + ".";
+        }
+
+        // Appends a short note when a mid-loop failure leaves earlier items in place (add_clips) or running (generate_proxies).
+        internal static string PartialProgressMessage(string primaryError, int count, string singular, string plural, string field)
+        {
+            if (count <= 0) return primaryError;
+            string noun = count == 1 ? singular : plural;
+            return primaryError + " " + count.ToString(CultureInfo.InvariantCulture) + " " + noun + " before this failure (see " + field + ").";
+        }
+
+        // Exact timecode comparison (nanoseconds): any drift on PlaybackRate change is restored so sub-0.5 ms error never accumulates.
+        internal static bool ShouldRestoreTime(long currentNanos, long expectedNanos)
+        {
+            return currentNanos != expectedNanos;
+        }
+
+        // Candidate keys for removing a generated Media from VEGAS's MediaPool: try KeyString first, then FilePath if distinct.
+        internal static List<string> GeneratedMediaKeys(string keyString, string filePath)
+        {
+            List<string> keys = new List<string>();
+            if (!String.IsNullOrEmpty(keyString)) keys.Add(keyString);
+            if (!String.IsNullOrEmpty(filePath) && !keys.Contains(filePath)) keys.Add(filePath);
+            return keys;
+        }
+
+        // Guard before MediaPool.Remove(key): only remove when the pool entry resolved for `key` has the exact MediaID we created.
+        internal static bool CanRemovePooledMedia(bool valid, string key, uint? foundMediaId, uint createdMediaId)
+        {
+            return valid && !String.IsNullOrEmpty(key) && foundMediaId != null && foundMediaId.Value == createdMediaId;
+        }
+
+        // Indices of extra takes added after `countBefore`, ordered back-to-front (VEGAS invalidates later Take indices on removal).
+        internal static List<int> ExtraTakeIndices(int countBefore, int countAfter)
+        {
+            List<int> indices = new List<int>();
+            if (countBefore < 0 || countAfter <= countBefore) return indices;
+            for (int i = countAfter - 1; i >= countBefore; i--) indices.Add(i);
+            return indices;
         }
     }
 

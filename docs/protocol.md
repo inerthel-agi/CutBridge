@@ -360,6 +360,9 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   indices among tracks of that type, not absolute project indices. Create missing
   tracks up to index 31. Images may have an explicitly supplied duration. Preflight
   ALL clips before any timeline mutation. Add events; do not clear existing ones.
+  When a failure occurs mid-loop after events were already added, those events
+  stay on the timeline and the `failed` reply lists them under
+  `result.added_events` (same item shape as the completed receipt).
 - `edit_event`: `{event_id?,track_index?,event_index?,start?,duration?,offset?,
   mute?,fade_in?,fade_out?}`. Apply only supplied fields to that event. Fade
   lengths must not exceed duration. Preflight before mutating.
@@ -377,22 +380,28 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   with points is kept unless `replace_envelope` is true. A point at 0 s that
   VEGAS keeps after `Clear` is overwritten; when the first requested point is
   later, the 0 s point takes its level. A failed call removes an envelope it
-  created. The reply is read back from VEGAS.
+  created, or restores the previous volume and cleared envelope points, and
+  reports any rollback failure in `error`. The reply is read back from VEGAS.
 - `set_event_speed`: `{event_id|indices, rate, include_group?}`, 0.1..4. Keeps
-  the event's start, length and first source frame. `Take.Offset` is stored in
+  the event's exact start, exact length (restored on any timecode drift) and
+  first source frame. `Take.Offset` is stored in
   event time: the source position is `Take.Offset x PlaybackRate` (measured), so
   the tool rewrites the offset as `source / rate`. `get_project` `offset` and
   `edit_event` `offset` are source seconds for any rate. `include_group: true`
   also sets every event grouped with it (the sound added with a clip) in the same
-  undo entry; every target is checked before any change. The receipt's `events`
+  undo entry; every target is checked before any change, and a mid-group failure
+  restores earlier targets to their exact previous rate, offset, length and
+  start (reporting any rollback error in `error`). The receipt's `events`
   lists each changed event with its rate and source offset, and for audio events
   the `stretch_method` and `pitch_lock` read back from VEGAS (VEGAS keeps the
   pitch: live check 11).
 - `set_event_motion`: `{event_id|indices, keyframes:[{time, x, y, width,
   height, interpolation?}], replace?}`. Source-pixel rectangles, origin top-left,
   times from the event start, first at 0, up to 16. Refuses to replace a
-  non-default pan/crop unless `replace` is true. Values are written through the
-  keyframes VEGAS stored (matched by position) and read back.
+  non-default pan/crop unless `replace` is true. Every requested keyframe is
+  matched against the keyframes VEGAS stored (distinct match within 0.0005 s)
+  before any bounds are written; a failure restores the previous keyframes (and
+  reports any rollback error in `error`), and successful values are read back.
 - `add_clips` clip field `alpha?: none|straight|premultiplied` sets the media's
   `VideoStream.AlphaChannel` (shared by every event of that file). The receipt
   reports the resulting mode; `probe_media` reports the detected one.
@@ -457,7 +466,7 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   (default 48), braces and backslashes escaped and non-ASCII characters as `\uN?`. The size is not in pixels: at
   3840x2160, 120 gave letters about 980 px tall (45% of the frame), so 24 is about 9% (measured 2026-10-22, one
   resolution only). `parameters` (same kinds as
-  `add_effect`) style the generator: TextColor, Location, Alignment, Scale, Outline*, Shadow* for titles. The
+  `add_effect`, validated before writing) style the generator: TextColor, Location, Alignment, Scale, Outline*, Shadow* for titles. A failure removes the event, the generated media from the media pool and any track created. The
   generator's settings are covered by the revision.
 - `add_generated`, `snapshot` and `preview_effect` are refused, with nothing changed, while VEGAS's preference "Close media
   files when not the active application" is on (read at the call). Measured 2026-10-22 with VEGAS in the background:
@@ -485,7 +494,7 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   (640,360-1920,1080 on 2560x1440 became 960,540-2880,1620 on 3840x2160), so the framing is kept, and another event on
   the old media was left alone. `Media.ReplaceWith` is not used (E_UNEXPECTED on a shared media). Every item is checked
   first (media readable, the event's stream type present, source long enough); a failure while adding takes puts every
-  event back on its old take; an old take that cannot be removed stays inactive and is listed in `old_takes_kept`. The
+  event back on its old take (including removing any take partly added by a throwing `AddTake`, and reporting any rollback error in `error`); an old take that cannot be removed stays inactive and is listed in `old_takes_kept`. The
   receipt gives each event's old and new path, offset and pan/crop box before and after.
 - `set_event_velocity`: `{event_id|indices, points:[{time, speed, curve?}], replace?}`, a speed ramp (VEGAS's velocity
   envelope) on a video event whose playback rate is 1. `speed` is -1..10 (1 normal, 0.25 slow, -1 reverse), `time` from the
@@ -514,8 +523,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   `video_track`, a new video track named "CutBridge Subtitles" is created at index 0 so the titles draw over the footage
   (typed tracks are otherwise added below the others) and every other track index moves down by one. `video_track`
   names an existing non-adjustment video track instead; it is refused before any change when one of its events
-  overlaps a cue. Cues must be in order and must not overlap (two titles overlapping on one track crossfade); the
-  server shortens overlaps first. A failure removes the events added and the track created. Refused while "Close
+  overlaps a cue. Cues must be in chronological order (out-of-order cues are refused as out of order, not as an overlap) and must not overlap (two titles overlapping on one track crossfade); the
+  server shortens overlaps first. A failure removes the events added, their generated media from the media pool and the track created. Refused while "Close
   media files when not the active application" is on, like `add_generated`. The receipt gives `track_index`,
   `created_track`, `added`, each event's `event_id`, `start` and `duration`, and the first title's parameters read
   back. The size counts against the frame's short side (unchanged in landscape; on a portrait frame the title is drawn
@@ -527,7 +536,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   checked in VEGAS on 2026-11-13 (connectors 186d092c, then 9587f3bc for the move of tall blocks).
 - `generate_proxies`: `{paths}`, video files already in the project. `Media.GenerateVideoProxy` returned in 19 ms and
   VEGAS wrote `<file>.sfvp0` next to the source in the background (3.9 MB for a 0.5 s 4K clip). Renders use the originals.
-  It is a write (the files appear next to the sources) but not a timeline change.
+  It is a write (the files appear next to the sources) but not a timeline change. When a later file fails after earlier
+  proxies were already started, the `failed` reply lists them under `result.started` (same `{path, proxy, exists}` item shape as the completed reply).
 - `new_project`: `{discard_changes?}`. `Vegas.NewProject(false, false)`: no dialog (measured, about 0.1 s). Refused
   when the open project has unsaved changes unless `discard_changes` is true, which only the user can ask for. The
   project token is renewed; the new project has VEGAS's defaults (1920x1080 at 29.97 in the probe), so call
@@ -558,10 +568,12 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
 - `set_effect`: `{event_id|indices | track_index alone, index, plugin, preset?,
   parameters?}`. Changes an effect already in the chain, guarded like
   `remove_effect` (index plus the plug-in name read from `get_project`
-  `detail=true`). Applies the exact preset, then the parameters (same kinds as
-  `add_effect`). A parameter that fails leaves the earlier ones applied; the
-  failure reports `revision_after`. The receipt lists the chain and the
-  effect's parameters read back.
+  `detail=true`). Parameter names, types, choices, colour channels and keyframe
+  times/interpolations are validated up front before applying the preset or any
+  parameter (same kinds as `add_effect`). A runtime VEGAS failure while setting
+  a later parameter leaves the earlier ones applied; the failure reports
+  `revision_after`. The receipt lists the chain and the effect's parameters read
+  back.
   With `generator: true` instead of `index` (an event only, by `event_id` or
   indices; `include_shared?`, `text?`, `font?`, `size?` with the bounds of
   `add_generated`), it changes the event's generated media in place: a title's
@@ -574,8 +586,9 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   media shown by several events (all takes counted) is refused with their
   `event_id`s unless `include_shared: true`. The event's length, fades, effects,
   pan/crop and the parameters not named are not touched. The receipt is the
-  event's, plus `generator`, `parameters`, `shared_by` and `shared_events`. A
-  failure keeps what was already set, as above. Checked in VEGAS 23 on
+  event's, plus `generator`, `parameters`, `shared_by` and `shared_events`.
+  Parameters are validated up front before applying the preset, `text` or any
+  parameter; a runtime VEGAS failure keeps what was already set, as above. Checked in VEGAS 23 on
   2026-11-12 (connector 0f9f3daa, then f1eae2e0 for the solid-colour refusal;
   [verification.md](verification.md)): text, font and size, parameters, a solid
   colour, refusals and shared media. Not checked: a `preset` on a generator, a

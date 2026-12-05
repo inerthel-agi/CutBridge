@@ -66,6 +66,7 @@ namespace CutBridge.VegasConnector
                 Merge();
                 Containers(directory);
                 SnapshotAndPanelRules();
+                MutationValidationAndRollback();
                 Console.WriteLine("OutputRules checks passed: " + checks);
                 return 0;
             }
@@ -266,6 +267,10 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.FingerprintValue("a,b") != OutputRules.FingerprintValue("a") + "," + OutputRules.FingerprintValue("b"), "a string cannot imitate two values");
             Assert(OutputRules.FingerprintValue(0.1) != OutputRules.FingerprintValue(0.1000001), "a small parameter change changes the fingerprint");
             Assert(!OutputRules.EnvelopeProblem(1, 0, 2, new List<double[]> { new double[] { 1.5, 6.5 } }).Contains(","), "envelope message under fr-FR");
+            string frSub = OutputRules.SubtitleConflict(new List<double[]> { new double[] { 5.5, 6.5 }, new double[] { 1.25, 2.5 } }, new List<double[]>());
+            Assert(frSub.Contains("1.25 s") && frSub.Contains("5.5 s") && !frSub.Contains("1,25") && !frSub.Contains("5,5"), "subtitle out-of-order message uses invariant decimals under fr-FR");
+            int[] frMatched;
+            Assert(!OutputRules.MatchKeyframeTimes(new[] { 1.25 }, new[] { 0.0 }, 0.0005, out frMatched).Contains(","), "keyframe match message under fr-FR");
             Assert(OutputRules.FrameRateVerdict(59.94, 60) == 1, "frame rate verdict under fr-FR");
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture; Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
         }
@@ -373,7 +378,11 @@ namespace CutBridge.VegasConnector
             Assert(Math.Abs(OutputRules.KeepInside(0.85, 0.32, 0.02) - 0.66) < 1e-9, "a tall block near the top moves down just enough");
             Assert(OutputRules.KeepInside(0.15, 0.6, 0.02) == 0.5, "a block taller than the frame is centred");
             Assert(OutputRules.SubtitleConflict(cues, free) == null, "touching cues on an empty track pass");
-            Assert(OutputRules.SubtitleConflict(new List<double[]> { new double[] { 0, 1.2 }, new double[] { 1, 2 } }, free).StartsWith("Cue 1"), "overlapping cues are refused");
+            string overlap = OutputRules.SubtitleConflict(new List<double[]> { new double[] { 0, 1.2 }, new double[] { 1, 2 } }, free);
+            Assert(overlap != null && overlap.StartsWith("Cue 1") && overlap.Contains("overlaps"), "overlapping cues are refused with an overlap message");
+            string unordered = OutputRules.SubtitleConflict(new List<double[]> { new double[] { 5, 6 }, new double[] { 1, 2 } }, free);
+            Assert(unordered != null && unordered.StartsWith("Cue 1") && unordered.Contains("out of order") && !unordered.Contains("overlap")
+                && unordered.Contains("1 s") && unordered.Contains("5 s"), "B8: non-overlapping out-of-order cues report out-of-order instead of overlap");
             Assert(OutputRules.SubtitleConflict(cues, new List<double[]> { new double[] { 2, 4 } }).Contains("already on that track"), "a clip under a cue is refused");
             Assert(OutputRules.SubtitleConflict(cues, new List<double[]> { new double[] { 2.5, 4 } }) == null, "an event right after the last cue passes");
         }
@@ -616,6 +625,120 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.CanClosePanel(false, false), "idle panel can close");
             Assert(OutputRules.CanClosePanel(true, true), "panel awaiting render approval can close");
             Assert(!OutputRules.CanClosePanel(true, false), "panel blocks close while a command executes");
+        }
+
+        private static void MutationValidationAndRollback()
+        {
+            // A2: effect parameter batch and keyframe validation runs across all parameters before any write.
+            Assert(OutputRules.ParameterKeyframeTimeProblem(0, -1, 5) == null && OutputRules.ParameterKeyframeTimeProblem(5.0000005, 0, 5) == null,
+                "A2: valid parameter keyframe times pass");
+            Assert(OutputRules.ParameterKeyframeTimeProblem(1, 1, 5).Contains("strictly increasing"), "A2: equal parameter keyframe times refused");
+            Assert(OutputRules.ParameterKeyframeTimeProblem(6, 1, 5).Contains("beyond the target duration (5 s)"), "A2: parameter keyframe beyond duration refused");
+
+            Dictionary<string, OutputRules.EffectParameterInfo> fxParams = new Dictionary<string, OutputRules.EffectParameterInfo>(StringComparer.Ordinal)
+            {
+                { "Brightness", new OutputRules.EffectParameterInfo { Type = "Double", CanAnimate = true } },
+                { "Mode", new OutputRules.EffectParameterInfo { Type = "Choice", CanAnimate = false, Choices = new[] { "Normal", "Vivid" } } },
+                { "Steps", new OutputRules.EffectParameterInfo { Type = "Integer", CanAnimate = false } },
+                { "Color", new OutputRules.EffectParameterInfo { Type = "RGBA", CanAnimate = false } },
+                { "Tint", new OutputRules.EffectParameterInfo { Type = "RGB", CanAnimate = false } },
+                { "Static", new OutputRules.EffectParameterInfo { Type = "Double", CanAnimate = false } },
+                { "Enabled", new OutputRules.EffectParameterInfo { Type = "Boolean", CanAnimate = false } },
+                { "Location", new OutputRules.EffectParameterInfo { Type = "Double2D", CanAnimate = false } },
+                { "Text", new OutputRules.EffectParameterInfo { Type = "String", CanAnimate = false } }
+            };
+            List<OutputRules.EffectParameterRequest> validBatch = new List<OutputRules.EffectParameterRequest>
+            {
+                new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "keyframes", KeyframeTimes = new[] { 0.0, 1.5, 4.0 } },
+                new OutputRules.EffectParameterRequest { Name = "Mode", Field = "choice", Choice = "Vivid" },
+                new OutputRules.EffectParameterRequest { Name = "Steps", Field = "number", Number = 3 },
+                new OutputRules.EffectParameterRequest { Name = "Color", Field = "color", Color = new[] { 1.0, 0.5, 0.0, 1.0 } },
+                new OutputRules.EffectParameterRequest { Name = "Tint", Field = "color", Color = new[] { 0.2, 0.3, 0.4 } },
+                new OutputRules.EffectParameterRequest { Name = "Enabled", Field = "boolean" },
+                new OutputRules.EffectParameterRequest { Name = "Location", Field = "point" },
+                new OutputRules.EffectParameterRequest { Name = "Text", Field = "text" }
+            };
+            Assert(OutputRules.ValidateEffectParameters("Glow", true, fxParams, "Available parameters: Brightness.", validBatch, 4.0) == null,
+                "A2: valid multi-parameter batch passes upfront validation");
+            List<OutputRules.EffectParameterRequest> badThird = new List<OutputRules.EffectParameterRequest>
+            {
+                new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "number", Number = 0.2 },
+                new OutputRules.EffectParameterRequest { Name = "Mode", Field = "choice", Choice = "Normal" },
+                new OutputRules.EffectParameterRequest { Name = "Missing", Field = "number", Number = 1 }
+            };
+            string missingError = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "Available parameters: Brightness, Mode.", badThird, 4.0);
+            Assert(missingError != null && missingError.Contains("no parameter 'Missing'") && missingError.Contains("Available parameters"),
+                "A2: bad third parameter fails whole batch before any write");
+            string badChoice = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Mode", Field = "choice", Choice = "Nope" } }, 4.0);
+            Assert(badChoice != null && badChoice.Contains("no choice 'Nope'"), "A2: unknown choice refused upfront");
+            string badInt = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Steps", Field = "number", Number = 2.5 } }, 4.0);
+            Assert(badInt != null && badInt.Contains("Integer"), "A2: non-integer for Integer parameter refused upfront");
+            string badColor = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Color", Field = "color", Color = new[] { 1.2, 0.0, 0.0 } } }, 4.0);
+            Assert(badColor != null && badColor.Contains("0..1"), "A2: out-of-range color channel refused upfront");
+            string badKeyframe = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "keyframes", KeyframeTimes = new[] { 0.0, 2.0, 5.5 } } }, 4.0);
+            Assert(badKeyframe != null && badKeyframe.Contains("beyond the target duration"), "A2: late out-of-bounds keyframe fails whole batch before first keyframe");
+            string notAnim = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Static", Field = "keyframes", KeyframeTimes = new[] { 0.0 } } }, 4.0);
+            Assert(notAnim != null && notAnim.Contains("animatable Double"), "A2: non-animatable Double parameter refuses keyframes upfront");
+            string notOfx = OutputRules.ValidateEffectParameters("Legacy", false, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "number", Number = 0 } }, 4.0);
+            Assert(notOfx != null && notOfx.Contains("no OFX parameters"), "A2: non-OFX plug-in refused upfront");
+
+            // A4: all requested pan/crop keyframes must match distinct stored VEGAS keyframes before any bounds are mutated.
+            int[] matched;
+            Assert(OutputRules.MatchKeyframeTimes(new[] { 0.0, 2.0, 4.0 }, new[] { 0.0, 2.0001, 4.0 }, 0.0005, out matched) == null
+                && matched[0] == 0 && matched[1] == 1 && matched[2] == 2, "A4: all keyframes within tolerance match distinctly");
+            string unmatched = OutputRules.MatchKeyframeTimes(new[] { 0.0, 1.5, 3.0 }, new[] { 0.0, 1.504, 3.0 }, 0.0005, out matched);
+            Assert(unmatched != null && unmatched.Contains("1.5 s"), "A4: snapped keyframe outside 0.0005 s fails before mutating keyframe 0");
+            string duplicate = OutputRules.MatchKeyframeTimes(new[] { 0.0, 0.0002 }, new[] { 0.0 }, 0.0005, out matched);
+            Assert(duplicate != null && duplicate.Contains("0.0002 s"), "A4: two requested keyframes cannot alias one stored keyframe");
+
+            // A3 / A4 / A5 / B7: rollback errors are appended to the primary error instead of swallowed.
+            Equal("primary", OutputRules.RollbackFailureMessage("primary", new List<string>()), "A5: clean rollback keeps primary error unchanged");
+            string combined = OutputRules.RollbackFailureMessage("audio failed.", new List<string> { "event 42: locked", "event 43: E_FAIL" });
+            Assert(combined.StartsWith("audio failed.") && combined.Contains("Rollback also failed") && combined.Contains("event 42: locked") && combined.Contains("event 43: E_FAIL"),
+                "A5: failed rollback names every target whose rollback threw");
+
+            // A6 / B5: partial progress note appends count and field name only when count > 0.
+            Equal("boom.", OutputRules.PartialProgressMessage("boom.", 0, "event was already added", "events were already added", "added_events"),
+                "A6: zero added events leaves error unchanged");
+            string oneEvent = OutputRules.PartialProgressMessage("boom.", 1, "event was already added", "events were already added", "added_events");
+            Assert(oneEvent.Contains("1 event was already added") && oneEvent.Contains("added_events"), "A6: singular partial event note");
+            string sixEvents = OutputRules.PartialProgressMessage("boom.", 6, "event was already added", "events were already added", "added_events");
+            Assert(sixEvents.Contains("6 events were already added") && sixEvents.Contains("added_events"), "A6: plural partial event note");
+            string twoProxies = OutputRules.PartialProgressMessage("boom.", 2, "proxy was already started", "proxies were already started", "started");
+            Assert(twoProxies.Contains("2 proxies were already started") && twoProxies.Contains("started"), "B5: plural partial proxy note");
+
+            // A7: any length or start drift on PlaybackRate change (even below 0.0005 s) is restored.
+            Assert(!OutputRules.ShouldRestoreTime(4000000000L, 4000000000L), "A7: exact unchanged timecode skips setter");
+            Assert(OutputRules.ShouldRestoreTime(4000400000L, 4000000000L), "A7: 0.4 ms drift (below old 0.5 ms threshold) is restored");
+            Assert(OutputRules.ShouldRestoreTime(4000000001L, 4000000000L), "A7: single-tick drift is restored");
+
+            // B6: generated media pool removal tries KeyString first (then distinct FilePath) and refuses mismatched MediaIDs.
+            List<string> bothKeys = OutputRules.GeneratedMediaKeys("gen-key-1", "Titles & Text");
+            Assert(bothKeys.Count == 2 && bothKeys[0] == "gen-key-1" && bothKeys[1] == "Titles & Text", "B6: KeyString tried before display FilePath");
+            List<string> dedupKeys = OutputRules.GeneratedMediaKeys("same", "same");
+            Assert(dedupKeys.Count == 1 && dedupKeys[0] == "same", "B6: duplicate key is not tried twice");
+            List<string> fallbackKeys = OutputRules.GeneratedMediaKeys("", "C:\\a.png");
+            Assert(fallbackKeys.Count == 1 && fallbackKeys[0] == "C:\\a.png", "B6: falls back to FilePath when KeyString is empty");
+            Assert(OutputRules.GeneratedMediaKeys("", "").Count == 0 && OutputRules.GeneratedMediaKeys(null, null).Count == 0, "B6: empty when neither key exists");
+            Assert(OutputRules.CanRemovePooledMedia(true, "gen-key-1", 42u, 42u), "B6: matching MediaID allows removal");
+            Assert(!OutputRules.CanRemovePooledMedia(true, "gen-key-1", 99u, 42u), "B6: mismatched MediaID refuses removal so another pool entry is untouched");
+            Assert(!OutputRules.CanRemovePooledMedia(true, "gen-key-1", null, 42u), "B6: unresolved pool key refuses removal");
+            Assert(!OutputRules.CanRemovePooledMedia(false, "gen-key-1", 42u, 42u), "B6: invalid media refuses removal");
+
+            // B7: extra takes left by a throwing AddTake are removed back-to-front down to countBefore.
+            List<int> none = OutputRules.ExtraTakeIndices(1, 1);
+            Assert(none.Count == 0, "B7: no extra takes when count unchanged");
+            List<int> oneExtra = OutputRules.ExtraTakeIndices(1, 2);
+            Assert(oneExtra.Count == 1 && oneExtra[0] == 1, "B7: single partly-added take indexed at countBefore");
+            List<int> twoExtra = OutputRules.ExtraTakeIndices(1, 3);
+            Assert(twoExtra.Count == 2 && twoExtra[0] == 2 && twoExtra[1] == 1, "B7: multiple extra takes removed back-to-front");
+            Assert(OutputRules.ExtraTakeIndices(-1, 2).Count == 0 && OutputRules.ExtraTakeIndices(2, 1).Count == 0, "B7: invalid or smaller counts yield no removals");
         }
     }
 }

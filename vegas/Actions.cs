@@ -6,6 +6,17 @@ using ScriptPortal.Vegas;
 
 namespace CutBridge.VegasConnector
 {
+    // Thrown by an action that failed after partial effects so Bridge.Run merges those details into the failed reply's result.
+    internal sealed class ActionFailureException : InvalidOperationException
+    {
+        internal readonly Dictionary<string, object> Details;
+        internal ActionFailureException(string message, Dictionary<string, object> details, Exception inner)
+            : base(message, inner)
+        {
+            Details = details;
+        }
+    }
+
     internal sealed class Actions
     {
         private readonly Vegas vegas;
@@ -433,8 +444,21 @@ namespace CutBridge.VegasConnector
             Envelope existing = track.Envelopes.FindByType(EnvelopeType.Volume);
             if (points != null && existing != null && existing.Points.Count > 0 && !Protocol.Boolean(p, "replace_envelope", false))
                 throw new ArgumentException("The track already has volume automation; pass replace_envelope=true to replace it.");
+            List<Timecode> savedTimes = null; List<double> savedValues = null; List<CurveType> savedCurves = null;
+            if (points != null && existing != null)
+            {
+                // Validate against VEGAS's reported scale and snapshot existing points before opening the undo block or clearing.
+                double neutral = 0, max = 0, min = 0;
+                Step("reading the envelope scale", delegate { neutral = existing.Neutral; max = existing.Max; min = existing.Min; });
+                string existingProblem = OutputRules.EnvelopeProblem(neutral, min, max, points);
+                if (existingProblem != null) throw new ArgumentException("Volume envelope: " + existingProblem + ". Nothing was written.");
+                savedTimes = new List<Timecode>(); savedValues = new List<double>(); savedCurves = new List<CurveType>();
+                foreach (EnvelopePoint point in existing.Points) { savedTimes.Add(point.X); savedValues.Add(point.Y); savedCurves.Add(point.Curve); }
+            }
+            float previousVolume = track.Volume;
             Protocol.EnsureFresh(expires);
             Envelope created = null;
+            bool envelopeCleared = false, volumeChanged = false;
             using (UndoGuard undo = new UndoGuard(this, "CutBridge audio levels"))
             try
             {
@@ -447,14 +471,15 @@ namespace CutBridge.VegasConnector
                         // VEGAS keeps its own object: the one passed to Add is not valid afterwards.
                         envelope = created = track.Envelopes.FindByType(EnvelopeType.Volume);
                         if (envelope == null) throw new InvalidOperationException("VEGAS did not attach a volume envelope to the track.");
+                        // Points are written as linear gain; refuse when VEGAS reports another scale or range.
+                        // Measured in VEGAS 23: neutral 1, max 2 (+6.02 dB).
+                        double neutral = 0, max = 0, min = 0;
+                        Step("reading the envelope scale", delegate { neutral = envelope.Neutral; max = envelope.Max; min = envelope.Min; });
+                        string problem = OutputRules.EnvelopeProblem(neutral, min, max, points);
+                        if (problem != null) throw new ArgumentException("Volume envelope: " + problem + ". Nothing was written.");
                     }
-                    // Points are written as linear gain; refuse when VEGAS reports another scale or range.
-                    // Measured in VEGAS 23: neutral 1, max 2 (+6.02 dB).
-                    double neutral = 0, max = 0, min = 0;
-                    Step("reading the envelope scale", delegate { neutral = envelope.Neutral; max = envelope.Max; min = envelope.Min; });
-                    string problem = OutputRules.EnvelopeProblem(neutral, min, max, points);
-                    if (problem != null) throw new ArgumentException("Volume envelope: " + problem + ". Nothing was written.");
                     Step("clearing envelope points", delegate { envelope.Points.Clear(); });
+                    envelopeCleared = true;
                     // Measured in VEGAS 23: a point at 0 s survives Clear and cannot be added again; overwrite it.
                     for (int i = 0; i < points.Count; i++)
                     {
@@ -467,13 +492,39 @@ namespace CutBridge.VegasConnector
                     EnvelopePoint origin = envelope.Points.GetPointAtX(Time(0));
                     if (origin != null && points[0][0] > 0) Step("aligning the 0 s point", delegate { origin.Y = Linear(points[0][1]); });
                 }
-                if (p.ContainsKey("volume_db")) track.Volume = (float)Linear(gainDb);
+                if (p.ContainsKey("volume_db"))
+                {
+                    Step("setting the track volume", delegate { track.Volume = (float)Linear(gainDb); });
+                    volumeChanged = true;
+                }
                 undo.Commit();
             }
-            catch
+            catch (Exception error)
             {
-                // Remove what this call attached so a refused or failed request leaves no envelope behind.
-                if (created != null) try { track.Envelopes.Remove(created); } catch (Exception) { }
+                // Restore track gain and any cleared/created envelope so a failure leaves the previous automation intact.
+                List<string> rollbackErrors = new List<string>();
+                if (volumeChanged)
+                    try { track.Volume = previousVolume; }
+                    catch (Exception rollbackError) { rollbackErrors.Add("track volume: " + rollbackError.Message); }
+                if (created != null)
+                    try { track.Envelopes.Remove(created); }
+                    catch (Exception rollbackError) { rollbackErrors.Add("removing volume envelope: " + rollbackError.Message); }
+                else if (envelopeCleared && existing != null && savedTimes != null)
+                {
+                    try
+                    {
+                        existing.Points.Clear();
+                        for (int i = 0; i < savedTimes.Count; i++)
+                        {
+                            EnvelopePoint at = existing.Points.GetPointAtX(savedTimes[i]);
+                            if (at != null) { at.Y = savedValues[i]; at.Curve = savedCurves[i]; }
+                            else existing.Points.Add(new EnvelopePoint(savedTimes[i], savedValues[i], savedCurves[i]));
+                        }
+                    }
+                    catch (Exception rollbackError) { rollbackErrors.Add("restoring volume envelope: " + rollbackError.Message); }
+                }
+                if (rollbackErrors.Count > 0)
+                    throw new InvalidOperationException(OutputRules.RollbackFailureMessage(error.Message, rollbackErrors), error);
                 throw;
             }
             vegas.UpdateUI();
@@ -488,6 +539,15 @@ namespace CutBridge.VegasConnector
             { "linear", VideoKeyframeType.Linear }, { "hold", VideoKeyframeType.Hold }, { "slow", VideoKeyframeType.Slow },
             { "fast", VideoKeyframeType.Fast }, { "smooth", VideoKeyframeType.Smooth }, { "sharp", VideoKeyframeType.Sharp }
         };
+
+        private sealed class SavedMotionKeyframe
+        {
+            internal Timecode Position;
+            internal VideoMotionVertex TopLeft, TopRight, BottomRight, BottomLeft, Center;
+            internal VideoKeyframeType Type;
+            internal float Smoothness;
+            internal double Rotation;
+        }
 
         private static VideoMotionBounds Rectangle(double x, double y, double width, double height)
         {
@@ -526,22 +586,38 @@ namespace CutBridge.VegasConnector
                 && Math.Abs(existing[0].BottomRight.X - stream.Width) < 0.5 && Math.Abs(existing[0].BottomRight.Y - stream.Height) < 0.5;
             if (!untouched && !Protocol.Boolean(p, "replace", false))
                 throw new ArgumentException("The event already has pan/crop; pass replace=true to replace it.");
+            List<SavedMotionKeyframe> saved = new List<SavedMotionKeyframe>();
+            foreach (VideoMotionKeyframe key in existing)
+                saved.Add(new SavedMotionKeyframe
+                {
+                    Position = key.Position, TopLeft = key.TopLeft, TopRight = key.TopRight,
+                    BottomRight = key.BottomRight, BottomLeft = key.BottomLeft, Center = key.Center,
+                    Type = key.Type, Smoothness = key.Smoothness, Rotation = key.Rotation
+                });
             Protocol.EnsureFresh(expires);
+            bool mutated = false;
             using (UndoGuard undo = new UndoGuard(this, "CutBridge event motion"))
+            try
             {
+                mutated = true;   // before the step: a throw part way through the removal must still be rolled back
                 Step("removing earlier keyframes", delegate { for (int i = existing.Count - 1; i > 0; i--) existing.RemoveAt(i); });
                 for (int i = 1; i < keys.Count; i++)
                 {
                     double at = keys[i][0];
                     Step("adding keyframe " + i, delegate { existing.Add(new VideoMotionKeyframe(Time(at))); });
                 }
-                // Write through the keyframes VEGAS stored, matched by position, not through the objects passed to Add.
+                // Match every requested keyframe to VEGAS's stored keyframes before mutating any bounds.
+                List<VideoMotionKeyframe> current = new List<VideoMotionKeyframe>();
+                double[] storedTimes = new double[existing.Count];
+                for (int j = 0; j < existing.Count; j++) { current.Add(existing[j]); storedTimes[j] = Seconds(existing[j].Position); }
+                double[] requestedTimes = new double[keys.Count];
+                for (int i = 0; i < keys.Count; i++) requestedTimes[i] = keys[i][0];
+                int[] matched;
+                string matchError = OutputRules.MatchKeyframeTimes(requestedTimes, storedTimes, 0.0005, out matched);
+                if (matchError != null) throw new InvalidOperationException(matchError);
                 for (int i = 0; i < keys.Count; i++)
                 {
-                    int index = i; VideoMotionKeyframe stored = null;
-                    foreach (VideoMotionKeyframe candidate in existing)
-                        if (Math.Abs(Seconds(candidate.Position) - keys[i][0]) < 0.0005) stored = candidate;
-                    if (stored == null) throw new InvalidOperationException("VEGAS did not keep the keyframe at " + N(keys[i][0]) + " s.");
+                    int index = i; VideoMotionKeyframe stored = current[matched[i]];
                     Step("setting keyframe " + i, delegate
                     {
                         if (stored.Rotation != 0) stored.RotateBy(-stored.Rotation);
@@ -549,6 +625,48 @@ namespace CutBridge.VegasConnector
                     });
                 }
                 undo.Commit();
+            }
+            catch (Exception error)
+            {
+                List<string> rollbackErrors = new List<string>();
+                if (mutated)
+                {
+                    try
+                    {
+                        for (int i = existing.Count - 1; i > 0; i--) existing.RemoveAt(i);
+                        for (int i = 1; i < saved.Count; i++) existing.Add(new VideoMotionKeyframe(saved[i].Position));
+                        bool[] used = new bool[existing.Count];
+                        for (int i = 0; i < saved.Count; i++)
+                        {
+                            int match = -1;
+                            for (int j = 0; j < existing.Count; j++)
+                                if (!used[j] && existing[j].Position.Nanos == saved[i].Position.Nanos) { match = j; break; }
+                            if (match < 0)
+                            {
+                                double bestDiff = 0.0005;
+                                for (int j = 0; j < existing.Count; j++)
+                                {
+                                    if (used[j]) continue;
+                                    double diff = Math.Abs(Seconds(existing[j].Position) - Seconds(saved[i].Position));
+                                    if (diff < bestDiff) { match = j; bestDiff = diff; }
+                                }
+                            }
+                            if (match < 0) { rollbackErrors.Add("keyframe at " + N(Seconds(saved[i].Position)) + " s"); continue; }
+                            used[match] = true;
+                            VideoMotionKeyframe restored = existing[match];
+                            if (restored.Rotation != 0) restored.RotateBy(-restored.Rotation);
+                            restored.Bounds = new VideoMotionBounds(saved[i].TopLeft, saved[i].TopRight, saved[i].BottomRight, saved[i].BottomLeft);
+                            restored.Center = saved[i].Center;
+                            restored.Type = saved[i].Type;
+                            restored.Smoothness = saved[i].Smoothness;
+                            if (Math.Abs(restored.Rotation - saved[i].Rotation) > 0.000001) restored.Rotation = saved[i].Rotation;
+                        }
+                    }
+                    catch (Exception rollbackError) { rollbackErrors.Add("restoring pan/crop: " + rollbackError.Message); }
+                }
+                if (rollbackErrors.Count > 0)
+                    throw new InvalidOperationException(OutputRules.RollbackFailureMessage(error.Message, rollbackErrors), error);
+                throw;
             }
             vegas.UpdateUI();
             Dictionary<string, object> receipt = EventReceipt(ev);
@@ -770,75 +888,187 @@ namespace CutBridge.VegasConnector
             return values;
         }
 
-        // One parameter: a constant (number, boolean, choice, color or point) or number keyframes in seconds from the event start.
-        private void SetParameter(Effect fx, Dictionary<string, object> spec, double duration)
+        private sealed class ParsedKeyframe
         {
-            Protocol.Keys(spec, "name", "number", "boolean", "choice", "color", "point", "text", "keyframes");
-            string name = Protocol.String(spec, "name");
-            if (spec.Count != 2) throw new ArgumentException("Parameter '" + name + "' needs exactly one of number, boolean, choice, color, point, text or keyframes.");
-            if (!fx.IsOFX) throw new ArgumentException("Plug-in '" + fx.PlugIn.Name + "' has no OFX parameters; use a preset.");
-            OFXParameter parameter = fx.OFXEffect.FindParameterByName(name);
-            if (parameter == null) throw new ArgumentException("Plug-in '" + fx.PlugIn.Name + "' has no parameter '" + name + "'. " + ParameterNames(fx));
-            string wrong = "Parameter '" + name + "' is " + parameter.ParameterType + "; supply a matching value field.";
-            if (spec.ContainsKey("keyframes"))
+            internal double Time, Value;
+            internal OFXInterpolationType Type;
+        }
+
+        private sealed class ParsedParameter
+        {
+            internal OutputRules.EffectParameterRequest Request;
+            internal bool BoolValue;
+            internal string TextValue;
+            internal double[] PointValue;
+            internal List<ParsedKeyframe> Keyframes;
+        }
+
+        private static ParsedParameter TextParameter(string rtf)
+        {
+            return new ParsedParameter
             {
-                OFXDoubleParameter d = parameter as OFXDoubleParameter;
-                if (d == null || !parameter.CanAnimate) throw new ArgumentException("Only animatable Double parameters take keyframes. " + wrong);
-                double previous = -1;
-                foreach (object raw in Protocol.Array(spec, "keyframes", 64))
+                Request = new OutputRules.EffectParameterRequest { Name = "Text", Field = "text" },
+                TextValue = rtf
+            };
+        }
+
+        // Parses and validates every parameter spec (and all its keyframes) before opening an undo block or mutating VEGAS.
+        private static List<ParsedParameter> ParseParameters(object[] rawParameters, double duration)
+        {
+            List<ParsedParameter> parsed = new List<ParsedParameter>();
+            if (rawParameters == null) return parsed;
+            foreach (object raw in rawParameters)
+            {
+                Dictionary<string, object> spec = Protocol.Object(raw, "parameter");
+                Protocol.Keys(spec, "name", "number", "boolean", "choice", "color", "point", "text", "keyframes");
+                string name = Protocol.String(spec, "name");
+                if (spec.Count != 2) throw new ArgumentException("Parameter '" + name + "' needs exactly one of number, boolean, choice, color, point, text or keyframes.");
+                ParsedParameter item = new ParsedParameter { Request = new OutputRules.EffectParameterRequest { Name = name } };
+                if (spec.ContainsKey("keyframes"))
                 {
-                    Dictionary<string, object> key = Protocol.Object(raw, "keyframe");
-                    Protocol.Keys(key, "time", "number", "interpolation");
-                    double time = Protocol.Number(key, "time", 0, 2592000), value = Protocol.Number(key, "number", -1000000, 1000000);
-                    if (time <= previous) throw new ArgumentException("Parameter keyframe times must be strictly increasing.");
-                    if (time > duration + 0.000001) throw new ArgumentException("Parameter keyframe time " + N(time) + " s is beyond the target duration (" + N(duration) + " s).");
-                    string how = key.ContainsKey("interpolation") ? Protocol.String(key, "interpolation") : "linear"; OFXInterpolationType type;
-                    if (!OFXInterpolations.TryGetValue(how, out type)) throw new ArgumentException("interpolation must be linear, hold, slow, fast, smooth or sharp.");
-                    Step("setting " + name + " at " + N(time) + " s", delegate { d.SetValueAtTime(Time(time), value, type); });
-                    previous = time;
+                    item.Request.Field = "keyframes";
+                    List<ParsedKeyframe> keys = new List<ParsedKeyframe>();
+                    List<double> times = new List<double>();
+                    double previous = -1;
+                    foreach (object rawKey in Protocol.Array(spec, "keyframes", 64))
+                    {
+                        Dictionary<string, object> key = Protocol.Object(rawKey, "keyframe");
+                        Protocol.Keys(key, "time", "number", "interpolation");
+                        double time = Protocol.Number(key, "time", 0, 2592000), value = Protocol.Number(key, "number", -1000000, 1000000);
+                        string timeProblem = OutputRules.ParameterKeyframeTimeProblem(time, previous, duration);
+                        if (timeProblem != null) throw new ArgumentException(timeProblem);
+                        string how = key.ContainsKey("interpolation") ? Protocol.String(key, "interpolation") : "linear"; OFXInterpolationType type;
+                        if (!OFXInterpolations.TryGetValue(how, out type)) throw new ArgumentException("interpolation must be linear, hold, slow, fast, smooth or sharp.");
+                        keys.Add(new ParsedKeyframe { Time = time, Value = value, Type = type });
+                        times.Add(time);
+                        previous = time;
+                    }
+                    item.Keyframes = keys;
+                    item.Request.KeyframeTimes = times.ToArray();
+                }
+                else if (spec.ContainsKey("number"))
+                {
+                    item.Request.Field = "number";
+                    item.Request.Number = Protocol.Number(spec, "number", -1000000, 1000000);
+                }
+                else if (spec.ContainsKey("boolean"))
+                {
+                    item.Request.Field = "boolean";
+                    item.BoolValue = Protocol.Boolean(spec, "boolean", false);
+                }
+                else if (spec.ContainsKey("choice"))
+                {
+                    item.Request.Field = "choice";
+                    item.Request.Choice = Protocol.String(spec, "choice");
+                }
+                else if (spec.ContainsKey("color"))
+                {
+                    item.Request.Field = "color";
+                    double[] v = Numbers(spec, "color", 3, 4);
+                    foreach (double channel in v) if (channel < 0 || channel > 1) throw new ArgumentException("color channels are 0..1.");
+                    item.Request.Color = v;
+                }
+                else if (spec.ContainsKey("text"))
+                {
+                    item.Request.Field = "text";
+                    item.TextValue = Protocol.String(spec, "text");
+                }
+                else
+                {
+                    item.Request.Field = "point";
+                    item.PointValue = Numbers(spec, "point", 2, 2);
+                }
+                parsed.Add(item);
+            }
+            return parsed;
+        }
+
+        // Validates every parsed parameter against an attached effect's OFX descriptors before any preset or parameter is written.
+        private static void ValidateParametersFor(Effect fx, IList<ParsedParameter> parsed, double duration)
+        {
+            if (parsed == null || parsed.Count == 0) return;
+            List<OutputRules.EffectParameterRequest> requests = new List<OutputRules.EffectParameterRequest>(parsed.Count);
+            Dictionary<string, OutputRules.EffectParameterInfo> available = new Dictionary<string, OutputRules.EffectParameterInfo>(StringComparer.Ordinal);
+            bool anyMissing = false;
+            foreach (ParsedParameter item in parsed)
+            {
+                requests.Add(item.Request);
+                if (!fx.IsOFX || available.ContainsKey(item.Request.Name)) continue;
+                OFXParameter parameter = fx.OFXEffect.FindParameterByName(item.Request.Name);
+                if (parameter == null) { anyMissing = true; continue; }
+                string[] choices = null;
+                OFXChoiceParameter choice = parameter as OFXChoiceParameter;
+                if (choice != null)
+                {
+                    List<string> names = new List<string>();
+                    foreach (OFXChoice candidate in choice.Choices) names.Add(candidate.Name);
+                    choices = names.ToArray();
+                }
+                available[item.Request.Name] = new OutputRules.EffectParameterInfo
+                {
+                    Type = parameter.ParameterType.ToString(), CanAnimate = parameter.CanAnimate, Choices = choices
+                };
+            }
+            string plugInName = fx.PlugIn == null ? "unknown" : fx.PlugIn.Name;
+            string problem = OutputRules.ValidateEffectParameters(plugInName, fx.IsOFX, available, anyMissing ? ParameterNames(fx) : "", requests, duration);
+            if (problem != null) throw new ArgumentException(problem);
+        }
+
+        private static void ApplyParameters(Effect fx, IList<ParsedParameter> parsed)
+        {
+            foreach (ParsedParameter item in parsed) ApplyParameter(fx, item);
+        }
+
+        // One validated parameter: a constant (number, boolean, choice, color, text or point) or number keyframes in seconds from the event start.
+        private static void ApplyParameter(Effect fx, ParsedParameter item)
+        {
+            string name = item.Request.Name;
+            OFXParameter parameter = fx.OFXEffect.FindParameterByName(name);
+            if (parameter == null) throw new InvalidOperationException("Plug-in '" + (fx.PlugIn == null ? "unknown" : fx.PlugIn.Name) + "' has no parameter '" + name + "'.");
+            if (item.Request.Field == "keyframes")
+            {
+                OFXDoubleParameter d = (OFXDoubleParameter)parameter;
+                foreach (ParsedKeyframe key in item.Keyframes)
+                {
+                    ParsedKeyframe k = key;
+                    Step("setting " + name + " at " + N(k.Time) + " s", delegate { d.SetValueAtTime(Time(k.Time), k.Value, k.Type); });
                 }
             }
-            else if (spec.ContainsKey("number"))
+            else if (item.Request.Field == "number")
             {
-                double value = Protocol.Number(spec, "number", -1000000, 1000000);
                 OFXDoubleParameter d = parameter as OFXDoubleParameter; OFXIntegerParameter i = parameter as OFXIntegerParameter;
-                if (d != null) Step("setting " + name, delegate { d.Value = value; });
-                else if (i != null && value == Math.Floor(value)) Step("setting " + name, delegate { i.Value = (int)value; });
-                else throw new ArgumentException(wrong);
+                if (d != null) Step("setting " + name, delegate { d.Value = item.Request.Number; });
+                else Step("setting " + name, delegate { i.Value = (int)item.Request.Number; });
             }
-            else if (spec.ContainsKey("boolean"))
+            else if (item.Request.Field == "boolean")
             {
-                OFXBooleanParameter b = parameter as OFXBooleanParameter; if (b == null) throw new ArgumentException(wrong);
-                bool value = Protocol.Boolean(spec, "boolean", false);
-                Step("setting " + name, delegate { b.Value = value; });
+                OFXBooleanParameter b = (OFXBooleanParameter)parameter;
+                Step("setting " + name, delegate { b.Value = item.BoolValue; });
             }
-            else if (spec.ContainsKey("choice"))
+            else if (item.Request.Field == "choice")
             {
-                OFXChoiceParameter c = parameter as OFXChoiceParameter; if (c == null) throw new ArgumentException(wrong);
-                string wanted = Protocol.String(spec, "choice"); OFXChoice match = null;
-                foreach (OFXChoice candidate in c.Choices) if (candidate.Name == wanted) match = candidate;
-                if (match == null) throw new ArgumentException("Parameter '" + name + "' has no choice '" + wanted + "'.");
+                OFXChoiceParameter c = (OFXChoiceParameter)parameter;
+                OFXChoice match = null;
+                foreach (OFXChoice candidate in c.Choices) if (candidate.Name == item.Request.Choice) match = candidate;
+                if (match == null) throw new ArgumentException("Parameter '" + name + "' has no choice '" + item.Request.Choice + "'.");
                 Step("setting " + name, delegate { c.Value = match; });
             }
-            else if (spec.ContainsKey("color"))
+            else if (item.Request.Field == "color")
             {
-                double[] v = Numbers(spec, "color", 3, 4);
-                foreach (double channel in v) if (channel < 0 || channel > 1) throw new ArgumentException("color channels are 0..1.");
+                double[] v = item.Request.Color;
                 OFXRGBAParameter rgba = parameter as OFXRGBAParameter; OFXRGBParameter rgb = parameter as OFXRGBParameter;
                 if (rgba != null) Step("setting " + name, delegate { rgba.Value = new OFXColor(v[0], v[1], v[2], v.Length == 4 ? v[3] : 1); });
-                else if (rgb != null) Step("setting " + name, delegate { rgb.Value = new OFXColor(v[0], v[1], v[2]); });
-                else throw new ArgumentException(wrong);
+                else Step("setting " + name, delegate { rgb.Value = new OFXColor(v[0], v[1], v[2]); });
             }
-            else if (spec.ContainsKey("text"))
+            else if (item.Request.Field == "text")
             {
-                OFXStringParameter s = parameter as OFXStringParameter; if (s == null) throw new ArgumentException(wrong);
-                string value = Protocol.String(spec, "text");
-                Step("setting " + name, delegate { s.Value = value; });
+                OFXStringParameter s = (OFXStringParameter)parameter;
+                Step("setting " + name, delegate { s.Value = item.TextValue; });
             }
             else
             {
-                double[] v = Numbers(spec, "point", 2, 2);
-                OFXDouble2DParameter p2 = parameter as OFXDouble2DParameter; if (p2 == null) throw new ArgumentException(wrong);
+                double[] v = item.PointValue;
+                OFXDouble2DParameter p2 = (OFXDouble2DParameter)parameter;
                 Step("setting " + name, delegate { OFXDouble2D point = p2.Value; point.X = v[0]; point.Y = v[1]; p2.Value = point; });
             }
             Step("notifying " + name, delegate { parameter.ParameterChanged(); });
@@ -889,6 +1119,7 @@ namespace CutBridge.VegasConnector
                 throw new ArgumentException("Plug-in '" + plugIn.Name + "' has no preset '" + preset + "'. Call list_effects with its name.");
             object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
             RefuseParametersOn(plugIn, parameters.Length);
+            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
             Protocol.EnsureFresh(expires);
             Effect fx = null;
             int before = effects.Count;
@@ -905,8 +1136,9 @@ namespace CutBridge.VegasConnector
                     Step("reading the added effect", delegate { fx = effects[before]; });
                     if (fx.PlugIn == null || fx.PlugIn.UniqueID != plugIn.UniqueID)
                         throw new InvalidOperationException("VEGAS did not store " + plugIn.Name + " at the end of the chain.");
+                    ValidateParametersFor(fx, parsed, duration);
                     if (preset != null) Step("applying preset " + preset, delegate { fx.Preset = preset; });
-                    foreach (object raw in parameters) SetParameter(fx, Protocol.Object(raw, "parameter"), duration);
+                    ApplyParameters(fx, parsed);
                 }
                 catch (Exception)
                 {
@@ -953,8 +1185,8 @@ namespace CutBridge.VegasConnector
         }
 
         // Changes an effect already in a chain: an exact preset, then OFX parameters. Like remove_effect, the caller names the
-        // plug-in it read at that index, so a shifted chain is refused. A parameter that fails leaves the earlier ones applied:
-        // the failure reports revision_after (undo_last only reverts a completed call; VEGAS's Edit > Undo can revert this one).
+        // plug-in it read at that index, so a shifted chain is refused. Parameter names, types, choices, colours and keyframes are
+        // validated before applying the preset or writing any value; a runtime VEGAS failure on a later write still reports revision_after.
         private object SetEffect(Dictionary<string, object> p, DateTime expires)
         {
             Protocol.Keys(p, "event_id", "track_index", "event_index", "index", "plugin", "preset", "parameters", "generator", "include_shared", "text", "font", "size");
@@ -975,11 +1207,13 @@ namespace CutBridge.VegasConnector
             object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
             if (preset == null && parameters.Length == 0) throw new ArgumentException("Supply preset and/or parameters. Nothing was changed.");
             RefuseParametersOn(fx.PlugIn, parameters.Length);
+            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
+            ValidateParametersFor(fx, parsed, duration);
             Protocol.EnsureFresh(expires);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge set effect"))
             {
                 if (preset != null) Step("applying preset " + preset, delegate { fx.Preset = preset; });
-                foreach (object raw in parameters) SetParameter(fx, Protocol.Object(raw, "parameter"), duration);
+                ApplyParameters(fx, parsed);
                 undo.Commit();
             }
             vegas.UpdateUI();
@@ -992,7 +1226,7 @@ namespace CutBridge.VegasConnector
 
         // Changes an event's generated media in place (a title's text and style, a solid colour): its length, fades, effects,
         // pan/crop and the parameters not named stay. A media several events show is refused unless include_shared, since the
-        // change shows on all of them. A failure keeps what was already set, as set_effect does.
+        // change shows on all of them. All parameters are validated before applying the preset, text or any parameter.
         private object SetGenerator(Dictionary<string, object> p, DateTime expires)
         {
             if (p.ContainsKey("index")) throw new ArgumentException("Pass index (an effect in the chain) or generator: true, not both. Nothing was changed.");
@@ -1045,13 +1279,15 @@ namespace CutBridge.VegasConnector
             if (preset == null && parameters.Length == 0 && rtf == null) throw new ArgumentException("Supply preset, parameters and/or text. Nothing was changed.");
             RefuseParametersOn(generator.PlugIn, parameters.Length + (rtf == null ? 0 : 1));
             double duration = Seconds(ev.Length);
+            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
+            ValidateParametersFor(generator, parsed, duration);
             Protocol.EnsureFresh(expires);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge set generator"))
             {
                 // In add_generated's order: the preset, then the text, then the named parameters.
                 if (preset != null) Step("applying preset " + preset, delegate { generator.Preset = preset; });
-                if (rtf != null) SetParameter(generator, new Dictionary<string, object> { { "name", "Text" }, { "text", rtf } }, duration);
-                foreach (object raw in parameters) SetParameter(generator, Protocol.Object(raw, "parameter"), duration);
+                if (rtf != null) ApplyParameter(generator, TextParameter(rtf));
+                ApplyParameters(generator, parsed);
                 undo.Commit();
             }
             vegas.UpdateUI();
@@ -1110,6 +1346,12 @@ namespace CutBridge.VegasConnector
             return receipt;
         }
 
+        private sealed class SpeedSnapshot
+        {
+            internal double Source, PreviousRate;
+            internal Timecode Length, Start, Offset;
+        }
+
         // The event keeps its timeline start and duration; rate < 1 consumes less source (slow motion).
         private object SetEventSpeed(Dictionary<string, object> p, DateTime expires)
         {
@@ -1122,14 +1364,18 @@ namespace CutBridge.VegasConnector
             List<TrackEvent> targets = new List<TrackEvent> { ev };
             if (Protocol.Boolean(p, "include_group", false) && ev.IsGrouped && ev.Group != null)
                 foreach (TrackEvent other in ev.Group) if (other.EventID != ev.EventID) targets.Add(other);
-            List<double[]> before = new List<double[]>();   // source, length, start, previous rate
+            List<SpeedSnapshot> before = new List<SpeedSnapshot>();
             foreach (TrackEvent target in targets)
             {
                 if (target.Locked) throw new ArgumentException("Event " + Id(target) + " is locked. Nothing was changed.");
                 if (target.ActiveTake == null) throw new ArgumentException("Event " + Id(target) + " has no active source take. Nothing was changed.");
                 double source = SourceOffset(target);
                 ValidateSource(target.ActiveTake.Media, target.ActiveTake.MediaStream, source, Seconds(target.Length), rate);
-                before.Add(new double[] { source, Seconds(target.Length), Seconds(target.Start), target.PlaybackRate });
+                before.Add(new SpeedSnapshot
+                {
+                    Source = source, PreviousRate = target.PlaybackRate,
+                    Length = target.Length, Start = target.Start, Offset = target.ActiveTake.Offset
+                });
             }
             Protocol.EnsureFresh(expires);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge event speed"))
@@ -1140,22 +1386,28 @@ namespace CutBridge.VegasConnector
                     for (int i = 0; i < targets.Count; i++)
                     {
                         reached = i;
-                        ApplyRate(targets[i], rate, before[i][0], before[i][1], before[i][2]);
+                        ApplyRate(targets[i], rate, before[i].Source, before[i].Length, before[i].Start);
                     }
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
-                    // Best effort: each event touched goes back to its previous rate, source position, length and start. When
-                    // that succeeds the timeline is unchanged and the guard drops the empty undo entry.
+                    // Best effort: each event touched goes back to its previous rate, source offset, length and start. When
+                    // that succeeds the timeline is unchanged and the guard drops the empty undo entry; rollback errors are surfaced.
+                    List<string> rollbackErrors = new List<string>();
                     for (int i = 0; i <= reached; i++)
-                        try { ApplyRate(targets[i], before[i][3], before[i][0], before[i][1], before[i][2]); } catch (Exception) { }
+                    {
+                        try { ApplyRate(targets[i], before[i].PreviousRate, before[i].Source, before[i].Length, before[i].Start, before[i].Offset); }
+                        catch (Exception rollbackError) { rollbackErrors.Add("event " + Id(targets[i]) + ": " + rollbackError.Message); }
+                    }
+                    if (rollbackErrors.Count > 0)
+                        throw new InvalidOperationException(OutputRules.RollbackFailureMessage(error.Message, rollbackErrors), error);
                     throw;
                 }
                 undo.Commit();
             }
             vegas.UpdateUI();
             Dictionary<string, object> receipt = EventReceipt(ev);
-            receipt["rate"] = ev.PlaybackRate; receipt["previous_rate"] = before[0][3];
+            receipt["rate"] = ev.PlaybackRate; receipt["previous_rate"] = before[0].PreviousRate;
             receipt["start"] = Seconds(ev.Start); receipt["duration"] = Seconds(ev.Length);
             receipt["source_offset"] = SourceOffset(ev);
             receipt["source_seconds_used"] = Seconds(ev.Length) * ev.PlaybackRate;
@@ -1176,13 +1428,14 @@ namespace CutBridge.VegasConnector
             return receipt;
         }
 
-        // One event at a new rate, keeping its first source frame (the stored offset scales with the rate), length and start.
-        private static void ApplyRate(TrackEvent target, double rate, double source, double length, double start)
+        // One event at a new rate, keeping its first source frame (the stored offset scales with the rate), exact length and exact start.
+        private static void ApplyRate(TrackEvent target, double rate, double source, Timecode length, Timecode start, Timecode exactOffset = null)
         {
             Step("setting the playback rate of " + Id(target), delegate { target.PlaybackRate = rate; });
-            Step("restoring the source position of " + Id(target), delegate { target.ActiveTake.Offset = TakeOffset(source, rate); });
-            if (Math.Abs(Seconds(target.Length) - length) > 0.0005) Step("restoring the length of " + Id(target), delegate { target.Length = Time(length); });
-            if (Math.Abs(Seconds(target.Start) - start) > 0.0005) Step("restoring the start of " + Id(target), delegate { target.Start = Time(start); });
+            Timecode offset = exactOffset ?? TakeOffset(source, rate);
+            Step("restoring the source position of " + Id(target), delegate { target.ActiveTake.Offset = offset; });
+            if (OutputRules.ShouldRestoreTime(target.Length.Nanos, length.Nanos)) Step("restoring the length of " + Id(target), delegate { target.Length = length; });
+            if (OutputRules.ShouldRestoreTime(target.Start.Nanos, start.Nanos)) Step("restoring the start of " + Id(target), delegate { target.Start = start; });
         }
 
         // VEGAS creates a track's TrackMotion only while an undo block is open (probe 5c, 2026-10-22: outside a script,
@@ -1407,21 +1660,38 @@ namespace CutBridge.VegasConnector
             List<object> added = new List<object>();
             using (UndoGuard undo = new UndoGuard(this, "CutBridge add clips"))
             {
-                foreach (ClipPlan plan in plans)
+                try
                 {
-                    TrackEvent video = null, audio = null;
-                    // A media-level property: every event using this file shares it.
-                    if (plan.Alpha != null) Step("setting the media alpha mode", delegate { ((VideoStream)plan.Video).AlphaChannel = AlphaModes[plan.Alpha]; });
-                    if (plan.Video != null) video = AddEvent(GetTrack(true, plan.VideoTrack), plan, plan.Video);
-                    if (plan.Audio != null) audio = AddEvent(GetTrack(false, plan.AudioTrack), plan, plan.Audio);
-                    if (video != null) added.Add(new { track_index = video.Track.Index, event_index = video.Index, event_id = Id(video), type = "video",
-                        alpha = ((VideoStream)plan.Video).AlphaChannel.ToString() });
-                    if (audio != null) added.Add(new { track_index = audio.Track.Index, event_index = audio.Index, event_id = Id(audio), type = "audio" });
-                    if (video != null && audio != null)
+                    foreach (ClipPlan plan in plans)
                     {
-                        TrackEventGroup group = new TrackEventGroup(project);
-                        project.TrackEventGroups.Add(group); group.Add(video); group.Add(audio);
+                        TrackEvent video = null, audio = null;
+                        // A media-level property: every event using this file shares it.
+                        if (plan.Alpha != null) Step("setting the media alpha mode", delegate { ((VideoStream)plan.Video).AlphaChannel = AlphaModes[plan.Alpha]; });
+                        if (plan.Video != null)
+                        {
+                            video = AddEvent(GetTrack(true, plan.VideoTrack), plan, plan.Video);
+                            added.Add(new { track_index = video.Track.Index, event_index = video.Index, event_id = Id(video), type = "video",
+                                alpha = ((VideoStream)plan.Video).AlphaChannel.ToString() });
+                        }
+                        if (plan.Audio != null)
+                        {
+                            audio = AddEvent(GetTrack(false, plan.AudioTrack), plan, plan.Audio);
+                            added.Add(new { track_index = audio.Track.Index, event_index = audio.Index, event_id = Id(audio), type = "audio" });
+                        }
+                        if (video != null && audio != null)
+                        {
+                            TrackEventGroup group = new TrackEventGroup(project);
+                            project.TrackEventGroups.Add(group); group.Add(video); group.Add(audio);
+                        }
                     }
+                }
+                catch (Exception error)
+                {
+                    if (added.Count > 0)
+                        throw new ActionFailureException(
+                            OutputRules.PartialProgressMessage(error.Message, added.Count, "event was already added", "events were already added", "added_events"),
+                            new Dictionary<string, object> { { "added_events", added } }, error);
+                    throw;
                 }
                 undo.Commit();
             }
@@ -1876,8 +2146,16 @@ namespace CutBridge.VegasConnector
                 ? (TrackEvent)new VideoEvent(project, Time(plan.Start), Time(plan.Duration), plan.Name ?? Path.GetFileNameWithoutExtension(plan.Path))
                 : new AudioEvent(project, Time(plan.Start), Time(plan.Duration), plan.Name ?? Path.GetFileNameWithoutExtension(plan.Path));
             track.Events.Add(ev);
-            Take take = Take.CreateInstance(project, stream); ev.Takes.Add(take); take.Offset = Time(plan.Offset);
-            ev.Loop = false; ev.FadeIn.Length = Time(plan.FadeIn); ev.FadeOut.Length = Time(plan.FadeOut);
+            try
+            {
+                Take take = Take.CreateInstance(project, stream); ev.Takes.Add(take); take.Offset = Time(plan.Offset);
+                ev.Loop = false; ev.FadeIn.Length = Time(plan.FadeIn); ev.FadeOut.Length = Time(plan.FadeOut);
+            }
+            catch (Exception)
+            {
+                try { track.Events.Remove(ev); } catch (Exception) { }
+                throw;
+            }
             return ev;
         }
 
@@ -2074,17 +2352,19 @@ namespace CutBridge.VegasConnector
                 rtf = OutputRules.TitleRtf(Protocol.String(p, "text"), p.ContainsKey("font") ? Protocol.String(p, "font") : null, p.ContainsKey("size") ? Protocol.Number(p, "size", 4, 500) : 48);
             else if (p.ContainsKey("text") || p.ContainsKey("font") || p.ContainsKey("size")) throw new ArgumentException("text, font and size apply to kind text only.");
             object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
+            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
             string name = p.ContainsKey("name") ? Protocol.String(p, "name") : (kind == "text" ? "Title" : "Solid");
             Protocol.EnsureFresh(expires);
-            Media media = null; List<VideoEvent> added = new List<VideoEvent>();
+            Media media = null; List<VideoEvent> added = new List<VideoEvent>(); List<Media> createdMedia = new List<Media>();
             int tracksBefore = project.Tracks.Count;
             using (UndoGuard undo = new UndoGuard(this, "CutBridge generated media"))
             {
-                try { media = AddGeneratedEvent(generator, preset, GetTrack(true, trackIndex), start, duration, name, rtf, parameters, added); }
+                try { media = AddGeneratedEvent(generator, preset, GetTrack(true, trackIndex), start, duration, name, rtf, parsed, added, createdMedia); }
                 catch (Exception)
                 {
-                    // As in merge_project: remove the event, then the tracks this job created, newest first.
+                    // As in merge_project: remove the event, then the generated media from the pool, then any tracks created.
                     RemoveEvents(added);
+                    RemoveGeneratedMedia(createdMedia);
                     for (int i = project.Tracks.Count - 1; i >= tracksBefore; i--) try { project.Tracks.RemoveAt(i); } catch (Exception) { }
                     throw;
                 }
@@ -2098,26 +2378,53 @@ namespace CutBridge.VegasConnector
             return receipt;
         }
 
-        // One generated media and its event on track. The event is listed in added before VEGAS gets it, so the caller,
-        // which holds the undo block, can remove whatever was added when a later step fails.
+        // One generated media and its event on track. Both are recorded before later steps so the caller's catch can clean up.
         private Media AddGeneratedEvent(PlugInNode generator, string preset, Track track, double start, double duration, string name, string rtf,
-            object[] parameters, List<VideoEvent> added)
+            IList<ParsedParameter> parsed, List<VideoEvent> added, List<Media> createdMedia)
         {
             Media media = null;
             Step("creating " + generator.Name, delegate { media = preset == null ? Media.CreateInstance(project, generator) : Media.CreateInstance(project, generator, preset); });
+            createdMedia.Add(media);
+            List<ParsedParameter> toApply = new List<ParsedParameter>();
+            if (rtf != null) toApply.Add(TextParameter(rtf));
+            if (parsed != null) toApply.AddRange(parsed);
+            ValidateParametersFor(media.Generator, toApply, duration);
             Step("setting the generated length", delegate { media.Length = Time(duration); });
             VideoEvent ev = new VideoEvent(project, Time(start), Time(duration), name);
             added.Add(ev);
             Step("adding the event", delegate { track.Events.Add(ev); });
             Step("adding the take", delegate { ev.Takes.Add(Take.CreateInstance(project, media.GetVideoStreamByIndex(0))); });
-            if (rtf != null) SetParameter(media.Generator, new Dictionary<string, object> { { "name", "Text" }, { "text", rtf } }, duration);
-            foreach (object raw in parameters) SetParameter(media.Generator, Protocol.Object(raw, "parameter"), duration);
+            ApplyParameters(media.Generator, toApply);
             return media;
         }
 
         private static void RemoveEvents(List<VideoEvent> added)
         {
             for (int i = added.Count - 1; i >= 0; i--) try { added[i].Track.Events.Remove(added[i]); } catch (Exception) { }
+        }
+
+        // Removes generated Media entries created by a failed add_generated/add_subtitles after their events are removed.
+        private void RemoveGeneratedMedia(List<Media> createdMedia)
+        {
+            for (int i = createdMedia.Count - 1; i >= 0; i--)
+            {
+                try
+                {
+                    Media media = createdMedia[i];
+                    if (media == null || !media.IsValid()) continue;
+                    foreach (string key in OutputRules.GeneratedMediaKeys(media.KeyString, media.FilePath))
+                    {
+                        Media found = null;
+                        try { found = project.MediaPool[key] as Media; } catch (Exception) { }
+                        if (OutputRules.CanRemovePooledMedia(true, key, found == null ? (uint?)null : found.MediaID, media.MediaID))
+                        {
+                            project.MediaPool.Remove(key);
+                            break;
+                        }
+                    }
+                }
+                catch (Exception) { }
+            }
         }
 
         // Burned-in subtitles: one Titles & Text event per cue, in one undo block. By default on a new video track inserted at
@@ -2203,8 +2510,10 @@ namespace CutBridge.VegasConnector
             }
             string conflict = OutputRules.SubtitleConflict(spans, occupied);
             if (conflict != null) throw new ArgumentException(conflict);
+            List<List<ParsedParameter>> parsedCues = new List<List<ParsedParameter>>(spans.Count);
+            for (int i = 0; i < spans.Count; i++) parsedCues.Add(ParseParameters(cueParameters[i], spans[i][1] - spans[i][0]));
             Protocol.EnsureFresh(expires);
-            Track track = existing; Media first = null; List<VideoEvent> added = new List<VideoEvent>();
+            Track track = existing; Media first = null; List<VideoEvent> added = new List<VideoEvent>(); List<Media> createdMedia = new List<Media>();
             using (UndoGuard undo = new UndoGuard(this, "CutBridge subtitles"))
             {
                 try
@@ -2220,13 +2529,14 @@ namespace CutBridge.VegasConnector
                     for (int i = 0; i < spans.Count; i++)
                     {
                         Protocol.EnsureFresh(expires);
-                        Media media = AddGeneratedEvent(generator, null, track, spans[i][0], spans[i][1] - spans[i][0], name, rtfs[i], cueParameters[i], added);
+                        Media media = AddGeneratedEvent(generator, null, track, spans[i][0], spans[i][1] - spans[i][0], name, rtfs[i], parsedCues[i], added, createdMedia);
                         if (first == null) first = media;
                     }
                 }
                 catch (Exception)
                 {
                     RemoveEvents(added);
+                    RemoveGeneratedMedia(createdMedia);
                     if (existing == null && track != null) try { project.Tracks.RemoveAt(track.Index); } catch (Exception) { }
                     throw;
                 }
@@ -2391,6 +2701,8 @@ namespace CutBridge.VegasConnector
             }
             if (presets.Count == 0) presets.Add(null); // the plug-in's default settings
             object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
+            RefuseParametersOn(plugIn, parameters.Length);
+            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
             object[] rawTimes = Protocol.Array(p, "times", 3), rawPaths = Protocol.Array(p, "paths", 21);
             if (rawTimes.Length == 0 || rawPaths.Length != rawTimes.Length * (presets.Count + 1))
                 throw new ArgumentException("preview_effect needs 1 to 3 times and one path per time for the reference and for each preset.");
@@ -2432,8 +2744,9 @@ namespace CutBridge.VegasConnector
                                 Step("reading the added effect", delegate { fx = effects[before]; });
                                 if (fx.PlugIn == null || fx.PlugIn.UniqueID != plugIn.UniqueID)
                                     throw new InvalidOperationException("VEGAS did not store " + plugIn.Name + " at the end of the chain.");
+                                ValidateParametersFor(fx, parsed, duration);
                                 if (preset != null) Step("applying preset " + preset, delegate { fx.Preset = preset; });
-                                foreach (object raw in parameters) SetParameter(fx, Protocol.Object(raw, "parameter"), duration);
+                                ApplyParameters(fx, parsed);
                                 vegas.UpdateUI();
                                 foreach (double time in times)
                                 {
@@ -2678,6 +2991,7 @@ namespace CutBridge.VegasConnector
             }
             Protocol.EnsureFresh(expires);
             List<Take> olds = new List<Take>(), added = new List<Take>();
+            List<int> takesBefore = new List<int>();
             List<List<VideoMotionBounds>> boxes = new List<List<VideoMotionBounds>>();
             List<object> results = new List<object>();
             List<string> kept = new List<string>();
@@ -2689,7 +3003,7 @@ namespace CutBridge.VegasConnector
                     {
                         TrackEvent ev = events[i]; Take old = ev.ActiveTake, take = null;
                         string boxBefore = ev is VideoEvent ? BoxText((VideoEvent)ev) : null;
-                        olds.Add(old); boxes.Add(Boxes(ev as VideoEvent));
+                        olds.Add(old); takesBefore.Add(ev.Takes.Count); boxes.Add(Boxes(ev as VideoEvent));
                         Step("adding a take of " + streams[i].Parent.FilePath, delegate { take = ev.AddTake(streams[i]); });
                         added.Add(take);
                         if (!take.IsActive) Step("activating the new take", delegate { ev.ActiveTake = take; });
@@ -2701,15 +3015,26 @@ namespace CutBridge.VegasConnector
                         });
                     }
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
-                    // Back to the old takes, newest first; the failure reports revision_after when this cannot be complete.
-                    for (int i = added.Count - 1; i >= 0; i--)
+                    // Back to the old takes, newest first (including an event whose AddTake threw after adding a take).
+                    List<string> rollbackErrors = new List<string>();
+                    for (int i = olds.Count - 1; i >= 0; i--)
                     {
-                        try { if (olds[i] != null) events[i].ActiveTake = olds[i]; } catch (Exception) { }
-                        try { if (added[i] != null) events[i].Takes.Remove(added[i]); } catch (Exception) { }
-                        try { RestoreBoxes(events[i] as VideoEvent, boxes[i]); } catch (Exception) { }
+                        try { if (olds[i] != null) events[i].ActiveTake = olds[i]; }
+                        catch (Exception rollbackError) { rollbackErrors.Add("event " + Id(events[i]) + " active take: " + rollbackError.Message); }
+                        try
+                        {
+                            if (i < added.Count && added[i] != null) events[i].Takes.Remove(added[i]);
+                            foreach (int extra in OutputRules.ExtraTakeIndices(takesBefore[i], events[i].Takes.Count))
+                                events[i].Takes.RemoveAt(extra);
+                        }
+                        catch (Exception rollbackError) { rollbackErrors.Add("event " + Id(events[i]) + " remove take: " + rollbackError.Message); }
+                        try { RestoreBoxes(events[i] as VideoEvent, boxes[i]); }
+                        catch (Exception rollbackError) { rollbackErrors.Add("event " + Id(events[i]) + " pan/crop: " + rollbackError.Message); }
                     }
+                    if (rollbackErrors.Count > 0)
+                        throw new InvalidOperationException(OutputRules.RollbackFailureMessage(error.Message, rollbackErrors), error);
                     throw;
                 }
                 // Every event now plays its new take. An old take that cannot be removed stays as an inactive take: reported, not undone.
@@ -3006,12 +3331,23 @@ namespace CutBridge.VegasConnector
             if (medias.Count == 0) throw new ArgumentException("paths needs at least one video file of the project.");
             Protocol.EnsureFresh(expires);
             List<object> started = new List<object>();
-            foreach (Media media in medias)
+            try
             {
-                Media target = media;
-                Step("starting the proxy of " + target.FilePath, delegate { target.GenerateVideoProxy(); });
-                string proxy = target.FilePath + ".sfvp0";
-                started.Add(new Dictionary<string, object> { { "path", target.FilePath }, { "proxy", proxy }, { "exists", File.Exists(proxy) } });
+                foreach (Media media in medias)
+                {
+                    Media target = media;
+                    Step("starting the proxy of " + target.FilePath, delegate { target.GenerateVideoProxy(); });
+                    string proxy = target.FilePath + ".sfvp0";
+                    started.Add(new Dictionary<string, object> { { "path", target.FilePath }, { "proxy", proxy }, { "exists", File.Exists(proxy) } });
+                }
+            }
+            catch (Exception error)
+            {
+                if (started.Count > 0)
+                    throw new ActionFailureException(
+                        OutputRules.PartialProgressMessage(error.Message, started.Count, "proxy was already started", "proxies were already started", "started"),
+                        new Dictionary<string, object> { { "started", started } }, error);
+                throw;
             }
             return new Dictionary<string, object>
             {
