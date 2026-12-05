@@ -373,6 +373,11 @@ class SchemaTests(unittest.TestCase):
 
     def test_phase_three_tools_are_validated(self):
         validate_tool("vegas_preflight", {})
+        validate_tool("vegas_preflight", {"renderer": "MAGIX AVC/AAC MP4", "template": "Internet UHD 2160p 59.94 fps (NVENC)"})
+        with self.assertRaisesRegex(ToolError, "renderer and template"):
+            validate_tool("vegas_preflight", {"renderer": "MAGIX AVC/AAC MP4"})
+        with self.assertRaisesRegex(ToolError, "renderer and template"):
+            validate_tool("vegas_preflight", {"template": "Internet UHD 2160p 59.94 fps (NVENC)"})
         validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "presets": ["Default"], "times": [1, 2],
                                                "parameters": [{"name": "Intensity", "number": 0.5}]})
         with self.assertRaisesRegex(ToolError, "event_id"):
@@ -383,6 +388,28 @@ class SchemaTests(unittest.TestCase):
             validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1, 2, 3, 4]})
         with self.assertRaises(ToolError):
             validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1], "presets": ["a"] * 7})
+
+    def test_track_insertion_positions_require_expected_revision_and_forbid_conflicts(self):
+        # B4: optional absolute insertion index on track-creating tools requires expected_revision and cannot combine with video_track.
+        validate_tool("vegas_add_adjustment_track", {"index": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_adjustment_track", {"index": 1})
+        validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 2, "insert_at": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 2, "insert_at": 1})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 2, "video_track": 0, "insert_at": 1, "expected_revision": REV})
+        validate_tool("vegas_add_clips", {"clips": [{"path": str(self.clip), "start": 0, "duration": 1}], "insert_video_track": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_clips", {"clips": [{"path": str(self.clip), "start": 0, "duration": 1}], "insert_video_track": 1})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_add_clips", {"clips": [{"path": str(self.clip), "start": 0, "duration": 1, "video_track": 0}], "insert_video_track": 1, "expected_revision": REV})
+        cue = [{"start": 0, "end": 1, "text": "hi"}]
+        validate_tool("vegas_add_subtitles", {"cues": cue, "insert_at": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_subtitles", {"cues": cue, "insert_at": 1})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_add_subtitles", {"cues": cue, "video_track": 0, "insert_at": 1, "expected_revision": REV})
 
     def test_list_media_sort_and_token_are_validated(self):
         directory = str(Path(__file__).resolve().parent)

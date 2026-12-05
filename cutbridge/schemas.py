@@ -265,15 +265,15 @@ TOOLS = [
               "height": {"type": "integer", "minimum": 16, "maximum": 16384},
               "fps": {"type": "number", "minimum": 1, "maximum": 240},
               "render_quality": {"type": "string", "enum": ["draft", "preview", "good", "best"]}, **GUARD}, minProperties=1)),
-    tool("vegas_add_clips", "Add clips without clearing the timeline. All clips are preflighted before editing. Times are seconds.",
-         obj({"clips": {"type": "array", "items": CLIP, "minItems": 1, "maxItems": 256}, **GUARD}, ("clips",))),
+    tool("vegas_add_clips", "Add clips without clearing the timeline. Preflighted before editing; warns on off-grid video starts. Optional insert_video_track inserts one video track at that absolute index (needs expected_revision, no per-clip video_track).",
+         obj({"clips": {"type": "array", "items": CLIP, "minItems": 1, "maxItems": 256}, "insert_video_track": INDEX, **GUARD}, ("clips",))),
     tool("vegas_edit_event", "Edit supplied properties on one event. Target it by event_id (preferred) or by track_index+event_index; when both are given they must match.",
          obj({**EVENT, **EDIT, **GUARD})),
     tool("vegas_split_event", "Split one event at an absolute timeline time strictly inside it. Target by event_id or indices.",
          obj({**EVENT, "position": TIME, **GUARD}, ("position",))),
     tool("vegas_delete_event", "Delete only the selected event, using VEGAS undo. Target by event_id or indices.",
          obj({**EVENT, **GUARD})),
-    tool("vegas_set_audio", "Set an audio track's gain (volume_db, -60..+12) and/or replace its volume automation with envelope points {time, volume_db} (strictly increasing, inside the project). Refuses to overwrite existing automation unless replace_envelope=true. The reply is read back from VEGAS. Track index is the absolute project index.",
+    tool("vegas_set_audio", "Set an audio track's gain (volume_db, -60..+12) and/or volume envelope points {time, volume_db} (strictly increasing, inside project). Needs replace_envelope=true over existing automation. Read back. track_index is absolute.",
          obj({"track_index": {**INDEX, "description": "Absolute project track index of an audio track."}, "volume_db": DB,
               "envelope": {"type": "array", "items": obj({"time": TIME, "volume_db": DB}, ("time", "volume_db")), "minItems": 1, "maxItems": 500},
               "replace_envelope": {**BOOL, "default": False}, **GUARD}, ("track_index",))),
@@ -281,7 +281,7 @@ TOOLS = [
          obj({**EVENT, "rate": {"type": "number", "minimum": 0.1, "maximum": 4},
               "include_group": {**BOOL, "default": False}, **GUARD},
              ("rate",))),
-    tool("vegas_set_event_motion", "Set a video event's pan/crop as source-pixel rectangles {time, x, y, width, height, interpolation?} (origin top-left; time in seconds from the event start; the first keyframe is at 0; up to 16). A rectangle smaller than the source crops and zooms; a larger one shrinks the source inside the frame. Use a rectangle with the project's aspect ratio to avoid distortion. Refuses to replace existing pan/crop unless replace=true. The reply is read back from VEGAS. Target by event_id or indices.",
+    tool("vegas_set_event_motion", "Set a video event's pan/crop as source-pixel rectangles {time, x, y, width, height, interpolation?} (origin top-left, event seconds, first at 0, max 16). Smaller crops/zooms, larger shrinks; match project aspect. Needs replace=true if already set. Read back.",
          obj({**EVENT, "keyframes": {"type": "array", "minItems": 1, "maxItems": 16, "items": obj(
               {"time": TIME, "x": {"type": "number", "minimum": -100000, "maximum": 100000}, "y": {"type": "number", "minimum": -100000, "maximum": 100000},
                "width": SIZE, "height": SIZE,
@@ -292,7 +292,7 @@ TOOLS = [
          obj({"kind": {"type": "string", "enum": ["video", "audio", "transition"], "default": "video"}, "name": TEXT,
               "event_id": EVENT_ID, "track_index": {**INDEX, "description": "A track's own chain (absolute index)."},
               "project_token": GUARD["project_token"]})),
-    tool("vegas_add_effect", "Add one installed effect to an event (event_id or indices) or a whole track (track_index alone, absolute index); audio targets take audio plug-ins, preset only. Optional exact preset, then OFX parameters, each with exactly one of number, boolean, choice, color [r,g,b(,a)] 0..1, point [x,y], or keyframes [{time, number, interpolation?}] in seconds from the event start (Double parameters). A failed call removes the effect it added. The reply is read back from VEGAS.",
+    tool("vegas_add_effect", "Add one effect to an event or track (track_index alone, absolute; audio: presets only). Optional preset, then OFX parameters (one of number, boolean, choice, color [r,g,b(,a)] 0..1, point [x,y], keyframes [{time, number, interpolation?}] for Double). Removes on failure; read back.",
          obj({**EVENT, "plugin": TEXT, "preset": TEXT,
               "parameters": {"type": "array", "maxItems": 32, "items": PARAMETER},
               "allow_heavy": {**BOOL, "default": False, "description": "Allow Denoise, AI Dehaze, Motion Blur above 1080p (they stall renders)."},
@@ -313,13 +313,13 @@ TOOLS = [
                                                                           ("start", "duration"))},
               "replace": {**BOOL, "default": False}, "bpm": {"type": "number", "minimum": 20, "maximum": 400},
               "beats_per_measure": {"type": "integer", "minimum": 1, "maximum": 32}, **GUARD})),
-    tool("vegas_add_generated", "Add a VEGAS-generated title (kind text: Titles & Text, text written as RTF, font, size: 24 = ~9% of frame height) or solid colour on video_track (counted like add_clips). Optional preset and OFX parameters (TextColor, Location...).",
+    tool("vegas_add_generated", "Add a VEGAS-generated title (kind text: Titles & Text, RTF, font, size: 24 = ~9% height) or solid colour on video_track (or new track at absolute insert_at with expected_revision). Optional preset and OFX parameters.",
          obj({"kind": {"type": "string", "enum": ["text", "solid"]}, "start": TIME, "duration": DURATION,
-              "video_track": {"type": "integer", "minimum": 0, "maximum": 31, "default": 0}, "name": {"type": "string", "minLength": 1, "maxLength": 512},
+              "video_track": {"type": "integer", "minimum": 0, "maximum": 31, "default": 0}, "insert_at": INDEX, "name": {"type": "string", "minLength": 1, "maxLength": 512},
               "text": {"type": "string", "minLength": 1, "maxLength": 4096}, "font": {"type": "string", "minLength": 1, "maxLength": 128},
               "size": {"type": "number", "minimum": 4, "maximum": 500}, "preset": TEXT,
               "parameters": SHARED_PARAMETERS, **GUARD}, ("kind", "start", "duration"))),
-    tool("vegas_add_subtitles", "Burn subtitles in one job: cues {start, end, text} or srt_path, one Titles & Text event each, on a new top video track unless video_track (must be free there). shift moves cue times; within cuts them to a span. style sets font/size/colour; words_per_cue for short captions; max_line_chars wraps (0 off). Overlaps are shortened. Max 500 cues. parameters as in add_generated.",
+    tool("vegas_add_subtitles", "Burn subtitles in one job: cues or srt_path, one Titles & Text event each, on a new top track unless video_track (existing, free) or insert_at (new track index, needs expected_revision). shift, within, style, words_per_cue, max_line_chars (0 off). Overlaps shortened; max 500 cues.",
          obj({"cues": {"type": "array", "minItems": 1, "maxItems": 2000,
                        "items": obj({"start": TIME, "end": DURATION, "text": {"type": "string", "minLength": 1, "maxLength": 1024}}, ("start", "end", "text"))},
               "srt_path": PATH, "shift": {"type": "number", "minimum": -MAX_SECONDS, "maximum": MAX_SECONDS},
@@ -329,11 +329,11 @@ TOOLS = [
               "font": {"type": "string", "minLength": 1, "maxLength": 128}, "size": {"type": "number", "minimum": 4, "maximum": 500},
               "words_per_cue": {"type": "integer", "minimum": 1, "maximum": 12},
               "max_line_chars": {"type": "integer", "minimum": 0, "maximum": 200, "default": 42},
-              "video_track": TRACK, "parameters": {**SHARED_PARAMETERS, "maxItems": 30}, **GUARD})),
+              "video_track": TRACK, "insert_at": INDEX, "parameters": {**SHARED_PARAMETERS, "maxItems": 30}, **GUARD})),
     tool("vegas_snapshot","Save timeline frames (max 16, project size PNG) without rendering; returns their paths. Nothing in the project changes.",
          obj({"times": {"type": "array", "items": TIME, "minItems": 1, "maxItems": 16}, "project_token": GUARD["project_token"]}, ("times",))),
-    tool("vegas_preflight", "Read-only checks before a render: black gaps, offline media, events past their source, transitions without overlap, blended frames (resample mode), pan/crop boxes sized for another source, heavy effects, the close-media preference. ok is false on any problem.",
-         obj({"project_token": GUARD["project_token"]})),
+    tool("vegas_preflight", "Read-only checks before render: black/Multiply gaps, offline media, source overruns, unreadable velocity ramps, transitions, blended frames, foreign pan/crop boxes, heavy effects, close-media; with renderer+template, template size vs Track Motion. ok=false on any problem.",
+         obj({"project_token": GUARD["project_token"], "renderer": TEXT, "template": TEXT})),
     tool("vegas_preview_effect", "Try a video effect on one event without keeping it: reference snapshots at times (max 3, inside the event), then the plug-in with each preset (max 6; none = defaults) and parameters, then removed (no undo entry). The completed job_status adds comparison: SSIM and luma/saturation/sharpness change per preset.",
          obj({**EVENT, "plugin": TEXT, "presets": {"type": "array", "items": TEXT, "maxItems": 6}, "parameters": SHARED_PARAMETERS,
               "times": {"type": "array", "items": TIME, "minItems": 1, "maxItems": 3}, **GUARD}, ("plugin", "times"))),
@@ -358,8 +358,8 @@ TOOLS = [
               "replace": BOOL, "composite_mode": {"type": "string", "enum": ["normal", "add", "subtract", "multiply", "screen", "overlay", "hard_light",
                                                                            "dodge", "burn", "darken", "lighten", "difference", "cut"]},
               "composite_level": {"type": "number", "minimum": 0, "maximum": 1}, **GUARD}, ("track_index",))),
-    tool("vegas_add_adjustment_track", "Add a video adjustment track at the top: effects added to it (vegas_add_effect with its track_index) apply to every track below. Track indices shift.",
-         obj({"name": {"type": "string", "minLength": 1, "maxLength": 256}, **GUARD})),
+    tool("vegas_add_adjustment_track", "Add a video adjustment track (top by default, or absolute index with expected_revision): effects on it apply to tracks below. Track indices shift.",
+         obj({"name": {"type": "string", "minLength": 1, "maxLength": 256}, "index": INDEX, **GUARD})),
     tool("vegas_set_captions", "Closed captions as command markers {time, text, kind: cea608|windows_media|text} (max 2000), carried by formats that support them, not drawn in the picture (use vegas_add_generated for that). replace clears them first.",
          obj({"captions": {"type": "array", "maxItems": 2000, "items": obj({"time": TIME, "text": {"type": "string", "minLength": 1, "maxLength": 1024},
                                                                          "kind": {"type": "string", "enum": ["cea608", "windows_media", "text"]}}, ("time", "text"))},
@@ -578,6 +578,11 @@ def validate_tool(name, arguments):
     if "event_id" in arguments and int(arguments["event_id"]) > MAX_EVENT_ID:
         raise ToolError("arguments.event_id exceeds the largest VEGAS event ID; use an event_id from get_project")
     if name == "vegas_add_clips":
+        if "insert_video_track" in arguments:
+            if "expected_revision" not in arguments:
+                raise ToolError("insert_video_track needs expected_revision from your latest vegas_get_project.")
+            if any("video_track" in clip for clip in arguments["clips"]):
+                raise ToolError("Pass insert_video_track or per-clip video_track, not both")
         for index, clip in enumerate(arguments["clips"]):
             absolute_path(clip["path"], file=True, label=f"arguments.clips[{index}].path")
             validate_fades(clip, f"arguments.clips[{index}]")
@@ -702,10 +707,18 @@ def validate_tool(name, arguments):
     if name == "vegas_add_subtitles":
         if ("cues" in arguments) == ("srt_path" in arguments):
             raise ToolError("Supply cues or srt_path, not both")
+        if "video_track" in arguments and "insert_at" in arguments:
+            raise ToolError("Pass video_track (existing) or insert_at (new track position), not both")
+        if "insert_at" in arguments and "expected_revision" not in arguments:
+            raise ToolError("insert_at needs expected_revision from your latest vegas_get_project.")
         if "srt_path" in arguments:
             absolute_path(arguments["srt_path"], file=True, label="arguments.srt_path")
         if "within" in arguments and arguments["within"]["end"] <= arguments["within"]["start"]:
             raise ToolError("arguments.within.end must be greater than arguments.within.start")
+    if name == "vegas_preflight" and ("renderer" in arguments) != ("template" in arguments):
+        raise ToolError("Supply both renderer and template together, or neither")
+    if name == "vegas_add_adjustment_track" and "index" in arguments and "expected_revision" not in arguments:
+        raise ToolError("index needs expected_revision from your latest vegas_get_project.")
     if name in ("vegas_set_effect", "vegas_add_generated", "vegas_preview_effect", "vegas_add_subtitles") and "parameters" in arguments:
         arguments["parameters"] = [validate(item, PARAMETER, f"arguments.parameters[{index}]") for index, item in enumerate(arguments.get("parameters", []))]
     for parameter in arguments.get("parameters", []) if name in ("vegas_add_effect", "vegas_set_effect", "vegas_add_generated", "vegas_preview_effect", "vegas_add_subtitles") else []:
@@ -738,6 +751,10 @@ def validate_tool(name, arguments):
     if name == "vegas_set_project" and not {"width", "height", "fps", "render_quality"} & arguments.keys():
         raise ToolError("Supply width, height, fps and/or render_quality")
     if name == "vegas_add_generated":
+        if "video_track" in arguments and "insert_at" in arguments:
+            raise ToolError("Pass video_track or insert_at, not both")
+        if "insert_at" in arguments and "expected_revision" not in arguments:
+            raise ToolError("insert_at needs expected_revision from your latest vegas_get_project.")
         if arguments["kind"] == "text" and "text" not in arguments:
             raise ToolError("kind text needs text")
         if arguments["kind"] == "solid" and {"text", "font", "size"} & arguments.keys():

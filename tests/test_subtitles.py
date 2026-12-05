@@ -77,6 +77,8 @@ class SubtitleTests(unittest.TestCase):
             validate_tool("vegas_add_subtitles", {"cues": cue, "parameters": [{"name": "TextColor"}]})
         with self.assertRaisesRegex(ToolError, "500"):
             connector_params(validate_tool("vegas_add_subtitles", {"cues": [{"start": k, "end": k + 1, "text": "x"} for k in range(501)]}))
+        params, _ = connector_params(validate_tool("vegas_add_subtitles", {"cues": cue, "insert_at": 1, "expected_revision": "0123456789abcdef"}))
+        self.assertEqual(params["insert_at"], 1)
 
     def test_transcribe_runs_the_whisper_filter_and_adds_the_start_back(self):
         with tempfile.TemporaryDirectory() as folder:

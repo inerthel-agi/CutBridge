@@ -67,6 +67,7 @@ namespace CutBridge.VegasConnector
                 Containers(directory);
                 SnapshotAndPanelRules();
                 MutationValidationAndRollback();
+                PlacementAndPreflight();
                 Console.WriteLine("OutputRules checks passed: " + checks);
                 return 0;
             }
@@ -272,6 +273,10 @@ namespace CutBridge.VegasConnector
             int[] frMatched;
             Assert(!OutputRules.MatchKeyframeTimes(new[] { 1.25 }, new[] { 0.0 }, 0.0005, out frMatched).Contains(","), "keyframe match message under fr-FR");
             Assert(OutputRules.FrameRateVerdict(59.94, 60) == 1, "frame rate verdict under fr-FR");
+            string frOffGrid = OutputRules.OffGridStartWarning(22.708, 60000.0 / 1001, 0, "baked.mp4");
+            Assert(frOffGrid != null && frOffGrid.Contains("22.708 s") && !frOffGrid.Contains("22,708"), "A1: off-grid warning uses invariant decimals under fr-FR");
+            string frCard = OutputRules.PreflightCardNote(new Dictionary<string, object> { { "problems", 1 }, { "first_problem", "Gap at 1.5 s" } });
+            Assert(frCard != null && frCard.Contains("1 problem."), "B9: approval card preflight note works under fr-FR");
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture; Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
         }
 
@@ -739,6 +744,102 @@ namespace CutBridge.VegasConnector
             List<int> twoExtra = OutputRules.ExtraTakeIndices(1, 3);
             Assert(twoExtra.Count == 2 && twoExtra[0] == 2 && twoExtra[1] == 1, "B7: multiple extra takes removed back-to-front");
             Assert(OutputRules.ExtraTakeIndices(-1, 2).Count == 0 && OutputRules.ExtraTakeIndices(2, 1).Count == 0, "B7: invalid or smaller counts yield no removals");
+        }
+
+        private static void PlacementAndPreflight()
+        {
+            // A1: off-grid video clip starts warn (including 59.94 fps 60000/1001), on-grid starts pass.
+            double fps5994 = 60000.0 / 1001;
+            Assert(OutputRules.OffGridStartWarning(0, fps5994, 0, "a.mp4") == null, "A1: start 0 is on-grid");
+            Assert(OutputRules.OffGridStartWarning(1.001, fps5994, 0, "a.mp4") == null, "A1: exact frame 60 at 59.94 fps is on-grid");
+            Assert(OutputRules.OffGridStartWarning(1361 / fps5994, fps5994, 0, "baked.mp4") == null, "A1: exact frame 1361 at 59.94 fps is on-grid");
+            Assert(OutputRules.OffGridStartWarning(1.5, 30, 0, "a.mp4") == null, "A1: exact frame 45 at 30 fps is on-grid");
+            Assert(OutputRules.OffGridStartWarning(22.708, 0, 0, "a.mp4") == null, "A1: non-positive fps skips grid check");
+            string off5994 = OutputRules.OffGridStartWarning(22.708, fps5994, 0, "baked.mp4");
+            Assert(off5994 != null && off5994.Contains("baked.mp4") && off5994.Contains("22.708 s") && off5994.Contains("1361") && off5994.Contains("frame 1"),
+                "A1: 22.708 s at 59.94 fps warns with nearest frame and frame-1 risk");
+            string off30 = OutputRules.OffGridStartWarning(1.01, 30, 2, null);
+            Assert(off30 != null && off30.StartsWith("Clip 2 ") && off30.Contains("30"), "A1: off-grid at 30 fps warns without label");
+            Assert(OutputRules.MoreOffGridWarning(0) == null && OutputRules.MoreOffGridWarning(OutputRules.OffGridWarningsListed) == null,
+                "A1: no summary line while every off-grid clip is listed");
+            Equal("1 more video clip starts off the frame grid (not listed). Compute start as frame / fps and keep 6 decimals.",
+                OutputRules.MoreOffGridWarning(OutputRules.OffGridWarningsListed + 1), "A1: one clip beyond the listed ones is counted");
+            Assert(OutputRules.MoreOffGridWarning(256).StartsWith("251 more video clips start "), "A1: 256 off-grid clips give five warnings and one count");
+
+            // B1: Track Motion + mismatched template size is a problem; mismatch without Track Motion is a warning.
+            Assert(!OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 0, 0, 1920, 1080, 0 } }, 1920, 1080),
+                "B1: untouched full-frame track has no custom Track Motion");
+            Assert(!OutputRules.HasCustomTrackMotion(false, new List<double[]>(), 1920, 1080), "B1: empty keyframe list with HasMotionData=false is default");
+            Assert(OutputRules.HasCustomTrackMotion(true, new List<double[]> { new double[] { 0, 0, 1920, 1080, 0 } }, 1920, 1080),
+                "B1: HasMotionData=true flags active Track Motion");
+            Assert(OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 500, 250, 640, 360, 0 } }, 1920, 1080),
+                "B1: PiP box detects custom Track Motion");
+            Assert(OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 0, 0, 1920, 1080, 0 }, new double[] { 10, 0, 1920, 1080, 0 } }, 1920, 1080),
+                "B1: multiple keyframes detect custom Track Motion");
+            Assert(OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 0, 0, 1920, 1080, 15 } }, 1920, 1080),
+                "B1: rotated Track Motion detected");
+            string code, severity;
+            Assert(OutputRules.TemplateSizeFinding(1920, 1080, 1920, 1080, true, out code, out severity) == null && code == null && severity == null,
+                "B1: matching project and template sizes produce no finding");
+            Assert(OutputRules.TemplateSizeFinding(1920, 1080, 0, 0, true, out code, out severity) == null, "B1: unknown template size produces no finding");
+            string pipProblem = OutputRules.TemplateSizeFinding(1920, 1080, 3840, 2160, true, out code, out severity);
+            Assert(pipProblem != null && severity == "problem" && code == "track_motion_template_size" && pipProblem.Contains("3840x2160") && pipProblem.Contains("1920x1080") && pipProblem.Contains("output units"),
+                "B1: Track Motion + larger template is a problem");
+            string plainMismatch = OutputRules.TemplateSizeFinding(1080, 1920, 3840, 2160, false, out code, out severity);
+            Assert(plainMismatch != null && severity == "warning" && code == "template_size_mismatch" && plainMismatch.Contains("3840x2160") && plainMismatch.Contains("1080x1920"),
+                "B1: mismatched template without Track Motion stays a warning (9:16-on-UHD workflow)");
+            string unreadMotion = OutputRules.UnreadableTrackMotionWarning(1920, 1080, 3840, 2160, "E_UNEXPECTED");
+            Assert(unreadMotion.Contains("Track Motion") && unreadMotion.Contains("3840x2160") && unreadMotion.Contains("E_UNEXPECTED"),
+                "B1: unreadable Track Motion produces explicit warning");
+
+            // B2: only SrcAlpha / SrcAlpha3D tracks cover a black backdrop; Multiply track gaps over lower footage are problems.
+            Assert(OutputRules.CoversBackdrop("SrcAlpha") && OutputRules.CoversBackdrop("SrcAlpha3D"), "B2: SrcAlpha modes cover backdrop");
+            foreach (string mode in new[] { "Multiply", "Add", "Subtract", "Screen", "Overlay", "HardLight", "Dodge", "Burn", "Darken", "Lighten", "Difference", "DifferenceSquared", "Cut", "Custom", "Invalid", "", null })
+                Assert(!OutputRules.CoversBackdrop(mode), "B2: " + (mode ?? "<null>") + " does not cover a black backdrop");
+            List<double[]> mGaps = OutputRules.MultiplyGaps(
+                new List<double[]> { new double[] { 2, 4 } },
+                new List<double[]> { new double[] { 0, 5 }, new double[] { 6, 10 } },
+                10, 0.5 / 60);
+            Assert(mGaps.Count == 3
+                && Math.Abs(mGaps[0][0] - 0) < 1e-9 && Math.Abs(mGaps[0][1] - 2) < 1e-9
+                && Math.Abs(mGaps[1][0] - 4) < 1e-9 && Math.Abs(mGaps[1][1] - 5) < 1e-9
+                && Math.Abs(mGaps[2][0] - 6) < 1e-9 && Math.Abs(mGaps[2][1] - 10) < 1e-9,
+                "B2: Multiply gaps intersect with lower covered footage without double-reporting the footage gap [5, 6]");
+            Assert(OutputRules.MultiplyGaps(new List<double[]> { new double[] { 0, 10 } }, new List<double[]> { new double[] { 0, 10 } }, 10, 0.5 / 60).Count == 0,
+                "B2: Multiply track filled with white solids has no multiply_gap");
+            Assert(OutputRules.MultiplyGaps(new List<double[]> { new double[] { 2, 4 } }, new List<double[]>(), 10, 0.5 / 60).Count == 0,
+                "B2: Multiply track with no lower covered footage reports no multiply_gap");
+
+            // B3: unreadable velocity envelope emits a warning instead of skipping silently.
+            string vWarn = OutputRules.UnreadableVelocityWarning("E_FAIL");
+            Assert(vWarn.Contains("Velocity envelope") && vWarn.Contains("E_FAIL") && vWarn.Contains("source overrun"),
+                "B3: unreadable velocity warning names error and unchecked overrun");
+            Assert(OutputRules.UnreadableVelocityWarning(null).Contains("Velocity envelope"), "B3: handles empty error message");
+
+            // B4: track insertion index bounds 0..trackCount.
+            Assert(OutputRules.TrackInsertProblem(0, 0) == null && OutputRules.TrackInsertProblem(0, 3) == null
+                && OutputRules.TrackInsertProblem(1, 3) == null && OutputRules.TrackInsertProblem(3, 3) == null,
+                "B4: insertion indices 0..trackCount are valid");
+            Assert(OutputRules.TrackInsertProblem(-1, 3).Contains("out of range") && OutputRules.TrackInsertProblem(4, 3).Contains("0..3"),
+                "B4: out-of-range insertion indices are refused");
+
+            // B9: PreflightSummary error keeps null counts + error, and ApprovalCard formats it visibly instead of staying silent.
+            Dictionary<string, object> errSummary = OutputRules.PreflightSummaryError("COM failure");
+            Assert(errSummary.ContainsKey("problems") && errSummary["problems"] == null
+                && errSummary.ContainsKey("warnings") && errSummary["warnings"] == null
+                && errSummary.ContainsKey("first_problem") && errSummary["first_problem"] == null
+                && (string)errSummary["error"] == "COM failure",
+                "B9: PreflightSummaryError sets honest null counts and error text");
+            string errCard = OutputRules.PreflightCardNote(errSummary);
+            Assert(errCard != null && errCard.Contains("Preflight failed") && errCard.Contains("COM failure"),
+                "B9: ApprovalCard shows preflight failure warning instead of approving blind");
+            string legacyErrCard = OutputRules.PreflightCardNote(new Dictionary<string, object> { { "error", "boom" } });
+            Assert(legacyErrCard != null && legacyErrCard.Contains("boom"), "B9: error-only dictionary still surfaces warning");
+            string probCard = OutputRules.PreflightCardNote(new Dictionary<string, object> { { "problems", 2 }, { "warnings", 1 }, { "first_problem", "Gap at 1 s" } });
+            Equal("Preflight: 2 problems. Gap at 1 s", probCard, "B9: problem count and first problem formatted");
+            Assert(OutputRules.PreflightCardNote(new Dictionary<string, object> { { "problems", 0 }, { "warnings", 2 }, { "first_problem", null } }) == null,
+                "B9: clean preflight returns null note");
+            Assert(OutputRules.PreflightCardNote(null) == null, "B9: missing preflight returns null note");
         }
     }
 }

@@ -1627,12 +1627,20 @@ namespace CutBridge.VegasConnector
 
         private object AddClips(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "clips");
+            Protocol.Keys(p, "clips", "insert_video_track");
+            int? insertVideoTrack = p.ContainsKey("insert_video_track") ? (int?)Protocol.Integer(p, "insert_video_track", 0, 100000, 0) : null;
+            if (insertVideoTrack.HasValue)
+            {
+                string insertProblem = OutputRules.TrackInsertProblem(insertVideoTrack.Value, project.Tracks.Count);
+                if (insertProblem != null) throw new ArgumentException(insertProblem);
+            }
             List<ClipPlan> plans = new List<ClipPlan>();
             foreach (object raw in Protocol.Array(p, "clips", 256))
             {
                 Dictionary<string, object> clip = Protocol.Object(raw, "clip");
                 Protocol.Keys(clip, "path", "start", "duration", "offset", "video_track", "audio_track", "include_audio", "name", "fade_in", "fade_out", "alpha");
+                if (insertVideoTrack.HasValue && clip.ContainsKey("video_track"))
+                    throw new ArgumentException("Pass insert_video_track or per-clip video_track, not both.");
                 ClipPlan plan = new ClipPlan
                 {
                     Path = InputPath(Protocol.String(clip, "path")),
@@ -1656,12 +1664,35 @@ namespace CutBridge.VegasConnector
                 if (plan.Video != null) ValidateSource(plan.Media, plan.Video, plan.Offset, plan.Duration, 1);
                 if (plan.Audio != null) ValidateSource(plan.Media, plan.Audio, plan.Offset, plan.Duration, 1);
             }
+            if (insertVideoTrack.HasValue && !plans.Exists(delegate (ClipPlan item) { return item.Video != null; }))
+                throw new ArgumentException("insert_video_track needs at least one clip with a video stream. Nothing was changed.");
+            List<string> warnings = new List<string>();
+            double projectFps = project.Video.FrameRate;
+            int offGrid = 0;
+            for (int i = 0; i < plans.Count; i++)
+            {
+                if (plans[i].Video == null) continue;
+                string warning = OutputRules.OffGridStartWarning(plans[i].Start, projectFps, i, plans[i].Name ?? Path.GetFileName(plans[i].Path));
+                if (warning != null && ++offGrid <= OutputRules.OffGridWarningsListed) warnings.Add(warning);
+            }
+            string moreOffGrid = OutputRules.MoreOffGridWarning(offGrid);
+            if (moreOffGrid != null) warnings.Add(moreOffGrid);
             Protocol.EnsureFresh(expires);
             List<object> added = new List<object>();
+            VideoTrack insertedVideo = null;
             using (UndoGuard undo = new UndoGuard(this, "CutBridge add clips"))
             {
                 try
                 {
+                    if (insertVideoTrack.HasValue)
+                    {
+                        int videoCount = TypedTracks(true).Count;
+                        Step("inserting the video track", delegate
+                        {
+                            insertedVideo = new VideoTrack(project, insertVideoTrack.Value, "CutBridge Video " + (videoCount + 1));
+                            project.Tracks.Add(insertedVideo);
+                        });
+                    }
                     foreach (ClipPlan plan in plans)
                     {
                         TrackEvent video = null, audio = null;
@@ -1669,7 +1700,7 @@ namespace CutBridge.VegasConnector
                         if (plan.Alpha != null) Step("setting the media alpha mode", delegate { ((VideoStream)plan.Video).AlphaChannel = AlphaModes[plan.Alpha]; });
                         if (plan.Video != null)
                         {
-                            video = AddEvent(GetTrack(true, plan.VideoTrack), plan, plan.Video);
+                            video = AddEvent(insertedVideo ?? GetTrack(true, plan.VideoTrack), plan, plan.Video);
                             added.Add(new { track_index = video.Track.Index, event_index = video.Index, event_id = Id(video), type = "video",
                                 alpha = ((VideoStream)plan.Video).AlphaChannel.ToString() });
                         }
@@ -1687,6 +1718,8 @@ namespace CutBridge.VegasConnector
                 }
                 catch (Exception error)
                 {
+                    if (added.Count == 0 && insertedVideo != null)
+                        try { project.Tracks.RemoveAt(insertedVideo.Index); } catch (Exception) { }
                     if (added.Count > 0)
                         throw new ActionFailureException(
                             OutputRules.PartialProgressMessage(error.Message, added.Count, "event was already added", "events were already added", "added_events"),
@@ -1695,7 +1728,16 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI(); return new { added_clips = plans.Count, added_events = added };
+            vegas.UpdateUI();
+            Dictionary<string, object> receipt = new Dictionary<string, object> { { "added_clips", plans.Count }, { "added_events", added } };
+            if (insertedVideo != null)
+            {
+                receipt["created_track"] = true;
+                receipt["inserted_track_index"] = insertedVideo.Index;
+                receipt["note"] = "Inserted video track at index " + insertedVideo.Index + ": tracks below it moved down by one.";
+            }
+            if (warnings.Count > 0) receipt["warnings"] = warnings;
+            return receipt;
         }
 
         // merge_project: the events of another .veg rebuilt after the end of the open project, video track n of the source
@@ -2337,13 +2379,21 @@ namespace CutBridge.VegasConnector
         // The text is written as RTF (plain text renders nothing); preset and OFX parameters style it.
         private object AddGenerated(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "kind", "start", "duration", "video_track", "name", "text", "font", "size", "preset", "parameters");
+            Protocol.Keys(p, "kind", "start", "duration", "video_track", "insert_at", "name", "text", "font", "size", "preset", "parameters");
             RefuseWhileMediaCloses("add_generated");
             string kind = Protocol.String(p, "kind");
             if (kind != "text" && kind != "solid") throw new ArgumentException("kind must be text or solid.");
+            if (p.ContainsKey("video_track") && p.ContainsKey("insert_at"))
+                throw new ArgumentException("Pass video_track or insert_at, not both.");
             PlugInNode generator = FindGenerator(kind == "text" ? "Titles & Text" : "Solid Color");
             double start = Protocol.Number(p, "start", 0, 2592000), duration = Protocol.Number(p, "duration", 0.001, 86400);
             int trackIndex = Protocol.Integer(p, "video_track", 0, 31, 0);
+            int? insertAt = p.ContainsKey("insert_at") ? (int?)Protocol.Integer(p, "insert_at", 0, 100000, 0) : null;
+            if (insertAt.HasValue)
+            {
+                string insertProblem = OutputRules.TrackInsertProblem(insertAt.Value, project.Tracks.Count);
+                if (insertProblem != null) throw new ArgumentException(insertProblem);
+            }
             string preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
             if (preset != null && !PresetNames(generator.Presets).Contains(preset))
                 throw new ArgumentException("Generator '" + generator.Name + "' has no preset '" + preset + "'.");
@@ -2357,15 +2407,32 @@ namespace CutBridge.VegasConnector
             Protocol.EnsureFresh(expires);
             Media media = null; List<VideoEvent> added = new List<VideoEvent>(); List<Media> createdMedia = new List<Media>();
             int tracksBefore = project.Tracks.Count;
+            VideoTrack insertedTrack = null;
             using (UndoGuard undo = new UndoGuard(this, "CutBridge generated media"))
             {
-                try { media = AddGeneratedEvent(generator, preset, GetTrack(true, trackIndex), start, duration, name, rtf, parsed, added, createdMedia); }
+                try
+                {
+                    Track target;
+                    if (insertAt.HasValue)
+                    {
+                        int videoCount = TypedTracks(true).Count;
+                        Step("inserting the video track", delegate
+                        {
+                            insertedTrack = new VideoTrack(project, insertAt.Value, "CutBridge Video " + (videoCount + 1));
+                            project.Tracks.Add(insertedTrack);
+                        });
+                        target = insertedTrack;
+                    }
+                    else target = GetTrack(true, trackIndex);
+                    media = AddGeneratedEvent(generator, preset, target, start, duration, name, rtf, parsed, added, createdMedia);
+                }
                 catch (Exception)
                 {
                     // As in merge_project: remove the event, then the generated media from the pool, then any tracks created.
                     RemoveEvents(added);
                     RemoveGeneratedMedia(createdMedia);
-                    for (int i = project.Tracks.Count - 1; i >= tracksBefore; i--) try { project.Tracks.RemoveAt(i); } catch (Exception) { }
+                    if (insertedTrack != null) try { project.Tracks.RemoveAt(insertedTrack.Index); } catch (Exception) { }
+                    else for (int i = project.Tracks.Count - 1; i >= tracksBefore; i--) try { project.Tracks.RemoveAt(i); } catch (Exception) { }
                     throw;
                 }
                 undo.Commit();
@@ -2373,6 +2440,11 @@ namespace CutBridge.VegasConnector
             vegas.UpdateUI();
             Dictionary<string, object> receipt = EventReceipt(added[0]);
             receipt["generator"] = generator.Name; receipt["preset"] = preset;
+            if (insertedTrack != null)
+            {
+                receipt["created_track"] = true;
+                receipt["note"] = "Inserted video track at index " + insertedTrack.Index + ": tracks below it moved down by one.";
+            }
             try { receipt["parameters"] = ParametersInfo(media.Generator); }
             catch (Exception error) { receipt["parameters_error"] = error.Message; }
             return receipt;
@@ -2455,8 +2527,16 @@ namespace CutBridge.VegasConnector
 
         private object AddSubtitles(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "cues", "video_track", "font", "size", "parameters", "name");
+            Protocol.Keys(p, "cues", "video_track", "insert_at", "font", "size", "parameters", "name");
             RefuseWhileMediaCloses("add_subtitles");
+            if (p.ContainsKey("video_track") && p.ContainsKey("insert_at"))
+                throw new ArgumentException("Pass video_track (existing) or insert_at (new track position), not both.");
+            int? insertAt = p.ContainsKey("insert_at") ? (int?)Protocol.Integer(p, "insert_at", 0, 100000, 0) : null;
+            if (insertAt.HasValue)
+            {
+                string insertProblem = OutputRules.TrackInsertProblem(insertAt.Value, project.Tracks.Count);
+                if (insertProblem != null) throw new ArgumentException(insertProblem);
+            }
             PlugInNode generator = FindGenerator("Titles & Text");
             object[] raw = Protocol.Array(p, "cues", 500);
             if (raw.Length == 0) throw new ArgumentException("cues needs at least one {start, duration, text}.");
@@ -2520,11 +2600,16 @@ namespace CutBridge.VegasConnector
                 {
                     if (existing == null)
                     {
-                        // AddVideoTrack inserts at the top (probe 2026-10-21); a VideoTrack added at Tracks.Count goes to the bottom.
-                        VideoTrack top = null;
-                        Step("adding the subtitle track", delegate { top = project.AddVideoTrack(); });
-                        track = top;
-                        Step("naming it", delegate { top.Name = "CutBridge Subtitles"; });
+                        // AddVideoTrack inserts at the top (probe 2026-10-21); insert_at places the new track at an explicit index.
+                        VideoTrack created = null;
+                        if (insertAt.HasValue)
+                            Step("inserting the subtitle track", delegate { created = new VideoTrack(project, insertAt.Value, "CutBridge Subtitles"); project.Tracks.Add(created); });
+                        else
+                        {
+                            Step("adding the subtitle track", delegate { created = project.AddVideoTrack(); });
+                            Step("naming it", delegate { created.Name = "CutBridge Subtitles"; });
+                        }
+                        track = created;
                     }
                     for (int i = 0; i < spans.Count; i++)
                     {
@@ -2549,7 +2634,9 @@ namespace CutBridge.VegasConnector
             {
                 { "track_index", track.Index }, { "created_track", existing == null }, { "added", added.Count }, { "events", events }
             };
-            if (existing == null) receipt["note"] = "The subtitle track went to index 0: every other track index moved down by one.";
+            if (existing == null) receipt["note"] = track.Index == 0
+                ? "The subtitle track went to index 0: every other track index moved down by one."
+                : "The subtitle track went to index " + track.Index + ": tracks below it moved down by one.";
             if (refitted > 0) receipt["refitted"] = refitted;   // cues whose lines were broken further to fit the frame's width
             if (drawn != size) receipt["size_drawn"] = drawn;   // a portrait frame: the size counted against its width
             if (moved > 0) receipt["moved"] = moved;   // cues whose Location y moved so that the block stays inside the frame
@@ -2781,18 +2868,48 @@ namespace CutBridge.VegasConnector
         // The rules are in OutputRules; this only reads what VEGAS reports. Findings are capped, the counts are not.
         private object Preflight(Dictionary<string, object> p)
         {
-            Protocol.Keys(p);
+            Protocol.Keys(p, "renderer", "template");
+            if (p.ContainsKey("renderer") != p.ContainsKey("template"))
+                throw new ArgumentException("Supply both renderer and template together, or neither.");
+            int templateWidth = 0, templateHeight = 0;
+            if (p.ContainsKey("renderer"))
+            {
+                Renderer selectedRenderer;
+                RenderTemplate selected = FindTemplate(Protocol.String(p, "renderer"), Protocol.String(p, "template"), out selectedRenderer);
+                templateWidth = Convert.ToInt32(Read(() => selected.VideoWidth) ?? 0);
+                templateHeight = Convert.ToInt32(Read(() => selected.VideoHeight) ?? 0);
+            }
+            return PreflightCore(templateWidth, templateHeight);
+        }
+
+        private Dictionary<string, object> PreflightCore(int templateWidth, int templateHeight)
+        {
             double end = Seconds(project.Length), fps = project.Video.FrameRate, frame = fps > 0 ? 1 / fps : 0.04;
+            int projectWidth = project.Video.Width, projectHeight = project.Video.Height;
+            bool checkTemplateSize = templateWidth > 0 && templateHeight > 0 && (templateWidth != projectWidth || templateHeight != projectHeight);
             List<Dictionary<string, object>> found = new List<Dictionary<string, object>>();
             List<double[]> covered = new List<double[]>();
+            List<KeyValuePair<int, double[]>> coveringByTrack = new List<KeyValuePair<int, double[]>>();
+            List<KeyValuePair<int, List<double[]>>> multiplyTracks = new List<KeyValuePair<int, List<double[]>>>();
+            bool trackMotionProblem = false;
             foreach (Track track in project.Tracks)
             {
                 VideoTrack videoTrack = track as VideoTrack;
                 bool visible = videoTrack != null && !videoTrack.IsAdjustmentTrack && !track.Mute && Convert.ToDouble(videoTrack.CompositeLevel) > 0;
+                bool covers = visible && OutputRules.CoversBackdrop(videoTrack.CompositeMode.ToString());
+                bool isMultiply = visible && videoTrack.CompositeMode == CompositeMode.Multiply;
+                List<double[]> multiplySpans = isMultiply ? new List<double[]>() : null;
+                bool hasVisibleEvent = false;
                 foreach (TrackEvent ev in track.Events)
                 {
                     Take take = ev.ActiveTake;
-                    if (visible && !ev.Mute && take != null) covered.Add(new double[] { Seconds(ev.Start), Seconds(ev.End) });
+                    if (visible && !ev.Mute && take != null)
+                    {
+                        hasVisibleEvent = true;
+                        double[] span = new double[] { Seconds(ev.Start), Seconds(ev.End) };
+                        if (covers) { covered.Add(span); coveringByTrack.Add(new KeyValuePair<int, double[]>(track.Index, span)); }
+                        if (isMultiply) multiplySpans.Add(span);
+                    }
                     if (take == null || take.Media == null) continue;
                     Media media = take.Media;
                     bool generated = media.Generator != null, image = !generated && IsImage(media);
@@ -2803,18 +2920,31 @@ namespace CutBridge.VegasConnector
                         continue;
                     }
                     VideoEvent video = ev as VideoEvent;
-                    Envelope ramp = null; bool unreadable = false;
-                    if (video != null) try { ramp = Velocity(video); } catch (Exception) { unreadable = true; }
-                    if (!generated && !image && !unreadable && take.MediaStream != null)
+                    if (!generated && !image && take.MediaStream != null)
                     {
-                        string overrun;
-                        if (ramp == null) overrun = OutputRules.SourceOverrun(SourceOffset(ev), Seconds(ev.Length), ev.PlaybackRate, Seconds(take.MediaStream.Length), frame);
+                        Envelope ramp = null; string velocityError = null;
+                        if (video != null) try { ramp = Velocity(video); } catch (Exception error) { velocityError = error.Message; }
+                        if (velocityError != null)
+                            found.Add(Finding("warning", "unreadable_velocity", OutputRules.UnreadableVelocityWarning(velocityError), ev));
                         else
                         {
-                            double[] reach = RampReach(video, ramp);
-                            overrun = OutputRules.VelocityProblem(SourceOffset(ev), reach[0], reach[1], Seconds(take.MediaStream.Length), frame);
+                            string overrun = null;
+                            if (ramp == null)
+                                overrun = OutputRules.SourceOverrun(SourceOffset(ev), Seconds(ev.Length), ev.PlaybackRate, Seconds(take.MediaStream.Length), frame);
+                            else
+                            {
+                                try
+                                {
+                                    double[] reach = RampReach(video, ramp);
+                                    overrun = OutputRules.VelocityProblem(SourceOffset(ev), reach[0], reach[1], Seconds(take.MediaStream.Length), frame);
+                                }
+                                catch (Exception error)
+                                {
+                                    found.Add(Finding("warning", "unreadable_velocity", OutputRules.UnreadableVelocityWarning(error.Message), ev));
+                                }
+                            }
+                            if (overrun != null) found.Add(Finding("problem", "source_overrun", overrun, ev));
                         }
-                        if (overrun != null) found.Add(Finding("problem", "source_overrun", overrun, ev));
                     }
                     if (video == null) continue;
                     List<double[]> neighbours = null; // only for an event with a fade transition: preflight runs for every export card
@@ -2844,12 +2974,69 @@ namespace CutBridge.VegasConnector
                         break;
                     }
                 }
+                if (isMultiply) multiplyTracks.Add(new KeyValuePair<int, List<double[]>>(track.Index, multiplySpans));
+                if (checkTemplateSize && visible && hasVisibleEvent)
+                {
+                    bool hasMotionData = false;
+                    List<double[]> motionKeys = new List<double[]>();
+                    string motionError = null;
+                    try
+                    {
+                        InUndoBlock(delegate
+                        {
+                            TrackMotion motion = videoTrack.TrackMotion;
+                            hasMotionData = motion.HasMotionData;
+                            foreach (TrackMotionKeyframe key in motion.MotionKeyframes)
+                                motionKeys.Add(new double[] { key.PositionX, key.PositionY, key.Width, key.Height, key.RotationZ });
+                            return true;
+                        });
+                    }
+                    catch (Exception error) { motionError = error.Message; }
+                    if (motionError != null)
+                    {
+                        Dictionary<string, object> item = Finding("warning", "unreadable_track_motion",
+                            OutputRules.UnreadableTrackMotionWarning(projectWidth, projectHeight, templateWidth, templateHeight, motionError), null);
+                        item["track_index"] = track.Index;
+                        found.Add(item);
+                    }
+                    else if (OutputRules.HasCustomTrackMotion(hasMotionData, motionKeys, projectWidth, projectHeight))
+                    {
+                        string code, severity;
+                        string message = OutputRules.TemplateSizeFinding(projectWidth, projectHeight, templateWidth, templateHeight, true, out code, out severity);
+                        if (message != null)
+                        {
+                            Dictionary<string, object> item = Finding(severity, code, message, null);
+                            item["track_index"] = track.Index;
+                            found.Add(item);
+                            trackMotionProblem = true;
+                        }
+                    }
+                }
+            }
+            if (checkTemplateSize && !trackMotionProblem)
+            {
+                string code, severity;
+                string message = OutputRules.TemplateSizeFinding(projectWidth, projectHeight, templateWidth, templateHeight, false, out code, out severity);
+                if (message != null) found.Add(Finding(severity, code, message, null));
             }
             foreach (double[] gap in OutputRules.Gaps(covered, end, frame / 2))
             {
                 Dictionary<string, object> item = Finding("problem", "gap", "No visible video from " + N(gap[0]) + " s to " + N(gap[1])
                     + " s: the render is black there. Close it with edit_event or add a clip.", null);
                 item["start"] = gap[0]; item["end"] = gap[1]; found.Add(item);
+            }
+            foreach (KeyValuePair<int, List<double[]>> multiply in multiplyTracks)
+            {
+                List<double[]> lower = new List<double[]>();
+                foreach (KeyValuePair<int, double[]> entry in coveringByTrack)
+                    if (entry.Key > multiply.Key) lower.Add(entry.Value);
+                foreach (double[] gap in OutputRules.MultiplyGaps(multiply.Value, lower, end, frame / 2))
+                {
+                    Dictionary<string, object> item = Finding("problem", "multiply_gap",
+                        "Multiply track " + multiply.Key + " has no event from " + N(gap[0]) + " s to " + N(gap[1])
+                        + " s over visible video below: VEGAS renders black there. Fill gaps on a Multiply track with white solids or mute it.", null);
+                    item["track_index"] = multiply.Key; item["start"] = gap[0]; item["end"] = gap[1]; found.Add(item);
+                }
             }
             foreach (string name in HeavyEffectsInProject())
                 found.Add(Finding("warning", "heavy_effect", "'" + name + "' was measured far too slow above 1080p: the render may take hours or stall.", null));
@@ -2873,12 +3060,13 @@ namespace CutBridge.VegasConnector
             return item;
         }
 
-        // A summary of preflight for the approval card: counts and the first problem. A getter that throws must not block the card.
-        internal Dictionary<string, object> PreflightSummary()
+        // A summary of preflight for the approval card: counts and the first problem. A getter that throws must not block the card,
+        // and reports honest null counts with the error so the card warns instead of looking clean.
+        internal Dictionary<string, object> PreflightSummary(int templateWidth = 0, int templateHeight = 0)
         {
             Dictionary<string, object> result;
-            try { result = (Dictionary<string, object>)Preflight(new Dictionary<string, object>()); }
-            catch (Exception error) { return new Dictionary<string, object> { { "error", error.Message } }; }
+            try { result = PreflightCore(templateWidth, templateHeight); }
+            catch (Exception error) { return OutputRules.PreflightSummaryError(error.Message); }
             string first = null;
             foreach (Dictionary<string, object> item in (List<Dictionary<string, object>>)result["findings"])
                 if ((string)item["severity"] == "problem") { first = (string)item["message"]; break; }
@@ -3256,14 +3444,25 @@ namespace CutBridge.VegasConnector
         // it at index 0, and Brightness and Contrast "Very Bright" on it raised the picture below from luma 80 to 143.
         private object AddAdjustmentTrack(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "name");
+            Protocol.Keys(p, "name", "index");
             string name = p.ContainsKey("name") ? Protocol.String(p, "name") : "CutBridge Adjustment";
+            int? insertAt = p.ContainsKey("index") ? (int?)Protocol.Integer(p, "index", 0, 100000, 0) : null;
+            if (insertAt.HasValue)
+            {
+                string insertProblem = OutputRules.TrackInsertProblem(insertAt.Value, project.Tracks.Count);
+                if (insertProblem != null) throw new ArgumentException(insertProblem);
+            }
             Protocol.EnsureFresh(expires);
             VideoTrack track = null;
             using (UndoGuard undo = new UndoGuard(this, "CutBridge adjustment track"))
             {
-                Step("adding the adjustment track", delegate { track = project.AddVideoAdjustmentTrack(); });
-                Step("naming it", delegate { track.Name = name; });
+                if (insertAt.HasValue)
+                    Step("inserting the adjustment track", delegate { track = new VideoAdjustmentTrack(project, insertAt.Value, name); project.Tracks.Add(track); });
+                else
+                {
+                    Step("adding the adjustment track", delegate { track = project.AddVideoAdjustmentTrack(); });
+                    Step("naming it", delegate { track.Name = name; });
+                }
                 undo.Commit();
             }
             vegas.UpdateUI();
@@ -3500,7 +3699,7 @@ namespace CutBridge.VegasConnector
                 { "start", Math.Round(start, 6) }, { "duration", Math.Round(duration, 6) },
                 { "requested_start", requestedStart }, { "requested_duration", requestedDuration },
                 { "estimated_bytes", OutputRules.EstimateRenderBytes(total, duration, encoder == "gpu") }, { "free_bytes", free },
-                { "heavy_effects", HeavyEffectsInProject() }, { "preflight", PreflightSummary() },
+                { "heavy_effects", HeavyEffectsInProject() }, { "preflight", PreflightSummary(width, height) },
                 { "replaces_existing", File.Exists(path) }
             };
         }

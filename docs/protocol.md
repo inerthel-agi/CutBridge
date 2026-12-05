@@ -355,11 +355,17 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   entries stay valid.
 - `set_project`: `{width?, height?, fps?}`. Change only supplied video properties.
 - `add_clips`: `{clips:[{path,start,duration,offset?,video_track?,audio_track?,
-  include_audio?,name?,fade_in?,fade_out?}]}`. All times are seconds. Start and
+  include_audio?,name?,fade_in?,fade_out?}], insert_video_track?}`. All times are seconds. Start and
   offset >= 0, duration > 0. Video/audio tracks default to zero; these are
   indices among tracks of that type, not absolute project indices. Create missing
-  tracks up to index 31. Images may have an explicitly supplied duration. Preflight
+  tracks up to index 31. `insert_video_track` (optional, `0..track_count`, mutually exclusive
+  with per-clip `video_track`, requires `expected_revision` and at least one clip with video)
+  inserts one new video track at that absolute index and places the clips' video events on it
+  (receipt adds `created_track`, `inserted_track_index` and `note`). Images may have an explicitly supplied duration. Preflight
   ALL clips before any timeline mutation. Add events; do not clear existing ones.
+  Start/duration are kept as given; if a clip with video starts more than 0.01 frames off
+  the project frame grid, the receipt adds `warnings` naming the nearest frame and the risk
+  that VEGAS skips frame 0 and shows frame 1 first (the first 5 such clips, then one line counting the rest).
   When a failure occurs mid-loop after events were already added, those events
   stay on the timeline and the `failed` reply lists them under
   `result.added_events` (same item shape as the completed receipt).
@@ -459,9 +465,10 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   (counts, bpm, beats per measure; with `detail`, up to 500 markers and regions).
 - `set_markers`: `{markers?:[{time, label?}], regions?:[{start, duration, label?}], replace?, bpm?, beats_per_measure?}`.
   `replace` clears every marker and region first. Markers, regions and the ruler tempo are covered by the revision.
-- `add_generated`: `{kind: text|solid, start, duration, video_track?, name?, text?, font?, size?, preset?,
+- `add_generated`: `{kind: text|solid, start, duration, video_track?, insert_at?, name?, text?, font?, size?, preset?,
   parameters?}`. Creates VEGAS's own Titles & Text or Solid Color media and an event on the typed video track (counted
-  like `add_clips`, new tracks below the existing ones). Titles & Text stores its text as RTF: plain text was accepted but
+  like `add_clips`, new tracks below the existing ones), or on a new video track inserted at absolute `insert_at`
+  (`0..track_count`, mutually exclusive with `video_track`, requires `expected_revision`; receipt adds `created_track` and `note`). Titles & Text stores its text as RTF: plain text was accepted but
   rendered nothing (probe 2026-10-21), so `text` is written as RTF with `font` (default Verdana) and `size` in points
   (default 48), braces and backslashes escaped and non-ASCII characters as `\uN?`. The size is not in pixels: at
   3840x2160, 120 gave letters about 980 px tall (45% of the frame), so 24 is about 9% (measured 2026-10-22, one
@@ -510,18 +517,20 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   overlay, hard_light, dodge, burn, darken, lighten, difference, cut. The revision covers the track motion keyframes.
   VEGAS gives track motion only inside an open undo block, so the connector reads it inside the action's guard, and
   `get_project` and the revision read it inside a cancelled block that leaves no undo entry (probe 2026-10-22).
-- `add_adjustment_track`: `{name?}`. VEGAS puts it at index 0 (measured), so every other track index moves down by one;
-  effects added to it with `add_effect` (`track_index`) apply to every track below (measured: Brightness and Contrast
+- `add_adjustment_track`: `{name?, index?}`. By default VEGAS puts it at index 0 (measured), so every other track index moves down by one;
+  optional `index` (`0..track_count`, requires `expected_revision`) inserts it at that absolute track index.
+  Effects added to it with `add_effect` (`track_index`) apply to every track below (measured: Brightness and Contrast
   "Very Bright" raised the picture's mean luma from 80 to 143). `get_project detail` marks it `adjustment`.
 - `set_captions`: `{captions?:[{time, text, kind?}], replace?}`, closed captions as command markers: `cea608` (CEA-608
   CC1, default), `windows_media` (both measured: added and read back) or `text` (VEGAS's Text command marker, not probed). They are carried by formats that support
   them and are not drawn in the picture. `replace` clears every command marker first. `get_project` reports
   `caption_count`, and with `detail` the captions; the revision covers them.
-- `add_subtitles`: `{cues:[{start, duration, text}], video_track?, font?, size?, parameters?, name?}` (at most 500 cues;
+- `add_subtitles`: `{cues:[{start, duration, text}], video_track?, insert_at?, font?, size?, parameters?, name?}` (at most 500 cues;
   the server builds them from `vegas_add_subtitles`: SRT, shift, within, word groups, wrapping, style). One Titles & Text
   event per cue, made like `add_generated` (RTF text, then `parameters` on each generator), in one undo block. Without
-  `video_track`, a new video track named "CutBridge Subtitles" is created at index 0 so the titles draw over the footage
-  (typed tracks are otherwise added below the others) and every other track index moves down by one. `video_track`
+  `video_track` or `insert_at`, a new video track named "CutBridge Subtitles" is created at index 0 so the titles draw over the footage
+  (typed tracks are otherwise added below the others) and every other track index moves down by one; `insert_at` (`0..track_count`,
+  mutually exclusive with `video_track`, requires `expected_revision`) inserts that new subtitle track at an explicit absolute index. `video_track`
   names an existing non-adjustment video track instead; it is refused before any change when one of its events
   overlaps a cue. Cues must be in chronological order (out-of-order cues are refused as out of order, not as an overlap) and must not overlap (two titles overlapping on one track crossfade); the
   server shortens overlaps first. A failure removes the events added, their generated media from the media pool and the track created. Refused while "Close
@@ -542,18 +551,26 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   when the open project has unsaved changes unless `discard_changes` is true, which only the user can ask for. The
   project token is renewed; the new project has VEGAS's defaults (1920x1080 at 29.97 in the probe), so call
   `set_project` next. It is not recorded: `undo_last` cannot revert it.
-- `preflight`: `{}`, read-only. Findings `{severity: problem|warning, code, message, track_index?, event_id?, start?, end?}`
+- `preflight`: `{renderer?, template?}`, read-only (`renderer` and `template` must be supplied together, or neither). Findings `{severity: problem|warning, code, message, track_index?, event_id?, start?, end?}`
   (at most 200; `problems` and `warnings` count all of them), with `ok` false on any problem. Problems: `gap` (no visible
-  video event, on unmuted non-adjustment tracks, covers a stretch longer than half a frame: the render is black there),
-  `media_offline`, `source_overrun` (the event needs more source than the file holds; speed-ramped events are skipped).
-  Warnings: `transition_without_overlap` (the phase 0 rule, for every fade with a transition), `blended_frames`
+  normal-composited (`SrcAlpha`/`SrcAlpha3D`) video event, on unmuted non-adjustment tracks, covers a stretch longer than half a frame:
+  the render is black there; `Multiply` and other blend/mask tracks do not cover a gap beneath them), `multiply_gap` (a visible `Multiply`
+  track has no event over covered footage below: VEGAS renders black there),
+  `media_offline`, `source_overrun` (the event needs more source than the file holds, including sampled speed ramps),
+  `track_motion_template_size` (when `renderer`+`template` are given, or on the approval card: the render template size differs from the
+  project size and a visible video track has custom Track Motion, which VEGAS evaluates in output units).
+  Warnings: `unreadable_velocity` (VEGAS failed to read or sample an event's velocity envelope, so `source_overrun` was not checked for it),
+  `template_size_mismatch` (render template size differs from project size without custom Track Motion),
+  `unreadable_track_motion` (Track Motion could not be read while checking a mismatched template size),
+  `transition_without_overlap` (the phase 0 rule, for every fade with a transition), `blended_frames`
   (resample mode project, smart or force with a speed other than 1 or a source frame rate more than 0.2 % from the
   project's; 60 fps footage in a 59.94 fps project is not flagged), `foreign_size_box`
   (a pan/crop keyframe box anchored at 0,0 of exactly 1280x720, 1920x1080, 2560x1440, 3840x2160 or 7680x4320 on a source
   of another size: the full frame of another source, the signature of keyframes written for another file; a centred box
   of a standard size is a chosen zoom and is not reported), `heavy_effect`, `close_media_preference`. The approval
-  card shows the problem count and the first problem; the waiting `render` reply carries the same summary under
-  `render.preflight`. Audio is not checked.
+  card runs preflight with the render template's dimensions and shows the problem count and first problem (or an orange
+  error warning when preflight fails, with `render.preflight` carrying `problems: null, warnings: null, first_problem: null, error`);
+  the waiting `render` reply carries the same summary under `render.preflight`. Audio is not checked.
 - `preview_effect`: `{event_id|indices, plugin, presets?, parameters?, times, paths}` (server side: 1 to 3 times inside
   the event, at most 6 presets, one new `.png` path per time for the reference and then for each preset, or once for the
   plug-in's defaults without presets). Reference snapshots first; then, for each preset, the plug-in is added at the end

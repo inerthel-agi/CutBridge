@@ -127,7 +127,7 @@ def connector_params(arguments):
                         "text": wrap(cue["text"], width) if width else cue["text"]} for cue in cues],
               "font": arguments.get("font", style["font"]), "size": arguments.get("size", style["size"]),
               "parameters": parameters}
-    for key in ("video_track", "project_token", "expected_revision"):
+    for key in ("video_track", "insert_at", "project_token", "expected_revision"):
         if key in arguments:
             params[key] = arguments[key]
     return params, warnings

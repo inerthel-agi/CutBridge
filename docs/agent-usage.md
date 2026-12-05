@@ -36,7 +36,11 @@ unknown. Never guess a model from an application name or subscription.
    if the brief specifies resolution or frame rate. Do not erase existing work.
 5. Call `vegas_add_clips` with absolute source paths and explicit timeline start,
    duration, and source offset for each clip. Audio-only clips use the audio
-   track index. Each tool submits a job and waits for it (20 s unless the server
+   track index. Pass `insert_video_track` (with `expected_revision`, and no per-clip
+   `video_track`) to insert a new video track at an explicit absolute index (for
+   example, between a mask track and the footage). Values are kept as given; read
+   the receipt's `warnings` for any video clip placed off the project frame grid
+   (VEGAS may skip frame 0 and show frame 1 first). Each tool submits a job and waits for it (20 s unless the server
    was started with another `--wait-default`): the reply is the job's state with
    its `job_id`. When it is still `pending` or `running`, poll
    `cutbridge_job_status` (with `wait_seconds`, up to 50) until `completed` or
@@ -86,7 +90,8 @@ unknown. Never guess a model from an application name or subscription.
    on a clip at speed 1; its sound does not follow, so mute it or cover it with
    music. Picture in picture and blend modes are `vegas_set_track_motion` on a
    whole track. A grade over several tracks goes on an adjustment track
-   (`vegas_add_adjustment_track`, then `vegas_add_effect` with its index).
+   (`vegas_add_adjustment_track`, optional `index` with `expected_revision` to place
+   it below titles, then `vegas_add_effect` with its index).
    Burned-in subtitles are `vegas_add_subtitles` (all cues in one job; see
    "Vlog montage"); `vegas_set_captions` only adds closed captions.
    Use `vegas_set_effect` to change a preset or parameters of an effect already
@@ -126,9 +131,11 @@ unknown. Never guess a model from an application name or subscription.
    is waiting in the CutBridge panel and poll slowly; it may wait up to 30
    minutes. A refused render fails with nothing written: ask the user what to
    change, never resubmit it unchanged.
-   Before every render, run `vegas_preflight` and fix its problems (black gaps,
-   offline media, events past their source); read its warnings (blended frames,
-   transitions over black, pan/crop boxes sized for another source).
+   Before every render, run `vegas_preflight` (passing `renderer` and `template` so
+   it checks template size against Track Motion) and fix its problems (black gaps,
+   gaps on `Multiply` tracks, offline media, events past their source, Track Motion
+   on a mismatched template size); read its warnings (unreadable velocity ramps,
+   blended frames, transitions over black, pan/crop boxes sized for another source).
 9. Run `cutbridge_check_render` on the output: black intervals, loudness and
    true peak, decoded duration, decode errors, size and frame rate. Pass `expect`
    with the plan's values: `lufs_min`/`lufs_max` around the target, `true_peak_max`,
@@ -233,7 +240,8 @@ against their width: `size_drawn`, `refitted` in the receipt; a block too tall f
 place moves inside the frame: `moved`); `words_per_cue` splits each cue
 into short groups timed by their length. Cues that overlap the next one are
 shortened (the receipt's `warnings` counts them). By default the cues go on a
-new video track at the top, so every other track index moves down by one:
+new video track at the top (or pass `insert_at` with `expected_revision` for an
+explicit absolute index), so track indices below it move down by one:
 read `vegas_get_project` again before targeting tracks by index. Ctrl+Z in
 VEGAS, or `vegas_undo_last`, removes the whole batch. Every style draws a
 black outline (`OutlineWidth` 8, `OutlineColor` black: about 3 px around Arial
@@ -391,7 +399,9 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   folder inside it. The source is never written. Place a baked clip (checked in
   VEGAS 2026-11-10) with
   `vegas_add_clips` on the video track above the source
-  event, at the same timeline start and `duration`, with `include_audio: false`,
+  event (or use `insert_video_track` with `expected_revision` to insert a dedicated
+  track at an exact index between a mask and the footage), at a frame-aligned timeline
+  start and `duration`, with `include_audio: false`,
   leaving the source event and its sound in place.
 - `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?,output?}`:
   one JPEG of chosen frames, from one or several files, each in a 16:9 cell

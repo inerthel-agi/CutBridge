@@ -837,11 +837,9 @@ namespace CutBridge.VegasConnector
                 object heavyList; string heavy = "";
                 if (Summary.TryGetValue("heavy_effects", out heavyList) && heavyList is System.Collections.IEnumerable)
                     foreach (object name in (System.Collections.IEnumerable)heavyList) heavy += (heavy.Length > 0 ? ", " : "") + name;
-                object preflightValue; string flagged = null;
+                object preflightValue;
                 Dictionary<string, object> preflight = Summary.TryGetValue("preflight", out preflightValue) ? preflightValue as Dictionary<string, object> : null;
-                object count, first;
-                if (preflight != null && preflight.TryGetValue("problems", out count) && Convert.ToInt32(count) > 0)
-                    flagged = "Preflight: " + count + (Convert.ToInt32(count) == 1 ? " problem. " : " problems. ") + (preflight.TryGetValue("first_problem", out first) ? first : "");
+                string flagged = OutputRules.PreflightCardNote(preflight);
                 string slow = heavy.Length > 0 ? "Very slow effects in this project: " + heavy + ". The render may take hours or stall." : null;
                 string hint = flagged != null ? flagged + (slow != null ? " " + slow : "")
                     : slow ?? (tight ? "The disk may be too small for this file." : "Check the timeline in VEGAS, then choose.");

@@ -1079,6 +1079,172 @@ namespace CutBridge.VegasConnector
             for (int i = countAfter - 1; i >= countBefore; i--) indices.Add(i);
             return indices;
         }
+
+        // ---- Placement and preflight rules (Batch 7) ------------------------------------------------------
+
+        // Off-grid video clip start warning (A1 / F7): VEGAS shows frame 1 first when an event starts between two project frames.
+        // Returns null when start is within 0.01 frames of the project frame grid (matching FrameRegion), else an invariant-culture warning.
+        internal static string OffGridStartWarning(double start, double fps, int clipIndex, string label)
+        {
+            if (fps <= 0) return null;
+            double exact = start * fps;
+            long nearest = (long)Math.Round(exact, MidpointRounding.AwayFromZero);
+            if (Math.Abs(exact - nearest) <= 0.01) return null;
+            double frameTime = nearest / fps;
+            string who = String.IsNullOrEmpty(label)
+                ? "Clip " + clipIndex.ToString(CultureInfo.InvariantCulture)
+                : "Clip " + clipIndex.ToString(CultureInfo.InvariantCulture) + " ('" + label + "')";
+            return who + " starts at " + N(start) + " s, off the " + N(fps) + " fps project frame grid (nearest frame "
+                + nearest.ToString(CultureInfo.InvariantCulture) + " at " + N(frameTime)
+                + " s): VEGAS may skip frame 0 and show frame 1 first.";
+        }
+
+        // Millisecond-rounded frame times warn for two clips in three at 59.94 fps: the receipt lists the first few clips
+        // and counts the rest, so 256 clips cannot put 49 KB of warnings in one reply.
+        internal const int OffGridWarningsListed = 5;
+
+        internal static string MoreOffGridWarning(int offGrid)
+        {
+            int more = offGrid - OffGridWarningsListed;
+            if (more <= 0) return null;
+            return more.ToString(CultureInfo.InvariantCulture) + " more video " + (more == 1 ? "clip starts" : "clips start")
+                + " off the frame grid (not listed). Compute start as frame / fps and keep 6 decimals.";
+        }
+
+        // True when a video track has non-default Track Motion (PiP, offset, scaling, rotation, or multiple keyframes).
+        // Each keyframe entry is { x, y, width, height, rotationZ }.
+        internal static bool HasCustomTrackMotion(bool hasMotionData, IList<double[]> keyframes, int projectWidth, int projectHeight)
+        {
+            if (hasMotionData) return true;
+            if (keyframes == null || keyframes.Count == 0) return false;
+            if (keyframes.Count > 1) return true;
+            double[] k = keyframes[0];
+            if (k == null || k.Length < 5) return false;
+            return Math.Abs(k[0]) > 0.5 || Math.Abs(k[1]) > 0.5
+                || (projectWidth > 0 && Math.Abs(k[2] - projectWidth) > 0.5)
+                || (projectHeight > 0 && Math.Abs(k[3] - projectHeight) > 0.5)
+                || Math.Abs(k[4]) > 0.0001;
+        }
+
+        // Compares project and render template dimensions (B1 / G10): a size mismatch with Track Motion is a problem because
+        // VEGAS switches Track Motion to output units; without Track Motion it stays a warning (9:16-on-UHD workflow).
+        internal static string TemplateSizeFinding(int projectWidth, int projectHeight, int templateWidth, int templateHeight,
+            bool hasTrackMotion, out string code, out string severity)
+        {
+            code = null; severity = null;
+            if (projectWidth <= 0 || projectHeight <= 0 || templateWidth <= 0 || templateHeight <= 0) return null;
+            if (templateWidth == projectWidth && templateHeight == projectHeight) return null;
+            string tpl = templateWidth.ToString(CultureInfo.InvariantCulture) + "x" + templateHeight.ToString(CultureInfo.InvariantCulture);
+            string proj = projectWidth.ToString(CultureInfo.InvariantCulture) + "x" + projectHeight.ToString(CultureInfo.InvariantCulture);
+            if (hasTrackMotion)
+            {
+                code = "track_motion_template_size";
+                severity = "problem";
+                return "Track has Track Motion (Picture-in-Picture), and render template size " + tpl + " differs from project size "
+                    + proj + ": VEGAS evaluates Track Motion in output units when the template size differs, shifting and rescaling the track. "
+                    + "Match the project and template sizes or remove Track Motion.";
+            }
+            code = "template_size_mismatch";
+            severity = "warning";
+            return "Render template size " + tpl + " differs from project size " + proj + ". Match the project size unless scaling or cropping afterwards.";
+        }
+
+        internal static string UnreadableTrackMotionWarning(int projectWidth, int projectHeight, int templateWidth, int templateHeight, string error)
+        {
+            string tpl = templateWidth.ToString(CultureInfo.InvariantCulture) + "x" + templateHeight.ToString(CultureInfo.InvariantCulture);
+            string proj = projectWidth.ToString(CultureInfo.InvariantCulture) + "x" + projectHeight.ToString(CultureInfo.InvariantCulture);
+            return "Could not read Track Motion while checking render template size " + tpl + " against project size " + proj
+                + (String.IsNullOrEmpty(error) ? "" : " (" + error + ")") + ": inspect this track in VEGAS.";
+        }
+
+        // Only normal source-alpha tracks cover a black backdrop on their own (B2); Multiply and other blend/mask modes do not hide gaps beneath them.
+        internal static bool CoversBackdrop(string compositeMode)
+        {
+            return String.Equals(compositeMode, "SrcAlpha", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(compositeMode, "SrcAlpha3D", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Stretches inside [0, end) covered by lower video tracks where a visible Multiply track above has no event (longer than minimum):
+        // VEGAS renders black there (docs/vegas-api-notes.md). Intersecting with lowerCovered avoids double-reporting plain footage gaps.
+        internal static List<double[]> MultiplyGaps(IList<double[]> multiplyEvents, IList<double[]> lowerCovered, double end, double minimum)
+        {
+            List<double[]> result = new List<double[]>();
+            if (lowerCovered == null || lowerCovered.Count == 0 || end <= 0) return result;
+            List<double[]> sortedLower = new List<double[]>();
+            foreach (double[] span in lowerCovered)
+            {
+                double lo = Math.Max(0, span[0]), hi = Math.Min(end, span[1]);
+                if (hi > lo) sortedLower.Add(new double[] { lo, hi });
+            }
+            if (sortedLower.Count == 0) return result;
+            sortedLower.Sort(delegate (double[] a, double[] b) { return a[0].CompareTo(b[0]); });
+            List<double[]> merged = new List<double[]>();
+            double curStart = sortedLower[0][0], curEnd = sortedLower[0][1];
+            for (int i = 1; i < sortedLower.Count; i++)
+            {
+                if (sortedLower[i][0] <= curEnd) curEnd = Math.Max(curEnd, sortedLower[i][1]);
+                else { merged.Add(new double[] { curStart, curEnd }); curStart = sortedLower[i][0]; curEnd = sortedLower[i][1]; }
+            }
+            merged.Add(new double[] { curStart, curEnd });
+            foreach (double[] gap in Gaps(multiplyEvents ?? new List<double[]>(), end, minimum))
+                foreach (double[] cover in merged)
+                {
+                    double lo = Math.Max(gap[0], cover[0]), hi = Math.Min(gap[1], cover[1]);
+                    if (hi - lo > minimum) result.Add(new double[] { lo, hi });
+                }
+            return result;
+        }
+
+        // B3: emitted when Velocity(video) or RampReach throws so preflight never silently skips source-overrun checks.
+        internal static string UnreadableVelocityWarning(string error)
+        {
+            return "Velocity envelope could not be read" + (String.IsNullOrEmpty(error) ? "" : " (" + error + ")")
+                + ": source overrun was not checked for this event. Inspect the ramp in VEGAS.";
+        }
+
+        // B4: validates an absolute project track insertion index (0 = top, trackCount = bottom).
+        internal static string TrackInsertProblem(int index, int trackCount)
+        {
+            if (index < 0 || index > trackCount)
+                return "Track insertion index " + index.ToString(CultureInfo.InvariantCulture) + " is out of range (0.."
+                    + trackCount.ToString(CultureInfo.InvariantCulture) + "). Inspect get_project again. Nothing was changed.";
+            return null;
+        }
+
+        // B9: honest summary shape when Preflight throws inside RenderSummary (null counts instead of missing/zero).
+        internal static Dictionary<string, object> PreflightSummaryError(string message)
+        {
+            return new Dictionary<string, object>
+            {
+                { "problems", null }, { "warnings", null }, { "first_problem", null },
+                { "error", String.IsNullOrEmpty(message) ? "unknown error" : message }
+            };
+        }
+
+        // B9: approval-card preflight line (shown in orange), surfacing both preflight errors and problem counts.
+        internal static string PreflightCardNote(IDictionary<string, object> preflight)
+        {
+            if (preflight == null) return null;
+            object errorValue;
+            if (preflight.TryGetValue("error", out errorValue) && errorValue != null)
+            {
+                string text = Convert.ToString(errorValue, CultureInfo.InvariantCulture);
+                if (!String.IsNullOrEmpty(text))
+                    return "Preflight failed: " + text + ". Check the timeline in VEGAS before exporting.";
+            }
+            object countValue, firstValue;
+            if (preflight.TryGetValue("problems", out countValue) && countValue != null)
+            {
+                int problems = Convert.ToInt32(countValue, CultureInfo.InvariantCulture);
+                if (problems > 0)
+                {
+                    string first = preflight.TryGetValue("first_problem", out firstValue) && firstValue != null
+                        ? Convert.ToString(firstValue, CultureInfo.InvariantCulture) : "";
+                    return "Preflight: " + problems.ToString(CultureInfo.InvariantCulture) + (problems == 1 ? " problem. " : " problems. ") + first;
+                }
+            }
+            return null;
+        }
     }
 
     // The window palette (0xRRGGBB): Apple's dark system colours over graphite. It lives here, without drawing types,
