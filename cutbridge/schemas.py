@@ -252,7 +252,7 @@ TOOLS = [
          obj({"path": PATH, "start": TIME, "end": DURATION, "bpm_min": {"type": "number", "minimum": 40, "maximum": 300, "default": 70},
               "bpm_max": {"type": "number", "minimum": 40, "maximum": 300, "default": 200},
               "snap": {"type": "array", "items": TIME, "maxItems": 200}}, ("path",))),
-    tool("cutbridge_compare", "Find which frame of path near time (within search s) matches reference at reference_time (SSIM per frame): best_time, offset, margin; weak when another frame nearly ties.",
+    tool("cutbridge_compare", "Find which frame of path near time (within search s) matches the nearest frame of reference to reference_time (SSIM per frame): best_time, reference_observed_time, offset, margin; weak when another frame nearly ties.",
          obj({"path": PATH, "time": TIME, "reference": PATH, "reference_time": TIME,
               "search": {"type": "number", "minimum": 0.02, "maximum": 5, "default": 0.5}}, ("path", "time", "reference", "reference_time"))),
     tool("vegas_get_project","Inspect project, tracks and events with stable event_id, project_token and revision. Paginate with offset/limit (max 500); filter by track_indices and a [start, end) time window. Follow next_offset until null.",

@@ -718,7 +718,9 @@ destination and its sidecar must not exist.
   `beat_grid.py`: 8 kHz mono, 40-160 Hz and 40-4000 Hz onsets from 40 ms windows
   every 5 ms mixed 0.6/0.4, autocorrelation for the period, folding for tempo and
   phase, beat times shifted 35 ms for the window: 2 ms off on synthetic kicks) and
-  `compare` (per-frame SSIM against one reference frame, with a margin) and
+  `compare` (per-frame SSIM against the decoded frame of `reference` closest to
+  `reference_time`, reporting `reference_observed_time` and a margin, and
+  refusing any `showinfo`/SSIM frame-count or index mismatch) and
   `transcribe` (FFmpeg `whisper` filter on 16 kHz mono, `format=srt` written
   under the cache's staging name, parsed, `start` added back; the model path
   must exist and contain no quote, and its size and date are part of the cache

@@ -965,10 +965,84 @@ class AnalysisToolTests(unittest.TestCase):
         moving = self.bridge.call("cutbridge_compare", {"path": str(self.pattern), "time": 1.4, "reference": str(self.pattern),
                                                          "reference_time": 1.5, "search": 0.3})
         self.assertAlmostEqual(moving["best_time"], 1.5, delta=0.001)
+        self.assertAlmostEqual(moving["reference_observed_time"], 1.5, delta=0.001)
         self.assertAlmostEqual(moving["offset"], 0.1, delta=0.001)
         self.assertFalse(moving["weak"])
         static = self.bridge.call("cutbridge_compare", {"path": str(self.gray), "time": 1, "reference": str(self.gray), "reference_time": 0.5})
         self.assertTrue(static["weak"])  # every frame matches equally
+
+    def test_compare_selects_nearest_reference_frame_and_reports_observed_time(self):
+        base = Path(self.temp.name)
+        clip = base / "fps60_15f.mp4"  # 15 frames at 60 fps: frame 1 is 0.016667 s (round3: 0.017), frame 2 is 0.033333 s (0.033)
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=60:d=1", "-vf", "trim=end_frame=15,setpts=N/(60*TB)",
+               "-c:v", "mpeg4", "-q:v", "2", str(clip))
+        for requested, expected in ((0.017, 0.017), (0.0167, 0.017), (0.033, 0.033), (0.245, 0.233)):
+            with self.subTest(reference_time=requested):
+                result = self.bridge.call("cutbridge_compare", {"path": str(clip), "time": 0.0, "reference": str(clip),
+                                                                 "reference_time": requested, "search": 0.5})
+                self.assertAlmostEqual(result["best_time"], expected, delta=0.001)
+                self.assertAlmostEqual(result["reference_observed_time"], expected, delta=0.001)
+
+    def test_compare_reads_the_reference_at_59_94_fps(self):
+        # At 60000/1001 fps FFmpeg's constant-rate output repeats a picture; the reference window must not receive it.
+        clip = Path(self.temp.name) / "ntsc.mkv"   # Matroska rounds timestamps to the millisecond, hence irregular
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=60000/1001:d=1", "-f", "lavfi", "-i", "sine=f=440:d=1",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(clip))
+        for index in range(3, 13):
+            at = index * 1001 / 60000
+            with self.subTest(frame=index):
+                result = self.bridge.call("cutbridge_compare", {"path": str(clip), "time": round(at, 3), "reference": str(clip),
+                                                                 "reference_time": round(at + 0.0004, 4), "search": 0.1})
+                self.assertAlmostEqual(result["reference_observed_time"], at, delta=0.001)
+                self.assertAlmostEqual(result["best_time"], at, delta=0.001)
+
+    def test_compare_handles_negative_ssim_without_shifting_labels(self):
+        base = Path(self.temp.name)
+        ref = base / "checker.png"
+        vid = base / "checker_seq.mp4"
+        ffmpeg("-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=1,geq=lum='255*mod(floor(X/20)+floor(Y/20),2)':cb=128:cr=128",
+               "-frames:v", "1", str(ref))
+        # Frame 0 (0.000): inverted checker (negative SSIM vs ref), Frame 1 (0.033): gray, Frame 2 (0.067): exact checker, Frame 3 (0.100): gray.
+        ffmpeg("-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=1,geq=lum='255*(1-mod(floor(X/20)+floor(Y/20),2))':cb=128:cr=128",
+               "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=1",
+               "-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=1,geq=lum='255*mod(floor(X/20)+floor(Y/20),2)':cb=128:cr=128",
+               "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=1",
+               "-filter_complex", "[0]trim=end_frame=1,setpts=PTS-STARTPTS[f0];[1]trim=end_frame=1,setpts=PTS-STARTPTS[f1];"
+                                  "[2]trim=end_frame=1,setpts=PTS-STARTPTS[f2];[3]trim=end_frame=1,setpts=PTS-STARTPTS[f3];"
+                                  "[f0][f1][f2][f3]concat=n=4:v=1,setpts=N/(30*TB)[v]",
+               "-map", "[v]", "-r", "30", "-c:v", "mpeg4", "-q:v", "2", str(vid))
+        result = self.bridge.call("cutbridge_compare", {"path": str(vid), "time": 0.067, "reference": str(ref),
+                                                        "reference_time": 0.0, "search": 0.5})
+        self.assertAlmostEqual(result["best_time"], 0.067, delta=0.001)
+        self.assertEqual(len(result["frames"]), 4, result["frames"])
+        self.assertLess(result["frames"][0]["ssim"], 0)
+        self.assertEqual(result["reference_observed_time"], 0.0)
+
+
+class CompareAlignmentTests(unittest.TestCase):
+    def test_compare_refuses_showinfo_ssim_count_or_index_mismatch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            clip, still = base / "clip.mp4", base / "still.png"
+            clip.write_bytes(b"x")
+            still.write_bytes(b"x")
+            clip_meta = {"duration": 1.0, "streams": [{"type": "video", "fps": 30.0}]}
+            still_meta = {"duration": None, "streams": [{"type": "video", "codec": "png"}]}
+            fake_info = lambda path, cache: still_meta if Path(path) == still else clip_meta
+            stderr = (b"[Parsed_showinfo_2 @ 0000] n:   0 pts:    0 pts_time:0\n"
+                      b"[Parsed_showinfo_2 @ 0000] n:   1 pts:  100 pts_time:0.033333\n"
+                      b"[Parsed_showinfo_2 @ 0000] n:   2 pts:  200 pts_time:0.066667\n")
+            cases = (
+                ("fewer ssim scores than showinfo frames", b"n:1 Y:0.500000 All:0.500000 (3.0)\nn:2 Y:0.990000 All:0.990000 (20.0)\n"),
+                ("skipped ssim frame index", b"n:1 Y:0.500000 All:0.500000 (3.0)\nn:3 Y:0.990000 All:0.990000 (20.0)\nn:4 Y:0.400000 All:0.400000 (2.0)\n"),
+                ("unparsed ssim line", b"n:1 Y:0.500000 All:0.500000 (3.0)\nn:2 Y:nan All:nan (nan)\nn:3 Y:0.990000 All:0.990000 (20.0)\n"),
+            )
+            for label, stdout in cases:
+                with self.subTest(case=label), patch.object(media, "info", side_effect=fake_info), \
+                        patch.object(media, "_tool", return_value="ffmpeg"), \
+                        patch.object(media, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, stderr)):
+                    with self.assertRaisesRegex(ToolError, "mismatch"):
+                        media.compare(clip, base / "cache", time=0.05, reference=still, reference_time=0.0, search=0.1)
 
 
 def white_box(image, left=0, top=0, width=None, height=None):

@@ -836,46 +836,91 @@ def _snap(at, first, beat):
     return {"time": at, "beat": round(nearest, 3), "beat_index": index, "offset": round(at - nearest, 3)}
 
 
-SSIM_FRAME = re.compile(r"n:(\d+) .*?All:([\d.]+)")
+COMPARE_SIZE = (480, 270)
+SHOWINFO_FRAME = re.compile(r"Parsed_showinfo_\d+ @ \w+\] n:\s*(\d+) pts:\s*-?\d+ pts_time:(-?[\d.]+)")
+SSIM_FRAME = re.compile(r"n:(\d+) .*?All:(-?[\d.]+)")
+
+
+def _compare_reference(reference, reference_time, meta, target):
+    """Extract the frame of `reference` closest in PTS to `reference_time` as a 480x270 gray PGM, and return its observed time."""
+    width, height = COMPARE_SIZE
+    size = width * height
+    fps = next(stream for stream in meta["streams"] if stream["type"] == "video").get("fps") or 30
+    pad = min(2.0, max(0.05, 2.0 / fps))
+    begin = max(0.0, reference_time - pad)
+    stop = min(meta["duration"], reference_time + pad)
+    chain = f"scale={width}:{height},format=gray,showinfo"
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}",
+                 "-t", f"{stop - begin:.6f}", "-i", str(reference), "-map", "0:v:0", "-vf", chain,
+                 "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], 120)   # no picture repeated to hold a constant rate
+    shown =[(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
+    if not shown:
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}",
+                     "-i", str(reference), "-map", "0:v:0", "-frames:v", "1", "-vf", chain,
+                     "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], 120)
+        shown = [(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
+    if not shown:
+        raise ToolError("No reference frame was decoded near that time")
+    if [index for index, _ in shown] != list(range(len(shown))) or len(done.stdout) != len(shown) * size:
+        raise ToolError(f"Reference frame decode mismatch: showinfo reported {len(shown)} frame(s) for {len(done.stdout) // size} picture(s)")
+    best = min(range(len(shown)), key=lambda k: abs((begin + shown[k][1]) - reference_time))
+    target.write_bytes(f"P5\n{width} {height}\n255\n".encode("ascii") + done.stdout[best * size:(best + 1) * size])
+    return round(begin + shown[best][1], 3) + 0.0
 
 
 def compare(path, cache, time, reference, reference_time, search=0.5):
-    """Which frame of `path` near `time` shows the frame of `reference` at `reference_time`: SSIM (480x270, luma) of
+    """Which frame of `path` near `time` shows the frame of `reference` closest to `reference_time`: SSIM (480x270, luma) of
     every frame of path in [time - search, time + search] against that one frame."""
     _media_time(reference, cache, reference_time)
     meta = info(path, cache)
     _need_video(meta)
-    fps = next(stream for stream in meta["streams"] if stream["type"] == "video").get("fps") or 30
     begin = max(0.0, time - search)
     stop = min(meta["duration"], time + search)
     if stop <= begin:
         raise ToolError("time is outside the media")
-    still = info(reference, cache)["duration"] is None  # a PNG or JPEG: used as it is
-    image = reference if still else Path(frame(reference, cache, reference_time, width=480, format="png")["path"])
+    ref_meta = info(reference, cache)
+    still = ref_meta["duration"] is None  # a PNG or JPEG: used as it is
 
-    def build(_):
-        # The reference frame repeats at the compared file's rate, so the two inputs pair frame by frame.
-        graph = ("[0:v:0]scale=480:270,format=gray,showinfo[a];[1:v:0]setpts=PTS-STARTPTS,scale=480:270,format=gray[b];"
-                 "[a][b]ssim=stats_file=-:shortest=1")
-        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}", "-t", f"{stop - begin:.6f}",
-                     "-i", str(path), "-loop", "1", "-framerate", f"{fps:.6f}", "-i", str(image), "-filter_complex", graph, "-f", "null", "-"], 300)
-        times = [round(begin + float(value), 3) for value in SHOWINFO.findall(done.stderr.decode("utf-8", "replace"))]
-        scores = [float(value) for _, value in SSIM_FRAME.findall(done.stdout.decode("utf-8", "replace"))]
-        frames = [{"time": at, "ssim": round(score, 4)} for at, score in zip(times, scores)]
-        if not frames:
+    def build(base):
+        width, height = COMPARE_SIZE
+        ref_pgm = None if still else Path(f"{base}.pgm")
+        try:
+            ref_observed = 0.0 if still else _compare_reference(reference, reference_time, ref_meta, ref_pgm)
+            image = reference if still else ref_pgm
+            # setpts=N gives [a] monotonic non-negative PTS after showinfo logs real pts_time, so framesync pairs every frame 1:1 with [b].
+            graph = (f"[0:v:0]scale={width}:{height},format=gray,showinfo,setpts=N[a];"
+                     f"[1:v:0]trim=end_frame=1,scale={width}:{height},format=gray,setpts=0[b];"
+                     "[a][b]ssim=stats_file=-:eof_action=repeat")
+            done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}", "-t", f"{stop - begin:.6f}",
+                         "-i", str(path), "-i", str(image), "-filter_complex", graph, "-f", "null", "-"], 300)
+        finally:
+            if ref_pgm is not None:
+                ref_pgm.unlink(missing_ok=True)
+        shown = [(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
+        stdout_lines = [line for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+        parsed = [SSIM_FRAME.search(line) for line in stdout_lines]
+        scored = [(int(match.group(1)), float(match.group(2))) for match in parsed if match is not None]
+        if not shown and not stdout_lines:
             raise ToolError("No frame was compared; check the times")
+        if (len(shown) != len(scored) or len(scored) != len(stdout_lines)
+                or [index for index, _ in shown] != list(range(len(shown)))
+                or [index for index, _ in scored] != list(range(1, len(scored) + 1))):
+            raise ToolError(f"Frame timing mismatch while comparing: showinfo reported {len(shown)} frame(s) and ssim scored {len(scored)}")
+        frames = [{"time": round(begin + pts, 3) + 0.0, "ssim": round(score, 4)} for (_, pts), (_, score) in zip(shown, scored)]
         best = max(range(len(frames)), key=lambda k: frames[k]["ssim"])
         # Margin over the best frame at least two frames away: a near-tie means the match does not single out one frame.
         others = [frame["ssim"] for k, frame in enumerate(frames) if abs(k - best) >= 2]
         margin = round(frames[best]["ssim"] - max(others), 4) if others else None
         return {"kind": "compare", "path": str(path), "reference": str(reference), "reference_time": reference_time,
+                "reference_observed_time": ref_observed,
                 "time": time, "best_time": frames[best]["time"], "best_ssim": frames[best]["ssim"],
                 "offset": round(frames[best]["time"] - time, 3), "margin": margin, "weak": margin is None or margin < 0.03,
                 "frames": frames,
-                "notes": "offset = best_time - time. weak is true when another frame two or more frames away scores within 0.03 "
+                "notes": "offset = best_time - time. reference_observed_time is the decoded reference frame time. "
+                         "weak is true when another frame two or more frames away scores within 0.03 "
                          "(static or repetitive shots): the match is then weak evidence."}
     signature = [str(reference), Path(reference).stat().st_size, Path(reference).stat().st_mtime_ns]
-    return _cached(cache, _key(path, "compare", time=time, reference=signature, reference_time=reference_time, search=search), build)
+    return _cached(cache, _key(path, "compare", time=time, reference=signature, reference_time=reference_time, search=search, shape=2), build)
 
 
 # [Parsed_blackdetect_N @ ..] [info] black_start:.. : N is the detector's place in the chain.

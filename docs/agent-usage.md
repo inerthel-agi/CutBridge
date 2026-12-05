@@ -414,12 +414,13 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   `double` close to `chosen` suggests the double tempo. `snap` puts times on the
   nearest beat (`offset` = time - beat). Needs at least 10 s.
 - `cutbridge_compare {path,time,reference,reference_time,search?=0.5}`: which
-  frame of `path` within `search` s of `time` matches the frame of `reference`
-  at `reference_time` (SSIM at 480x270 in luma, every frame): `best_time`,
-  `offset` (best_time - time), `best_ssim` and `margin` over the best frame two
-  or more frames away. `weak` is true under 0.03: static or repetitive shots do
-  not prove a match. Use it to check that a render shows the planned source
-  moment, or to measure a slow-motion offset.
+  frame of `path` within `search` s of `time` matches the decoded frame of
+  `reference` closest to `reference_time` (SSIM at 480x270 in luma, every
+  frame): `best_time`, `reference_observed_time`, `offset` (best_time - time),
+  `best_ssim` and `margin` over the best frame two or more frames away. `weak`
+  is true under 0.03: static or repetitive shots do not prove a match. Use it to
+  check that a render shows the planned source moment, or to measure a
+  slow-motion offset.
 - `cutbridge_transcribe {path,model,language?=auto,start?,end?,max_len?=42,use_gpu?=true}`:
   speech to cues `{start, end, text}` in file seconds, with FFmpeg's `whisper`
   filter (whisper.cpp) and a ggml model file (`ggml-base.bin`, `ggml-small.bin`...)
