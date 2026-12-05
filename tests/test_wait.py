@@ -219,6 +219,23 @@ class WaitTests(unittest.TestCase):
         self.assertLess(clock.now, 2)
         self.assertEqual(len(list((self.home / "requests").glob("*.json"))), 1)
 
+    def test_offline_stale_busy_heartbeat_fails_immediately_without_waiting(self):
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR,
+                   "updated_utc": timestamp(utc_now() - timedelta(minutes=10)), "busy": True,
+                   "action": "vegas_operation", "process_id": 1})
+        clock = self.clock()
+        with patch.object(Bridge, "_connector_holds_lock", return_value=False), \
+                self.assertRaisesRegex(ToolError, "disconnected.*Nothing was queued"):
+            self.bridge.submit("get_project", {}, 20)
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+        # Even if status() reports online=False alongside busy=True, submit() must not busy-wait.
+        stale_busy = {"online": False, "busy": True, "state": "disconnected", "detail": "offline"}
+        clock2 = self.clock(statuses=[stale_busy, stale_busy])
+        with self.assertRaisesRegex(ToolError, "disconnected.*Nothing was queued"):
+            self.bridge.submit("get_project", {}, 20)
+        self.assertEqual(clock2.sleeps, [])
+
     def test_the_server_waits_by_its_setting(self):
         def call(wait_default):
             server = MCPServer(self.bridge, wait_default=wait_default)

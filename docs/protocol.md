@@ -114,13 +114,13 @@ the receipt with `wait_error`, never an error without the `job_id`.
 `cutbridge_fx_bake` is waited for the same way (a clip takes seconds);
 `cutbridge_interpolate` and `cutbridge_download_asset` are not.
 
-The same budget first covers VEGAS's own work: while the heartbeat says `busy`
-and no CutBridge job is active (building peaks after a large import, VEGAS's
+The same budget first covers VEGAS's own work: while the connector is online and
+the heartbeat says `busy` and no CutBridge job is active (building peaks after a large import, VEGAS's
 render dialog, or an older connector that publishes idle just after its terminal
 reply), the server waits before writing any request, outside the submit locks,
 then submits once. There is one deadline, counted from the call: nothing is
 waited for under the submit locks, and no request is written after it (status
-reads and lock acquisition count against it). A CutBridge job still active is
+reads and lock acquisition count against it). An offline or stale connector and a CutBridge job still active are
 never waited for here. If VEGAS is still busy when the budget runs out, or
 becomes free only then, the call is refused with nothing queued; the job wait
 gets what is left of the budget. Scripts and `--call` (no budget) submit at once
@@ -146,9 +146,10 @@ preference (**GPU**). The heartbeat publishes them as `export_mode`
 The FRAME RATE bar holds a third setting of the same kind: **Off** (the default),
 2x, 3x, 4x or 6x. It tells agents whether to run `cutbridge_interpolate` on a
 finished render and by how much. The heartbeat publishes it as `interpolation`
-(`off`, or the multiplier as a number) and `cutbridge_status` copies it. It
+(`off`, or the multiplier as a number) and `cutbridge_status` copies it while online. It
 changes nothing in VEGAS by itself: the interpolation is a Python job that reads
-the setting when `cutbridge_interpolate` is called without `factor`.
+the live setting when `cutbridge_interpolate` is called without `factor` (and
+refuses when the connector is offline or its heartbeat is stale).
 
 With Auto export off, a claimed `render` is validated and described first
 (`RenderSummary`: the same renderer, template, path and region checks as the
@@ -226,7 +227,12 @@ can fail transiently while a reader is open.
 | `disconnected` | No connector. |
 
 The lock is probed only for a stale heartbeat. An existing running response
-remains authoritative.
+remains authoritative. Live heartbeat fields (`connector`, `busy`, `project_token`,
+`render_percent`, `interrupted_jobs`, `export_mode`, `encoder_preference`,
+`interpolation`, `close_media_on_focus_loss`, `media_warning` and
+`version_mismatch`) are reported only when the heartbeat is fresh (`online: true`);
+when it is stale, `connector` is `null`, `busy` is `false`, those fields are omitted
+and `heartbeat_age_seconds` reports its age.
 
 `cutbridge_status` also reports `server`: its `version`, the connector version
 it expects, `root` (the project folder) and `restart_needed` when the package

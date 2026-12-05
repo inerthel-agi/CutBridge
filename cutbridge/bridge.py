@@ -401,26 +401,25 @@ class Bridge:
                                 "Do not resubmit; check VEGAS and the connector.")
             return result
         result["heartbeat_age_seconds"] = round(age, 3)
-        result["connector"] = heartbeat
-        if isinstance(heartbeat, dict) and heartbeat.get("version") != EXPECTED_CONNECTOR:
-            result["version_mismatch"] = self._version_note(heartbeat.get("version"))
-        result["busy"] = heartbeat.get("busy") is True
         result["online"] = heartbeat.get("connector") == "VEGAS" and -2 <= age <= 10
-        for key in ("project_token", "render_percent", "interrupted_jobs", "export_mode", "encoder_preference", "interpolation", "close_media_on_focus_loss"):
-            if heartbeat.get(key) is not None:
-                result[key] = heartbeat[key]
-        waiting = heartbeat.get("state") == "awaiting_approval"
-        if heartbeat.get("close_media_on_focus_loss") is True:
-            result["media_warning"] = ("VEGAS closes media files when it is not the active application, so edits can fail with "
-                                       "\"VEGAS cannot read media\". Ask the user to turn on Keep media open in the CutBridge panel (it stays on across restarts).")
-        rendering = heartbeat.get("state") == "rendering" or (active or {}).get("action") == "render"
-        if result["online"] and waiting:
-            result["state"] = "awaiting_approval"
-            result["approval"] = heartbeat.get("approval")
-            result["detail"] = ("A render waits for the user to press Export or Refuse in the CutBridge panel (Auto export is off). "
-                                "Nothing is rendered yet; tell the user and keep polling the job slowly.")
-            return result
+        rendering = (heartbeat.get("connector") == "VEGAS" and heartbeat.get("state") == "rendering") or (active or {}).get("action") == "render"
         if result["online"]:
+            result["connector"] = heartbeat
+            if heartbeat.get("version") != EXPECTED_CONNECTOR:
+                result["version_mismatch"] = self._version_note(heartbeat.get("version"))
+            result["busy"] = heartbeat.get("busy") is True
+            for key in ("project_token", "render_percent", "interrupted_jobs", "export_mode", "encoder_preference", "interpolation", "close_media_on_focus_loss"):
+                if heartbeat.get(key) is not None:
+                    result[key] = heartbeat[key]
+            if heartbeat.get("close_media_on_focus_loss") is True:
+                result["media_warning"] = ("VEGAS closes media files when it is not the active application, so edits can fail with "
+                                           "\"VEGAS cannot read media\". Ask the user to turn on Keep media open in the CutBridge panel (it stays on across restarts).")
+            if heartbeat.get("state") == "awaiting_approval":
+                result["state"] = "awaiting_approval"
+                result["approval"] = heartbeat.get("approval")
+                result["detail"] = ("A render waits for the user to press Export or Refuse in the CutBridge panel (Auto export is off). "
+                                    "Nothing is rendered yet; tell the user and keep polling the job slowly.")
+                return result
             result["state"] = "rendering" if rendering else "busy" if result["busy"] or active else "ready"
             if not active and heartbeat.get("action") in ("vegas_ui", "vegas_operation"):
                 result["detail"] = "VEGAS is busy with its own render or operation; queued requests wait."
@@ -516,7 +515,7 @@ class Bridge:
         deadline = time.monotonic() + busy_wait
         while time.monotonic() < deadline:
             status = self.status()
-            if not status["busy"] or "active_job" in status:   # a CutBridge job is never waited for here
+            if not status["online"] or not status["busy"] or "active_job" in status:   # a CutBridge job is never waited for here
                 break
             time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
         with self._submit_lock, queue_lock(self.home):
@@ -705,7 +704,10 @@ class Bridge:
 
     def interpolation_choice(self):
         """The frame-rate multiplier the user chose in the CutBridge panel: 2, 3, 4 or 6; "off"; None when the panel cannot be read."""
-        value = self.status().get("interpolation")
+        status = self.status()
+        if not status.get("online"):
+            return None
+        value = status.get("interpolation")
         return value if value in (2, 3, 4, 6, "off") else None
 
     def interpolate(self, arguments):

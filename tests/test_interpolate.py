@@ -4,6 +4,7 @@ The stand-in follows RIFE's contract: `-i in -o out -m model -n N` writes N imag
 others are "generated"; here every generated frame is a flat white image, so a test can tell generated frames from real ones.
 """
 import hashlib
+from datetime import timedelta
 from fractions import Fraction
 import os
 from pathlib import Path
@@ -262,14 +263,18 @@ class InterpolationTests(unittest.TestCase):
         self.assertEqual(existing.read_bytes(), b"keep")
 
     def test_the_panel_choice_decides_when_factor_is_omitted(self):
-        def online(choice):
-            write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": "0.0.0", "updated_utc": timestamp(utc_now()), "busy": False,
-                                                      "process_id": 1, **({} if choice is None else {"interpolation": choice})})
+        def online(choice, age=0):
+            write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": "0.0.0",
+                       "updated_utc": timestamp(utc_now() - timedelta(seconds=age)), "busy": False,
+                       "process_id": 1, **({} if choice is None else {"interpolation": choice})})
         output = self.base / "panel.mp4"
         online("off")
         with self.assertRaisesRegex(ToolError, "Off in the CutBridge panel"):
             self.bridge.call("cutbridge_interpolate", {"path": str(self.source), "output": str(output)})
         online(None)
+        with self.assertRaisesRegex(ToolError, "cannot be read"):
+            self.bridge.call("cutbridge_interpolate", {"path": str(self.source), "output": str(output)})
+        online(4, age=600)                                  # stale heartbeat from a closed VEGAS must not launch a job
         with self.assertRaisesRegex(ToolError, "cannot be read"):
             self.bridge.call("cutbridge_interpolate", {"path": str(self.source), "output": str(output)})
         online(2)

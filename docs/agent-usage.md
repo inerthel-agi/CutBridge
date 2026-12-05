@@ -338,7 +338,7 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   written. A background job: poll `cutbridge_job_status` slowly (`progress` while it
   runs; about a second per source second at 2x, 3.4 s at 4x on an RTX 5070 Ti).
   Leave `factor` out to use the user's FRAME RATE choice from the panel
-  (`cutbridge_status interpolation`: `off`, 2, 3, 4 or 6; Off refuses). Run it on a
+  (`cutbridge_status interpolation`: `off`, 2, 3, 4 or 6; Off or an offline/stale panel refuses). Run it on a
   finished and checked render, after `cutbridge_master_audio`, never on the project.
   It needs RIFE (see Setup below) and refuses before any work when it is missing,
   when disk space is short or when the frame rate is variable. The report names the

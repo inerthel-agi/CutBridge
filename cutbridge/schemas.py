@@ -113,7 +113,7 @@ TOOLS = [
     tool("cutbridge_report_session", "Declare this session's model or client label for the VEGAS window. Only report an identity you actually know; clear with an empty string after an unknown model switch. Declarations are not verification.",
          obj({"model": {"type": "string", "maxLength": 160},
               "client_label": {"type": "string", "maxLength": 160}}, minProperties=1)),
-    tool("cutbridge_status", "Check the local VEGAS connector and bridge directory.", obj({})),
+    tool("cutbridge_status", "Check VEGAS connector (live fields only online).", obj({})),
     tool("cutbridge_job_status", "Poll a submitted job. Never automatically retry a failed edit.",
          # The cap keeps the single-threaded MCP session responsive (docs/protocol.md "Inline wait").
          obj({"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
@@ -171,8 +171,8 @@ TOOLS = [
                         "items": obj({"path": PATH, "time": TIME, "crop": CROP, "label": {"type": "string", "minLength": 1, "maxLength": 80}}, ("path", "time"))},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
               "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True}}, ("items",))),
-    tool("cutbridge_interpolate", "Write a copy at factor x the frame rate (RIFE on the GPU; audio copied, source never written). factor 2, 3, 4 or 6; omit it for the "
-         "panel choice (Off refuses). Background job: poll cutbridge_job_status. Needs RIFE (user-installed). Generated frames can smear fast motion, text "
+    tool("cutbridge_interpolate", "Write a copy at factor x the frame rate (RIFE on the GPU; audio copied, source never written). factor 2, 3, 4 or 6; omit for live "
+         "panel choice (Off/offline refuses). Background job: poll cutbridge_job_status. Needs RIFE (user-installed). Generated frames can smear fast motion, text "
          "and HUD; most players cap at 60 fps; codec h264 opens on more devices (auto prefers HEVC).",
          obj({"path": PATH, "output": PATH, "factor": {"type": "integer", "minimum": 2, "maximum": 6, "description": "2, 3, 4 or 6"},
               "overwrite": {**BOOL, "default": False}, "codec": {"type": "string", "enum": ["auto", "h264", "hevc"], "default": "auto"}},

@@ -485,6 +485,52 @@ class ServerTests(unittest.TestCase):
         write_json(self.home / "heartbeat.json", {**beat, "close_media_on_focus_loss": False})
         self.assertNotIn("media_warning", self.bridge.status())
 
+    def test_stale_heartbeat_does_not_copy_live_connector_fields(self):
+        stale = {"connector": "VEGAS", "version": "0.1.0",
+                 "updated_utc": timestamp(utc_now() - timedelta(days=16)),
+                 "busy": True, "state": "ready", "project_token": "a" * 32, "render_percent": 42,
+                 "interrupted_jobs": ["b" * 32], "export_mode": "auto", "encoder_preference": "cpu",
+                 "interpolation": 4, "close_media_on_focus_loss": True,
+                 "approval": {"file_name": "clip.mp4"}}
+        live_keys = ("project_token", "render_percent", "interrupted_jobs", "export_mode",
+                     "encoder_preference", "interpolation", "close_media_on_focus_loss",
+                     "media_warning", "version_mismatch", "approval")
+        write_json(self.home / "heartbeat.json", stale)
+        with patch.object(Bridge, "_connector_holds_lock", return_value=False):
+            status = self.bridge.status()
+        self.assertEqual((status["online"], status["busy"], status["state"]), (False, False, "disconnected"))
+        self.assertIsNone(status["connector"])
+        self.assertGreater(status["heartbeat_age_seconds"], 1_000_000)
+        for key in live_keys:
+            self.assertNotIn(key, status)
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True):
+            uncertain = self.bridge.status()
+        self.assertEqual((uncertain["online"], uncertain["busy"], uncertain["state"]), (False, False, "uncertain"))
+        self.assertIsNone(uncertain["connector"])
+        for key in live_keys:
+            self.assertNotIn(key, uncertain)
+        write_json(self.home / "heartbeat.json", {**stale, "state": "rendering"})
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True):
+            rendering = self.bridge.status()
+        self.assertEqual((rendering["online"], rendering["busy"], rendering["state"]), (False, False, "rendering"))
+        self.assertIsNone(rendering["connector"])
+        self.assertIn("not evidence of failure", rendering["detail"])
+        for key in live_keys:
+            self.assertNotIn(key, rendering)
+
+    def test_interpolation_choice_ignores_stale_heartbeat(self):
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR,
+                   "updated_utc": timestamp(utc_now() - timedelta(minutes=10)), "busy": False, "interpolation": 4})
+        self.assertIsNone(self.bridge.interpolation_choice())
+        with patch.object(Bridge, "status", return_value={"online": False, "interpolation": 4}):
+            self.assertIsNone(self.bridge.interpolation_choice())
+        source = Path(self.temp.name) / "clip.mp4"
+        source.write_bytes(b"x")
+        output = Path(self.temp.name) / "out.mp4"
+        with self.assertRaisesRegex(ToolError, "cannot be read"):
+            self.bridge.call("cutbridge_interpolate", {"path": str(source), "output": str(output)})
+        self.assertFalse(output.exists())
+
     def test_cancel_render_only_for_a_running_render(self):
         import cutbridge.bridge as module
         write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": module.EXPECTED_CONNECTOR,
