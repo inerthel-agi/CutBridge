@@ -143,6 +143,7 @@ namespace CutBridge.VegasConnector
         private readonly Label emptyAgents = new Label();
         private LinkLabel folderLink;
         private Label footPath;
+        private string shownMismatch;
         private bool animate = AnimationsEnabled();
         private bool? glassState;
         private bool keyReported;
@@ -210,7 +211,7 @@ namespace CutBridge.VegasConnector
             approval.Refuse.Pressed += delegate { Guard("refuse render", delegate { if (bridge != null) bridge.Decide(false); }); };
             FormClosing += delegate(object sender, FormClosingEventArgs args)
             {
-                try { if (bridge != null && bridge.IsBusy) { args.Cancel = true; Log(bridge.AwaitingRender != null ? "Export or refuse the waiting render before closing." : "Wait for the current command to finish before closing."); } }
+                try { if (bridge != null && !OutputRules.CanClosePanel(bridge.IsBusy, bridge.AwaitingRender != null)) { args.Cancel = true; Log("Wait for the current command to finish before closing."); } }
                 catch (Exception error) { Report("closing", error); }
             };
             FormClosed += delegate { Guard("close", OnClosed); };
@@ -415,7 +416,7 @@ namespace CutBridge.VegasConnector
             internal event EventHandler Transport;
             private bool hover;
             internal HeroPanel() : base(true) { AccessibleRole = AccessibleRole.PushButton; AccessibleName = "Start CutBridge"; }
-            internal bool CanTransport { get { return !(State.Running && State.Busy); } }
+            internal bool CanTransport { get { return OutputRules.CanStopConnector(State.Running, State.Busy, State.Awaiting); } }
             protected override void OnKeyDown(KeyEventArgs e)
             {
                 if ((e.KeyCode == Keys.Space || e.KeyCode == Keys.Return) && CanTransport && Transport != null) { e.Handled = true; Transport(this, EventArgs.Empty); }
@@ -428,14 +429,14 @@ namespace CutBridge.VegasConnector
 
             protected override void OnMouseMove(MouseEventArgs e)
             {
-                bool over = Button.Contains(e.Location) && !(State.Running && State.Busy);
+                bool over = Button.Contains(e.Location) && CanTransport;
                 if (over != hover) { hover = over; Cursor = over ? Cursors.Hand : Cursors.Default; Invalidate(); }
                 base.OnMouseMove(e);
             }
             protected override void OnMouseLeave(EventArgs e) { hover = false; Cursor = Cursors.Default; Invalidate(); base.OnMouseLeave(e); }
             protected override void OnMouseClick(MouseEventArgs e)
             {
-                if (e.Button == MouseButtons.Left && Button.Contains(e.Location) && !(State.Running && State.Busy) && Transport != null) { Focus(); Transport(this, EventArgs.Empty); }
+                if (e.Button == MouseButtons.Left && Button.Contains(e.Location) && CanTransport && Transport != null) { Focus(); Transport(this, EventArgs.Empty); }
                 base.OnMouseClick(e);
             }
 
@@ -502,8 +503,8 @@ namespace CutBridge.VegasConnector
                     int fill = (int)Math.Round(bar.Width * Math.Min(100, s.Percent) / 100.0);
                     if (fill > S(4)) using (GraphicsPath path = Round(new Rectangle(bar.X, bar.Y, fill, bar.Height), S(2))) using (SolidBrush brush = new SolidBrush(Blue)) g.FillPath(brush, path);
                 }
-                // Transport button: play to connect, stop to disconnect, a spinning arc while a job runs.
-                bool disabled = busy;
+                // Transport button: play to connect, stop to disconnect, a spinning arc while a command executes.
+                bool disabled = !CanTransport;
                 using (SolidBrush well = new SolidBrush(hover ? Ink : Well)) g.FillEllipse(well, b);
                 using (Pen pen = new Pen(disabled ? Hair : s.Running ? Green : Ink, S(2)))
                     g.DrawEllipse(pen, b.X + S(1), b.Y + S(1), b.Width - S(2), b.Height - S(2));
@@ -513,7 +514,7 @@ namespace CutBridge.VegasConnector
                     if (!s.Running) g.FillPolygon(icon, new PointF[] { new PointF(b.X + S(26), b.Y + S(20)), new PointF(b.X + S(26), b.Y + S(44)), new PointF(b.X + S(46), b.Y + S(32)) });
                     else using (GraphicsPath stop = Round(new RectangleF(b.X + S(22), b.Y + S(22), S(20), S(20)), S(4))) g.FillPath(icon, stop);
                 }
-                Draw(g, Track(!s.Running ? "Start" : s.Awaiting ? "Waiting" : disabled ? "Working" : "Stop"), FCaps, Muted, new Rectangle(b.X - S(16), b.Bottom + S(9), b.Width + S(32), S(16)), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Draw(g, Track(!s.Running ? "Start" : disabled ? "Working" : "Stop"), FCaps, Muted, new Rectangle(b.X - S(16), b.Bottom + S(9), b.Width + S(32), S(16)), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
 
@@ -1025,7 +1026,7 @@ namespace CutBridge.VegasConnector
             if (layoutRef != null) layoutRef.BackColor = Bg;
             emptyAgents.ForeColor = Muted; emptyAgents.BackColor = Card;
             activity.BackColor = Card; activity.ForeColor = Ink;
-            if (footPath != null) footPath.ForeColor = Muted;
+            if (footPath != null) footPath.ForeColor = shownMismatch != null ? Orange : Muted;
             if (folderLink != null) { folderLink.LinkColor = BlueText; folderLink.ActiveLinkColor = Ink; folderLink.VisitedLinkColor = BlueText; folderLink.DisabledLinkColor = Faint; }
             agentBar.RightColor = openSessions > 0 ? Green : Muted;
         }
@@ -1283,7 +1284,7 @@ namespace CutBridge.VegasConnector
 
         private void StopBridge()
         {
-            if (bridge != null && bridge.IsBusy) return;
+            if (bridge != null && !OutputRules.CanStopConnector(bridge.IsRunning, bridge.IsBusy, bridge.AwaitingRender != null)) return;
             if (bridge != null) bridge.Stop();
             RefreshStatus();
         }
@@ -1293,12 +1294,34 @@ namespace CutBridge.VegasConnector
             RefreshProject();
             UiState state = BuildState();
             hero.State = state; track.State = state;
-            hero.AccessibleName = state.Running ? (state.Busy ? "CutBridge is working" : "Stop CutBridge") : "Start CutBridge";
+            hero.AccessibleName = state.Running ? (!OutputRules.CanStopConnector(state.Running, state.Busy, state.Awaiting) ? "CutBridge is working" : "Stop CutBridge") : "Start CutBridge";
             // Reduced motion: no animation timer; the clock still advances with this 350 ms refresh.
             if (!preview) { if (state.Busy && animate && !motion.Enabled) motion.Start(); else if ((!state.Busy || !animate) && motion.Enabled) motion.Stop(); }
             hero.Invalidate(); track.Invalidate();
             ShowApproval(preview ? PreviewApproval() : bridge == null ? null : bridge.AwaitingRender);
             RefreshMediaWarning();
+            RefreshHomeMismatch();
+        }
+
+        // Surfaces Bridge.HomeMismatch in the panel footer whenever CutBridge.home diverges from the watched mailbox.
+        private void RefreshHomeMismatch()
+        {
+            if (footPath == null) return;
+            string mismatch = preview || bridge == null ? null : bridge.HomeMismatch;
+            if (String.Equals(mismatch, shownMismatch, StringComparison.Ordinal)) return;
+            shownMismatch = mismatch;
+            if (mismatch != null)
+            {
+                footPath.Text = "Folder mismatch: " + mismatch;
+                footPath.ForeColor = Orange;
+                hints.SetToolTip(footPath, mismatch);
+            }
+            else
+            {
+                footPath.Text = home.Length > 0 ? home : "(shared folder not configured)";
+                footPath.ForeColor = Muted;
+                hints.SetToolTip(footPath, "Shared folder between the agent and VEGAS: " + home);
+            }
         }
 
         // The Keep media open toggle shows the saved choice, and turns orange while VEGAS closes media on focus loss (read by the

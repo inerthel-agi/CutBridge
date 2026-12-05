@@ -219,40 +219,267 @@ namespace CutBridge.VegasConnector
                 + (audioTracks.Count == 0 ? "this project has no audio track." : "the audio tracks are " + String.Join(", ", audioTracks.ConvertAll(i => i.ToString(CultureInfo.InvariantCulture)).ToArray()) + ".");
         }
 
-        // A render can report Complete and still leave an unreadable mp4/mov: measured 2026-10-23, the "Default Template" of AVC (H.264) wrote a file
-        // without its moov atom (ffprobe: "moov atom not found") after 2 s. Returns what is wrong with the container, or null when it is
-        // fine, is not an mp4/mov, or cannot be read (the other checks then decide).
-        internal static string Mp4Problem(string file, string extension)
+        // A render can report Complete and still leave an unreadable file: measured 2026-10-23, the "Default Template" of AVC (H.264) wrote an mp4
+        // without its moov atom (ffprobe: "moov atom not found") after 2 s. Checks ISO BMFF (.mp4/.m4v/.mov), RIFF AVI (.avi), Matroska/WebM
+        // (.mkv/.webm) and MXF (.mxf). Retries briefly when a scanner holds the file; returns what is wrong, or null when valid, unchecked
+        // or still held: a lock is not a broken file, and the caller deletes what this refuses.
+        internal static string Mp4Problem(string file, string extension) { return ContainerProblem(file, extension); }
+
+        internal static string ContainerProblem(string file, string extension, int attempts = 40)
         {
             string ext = (extension ?? "").ToLowerInvariant();
-            if (ext != ".mp4" && ext != ".m4v" && ext != ".mov") return null;
-            try
+            bool mp4 = ext == ".mp4" || ext == ".m4v" || ext == ".mov";
+            bool avi = ext == ".avi";
+            bool mkv = ext == ".mkv" || ext == ".webm";
+            bool mxf = ext == ".mxf";
+            if (!mp4 && !avi && !mkv && !mxf) return null;
+            int tries = Math.Max(1, attempts);
+            for (int attempt = 0; attempt < tries; attempt++)
             {
-                using (FileStream stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                try
                 {
-                    long length = stream.Length, position = 0;
-                    byte[] head = new byte[16];
-                    while (position + 8 <= length)
+                    using (FileStream stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                     {
-                        stream.Position = position;
-                        if (stream.Read(head, 0, 8) < 8) break;
-                        long size = ((long)head[0] << 24) | ((long)head[1] << 16) | ((long)head[2] << 8) | head[3];
-                        string type = Encoding.ASCII.GetString(head, 4, 4);
-                        if (size == 1)
-                        {
-                            if (stream.Read(head, 8, 8) < 8) break;
-                            size = 0;
-                            for (int i = 8; i < 16; i++) size = (size << 8) | head[i];
-                        }
-                        else if (size == 0) size = length - position;
-                        if (size < 8) return "an atom of " + size + " bytes at offset " + position;
-                        if (type == "moov") return null;
-                        position += size;
+                        if (mp4) return CheckMp4(stream);
+                        if (avi) return CheckAvi(stream);
+                        if (mkv) return CheckMatroska(stream);
+                        return CheckMxf(stream);
                     }
-                    return "no 'moov' atom (the file cannot be opened)";
                 }
+                catch (FileNotFoundException error) { return "file could not be read (" + error.Message + ")"; }
+                catch (DirectoryNotFoundException error) { return "file could not be read (" + error.Message + ")"; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                if (attempt + 1 < tries) System.Threading.Thread.Sleep(25);
             }
-            catch (IOException) { return null; }
+            return null;
+        }
+
+        private static bool ReadExact(Stream stream, byte[] buffer, int offset, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int read = stream.Read(buffer, offset + total, count - total);
+                if (read <= 0) return false;
+                total += read;
+            }
+            return true;
+        }
+
+        private static long ReadLe32(byte[] buffer, int offset)
+        {
+            return (long)buffer[offset] | ((long)buffer[offset + 1] << 8) | ((long)buffer[offset + 2] << 16) | ((long)buffer[offset + 3] << 24);
+        }
+
+        private static string CheckMp4(FileStream stream)
+        {
+            long length = stream.Length, position = 0;
+            byte[] head = new byte[16];
+            bool hasMoov = false;
+            while (position + 8 <= length)
+            {
+                stream.Position = position;
+                if (!ReadExact(stream, head, 0, 8)) break;
+                long size = ((long)head[0] << 24) | ((long)head[1] << 16) | ((long)head[2] << 8) | head[3];
+                string type = Encoding.ASCII.GetString(head, 4, 4);
+                long minSize = 8;
+                if (size == 1)
+                {
+                    if (!ReadExact(stream, head, 8, 8)) return "a truncated 64-bit '" + type + "' atom at offset " + position;
+                    ulong wide = 0;
+                    for (int i = 8; i < 16; i++) wide = (wide << 8) | head[i];
+                    if (wide < 16 || wide > (ulong)(length - position)) return "an atom of " + wide + " bytes at offset " + position;
+                    size = (long)wide;
+                    minSize = 16;
+                }
+                else if (size == 0) size = length - position;
+                if (size < minSize) return "an atom of " + size + " bytes at offset " + position;
+                if (size > length - position) return "a truncated '" + type + "' atom at offset " + position;
+                if (type == "moov") hasMoov = true;
+                position += size;
+            }
+            return hasMoov ? null : "no 'moov' atom (the file cannot be opened)";
+        }
+
+        private static string CheckAvi(FileStream stream)
+        {
+            long length = stream.Length;
+            if (length < 12) return "too short for an AVI header";
+            byte[] head = new byte[12];
+            if (!ReadExact(stream, head, 0, 12)) return "too short for an AVI header";
+            if (Encoding.ASCII.GetString(head, 0, 4) != "RIFF" || Encoding.ASCII.GetString(head, 8, 4) != "AVI ")
+                return "missing RIFF/AVI header (the file cannot be opened)";
+            long riffSize = ReadLe32(head, 4);
+            if (riffSize < 4) return "invalid AVI RIFF size (" + riffSize + " bytes)";
+            long riffEnd = 8L + riffSize;
+            if (riffEnd > length) return "truncated AVI RIFF container (declared " + riffEnd + " bytes, file has " + length + ")";
+            long position = 12;
+            bool hasHdrl = false, hasMovi = false;
+            byte[] chunk = new byte[8], listType = new byte[4];
+            while (position + 8 <= riffEnd)
+            {
+                stream.Position = position;
+                if (!ReadExact(stream, chunk, 0, 8)) return "truncated AVI chunk header at offset " + position;
+                string fourCC = Encoding.ASCII.GetString(chunk, 0, 4);
+                long chunkSize = ReadLe32(chunk, 4);
+                if (chunkSize > riffEnd - (position + 8)) return "truncated '" + fourCC + "' chunk in AVI at offset " + position;
+                if (fourCC == "LIST")
+                {
+                    if (chunkSize < 4 || !ReadExact(stream, listType, 0, 4)) return "malformed LIST chunk in AVI at offset " + position;
+                    string kind = Encoding.ASCII.GetString(listType, 0, 4);
+                    if (kind == "hdrl") hasHdrl = true;
+                    else if (kind == "movi") hasMovi = true;
+                }
+                position += 8L + chunkSize + (chunkSize & 1L);
+            }
+            if (!hasHdrl) return "no 'hdrl' header list in AVI (the file cannot be opened)";
+            if (!hasMovi) return "no 'movi' data list in AVI (the file cannot be opened)";
+            return null;
+        }
+
+        private static bool ReadEbmlVint(Stream stream, bool maskMarker, out ulong value, out bool unknown)
+        {
+            value = 0; unknown = false;
+            int first = stream.ReadByte();
+            if (first <= 0) return false;
+            int zeros = 0;
+            while (zeros < 8 && (first & (0x80 >> zeros)) == 0) zeros++;
+            if (zeros >= 8) return false;
+            int count = zeros + 1;
+            value = maskMarker ? (ulong)(first & ((1 << (7 - zeros)) - 1)) : (ulong)first;
+            for (int i = 0; i < zeros; i++)
+            {
+                int next = stream.ReadByte();
+                if (next < 0) return false;
+                value = (value << 8) | (uint)next;
+            }
+            if (maskMarker)
+            {
+                ulong allOnes = count == 8 ? 0x00FFFFFFFFFFFFFFUL : ((1UL << (7 * count)) - 1UL);
+                unknown = value == allOnes;
+            }
+            return true;
+        }
+
+        private static string CheckMatroska(FileStream stream)
+        {
+            long length = stream.Length;
+            if (length < 12) return "too short for a Matroska/WebM header";
+            byte[] magic = new byte[4];
+            if (!ReadExact(stream, magic, 0, 4) || magic[0] != 0x1A || magic[1] != 0x45 || magic[2] != 0xDF || magic[3] != 0xA3)
+                return "missing EBML header (not a valid Matroska/WebM file)";
+            ulong headerSize; bool headerUnknown;
+            if (!ReadEbmlVint(stream, true, out headerSize, out headerUnknown) || headerUnknown || headerSize > (ulong)(length - stream.Position))
+                return "malformed or truncated EBML header";
+            stream.Position += (long)headerSize;
+            for (int i = 0; i < 16 && stream.Position < length; i++)
+            {
+                ulong id, size; bool idUnknown, sizeUnknown;
+                if (!ReadEbmlVint(stream, false, out id, out idUnknown)) return "malformed Matroska element at offset " + stream.Position;
+                if (!ReadEbmlVint(stream, true, out size, out sizeUnknown)) return "malformed Matroska element size at offset " + stream.Position;
+                if (id == 0x18538067UL)
+                {
+                    long remaining = length - stream.Position;
+                    if (remaining <= 0) return "empty Matroska Segment";
+                    if (!sizeUnknown && (size == 0 || size > (ulong)remaining))
+                        return "truncated Matroska Segment (declared " + size + " bytes, " + remaining + " available)";
+                    ulong childId, childSize; bool childIdUnknown, childSizeUnknown;
+                    if (!ReadEbmlVint(stream, false, out childId, out childIdUnknown) || !ReadEbmlVint(stream, true, out childSize, out childSizeUnknown))
+                        return "malformed element inside Matroska Segment";
+                    if (!childSizeUnknown && childSize > (ulong)(length - stream.Position))
+                        return "truncated element inside Matroska Segment";
+                    return null;
+                }
+                if (id == 0xECUL)
+                {
+                    if (sizeUnknown || size > (ulong)(length - stream.Position)) return "malformed Void element before Matroska Segment";
+                    stream.Position += (long)size;
+                    continue;
+                }
+                return "unexpected top-level element before Matroska Segment";
+            }
+            return "no Matroska Segment element (the file cannot be opened)";
+        }
+
+        private static readonly byte[] MxfHeaderPartitionPrefix =
+            { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02 };
+        private static readonly byte[] MxfFooterPartitionPrefix =
+            { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x04 };
+
+        private static ulong ReadBe64(byte[] buffer, int offset)
+        {
+            ulong value = 0;
+            for (int i = 0; i < 8; i++) value = (value << 8) | buffer[offset + i];
+            return value;
+        }
+
+        private static bool ReadBerLength(Stream stream, out ulong value)
+        {
+            value = 0;
+            int first = stream.ReadByte();
+            if (first < 0) return false;
+            if ((first & 0x80) == 0) { value = (ulong)first; return true; }
+            int count = first & 0x7F;
+            if (count == 0 || count > 8) return false;
+            for (int i = 0; i < count; i++)
+            {
+                int next = stream.ReadByte();
+                if (next < 0) return false;
+                value = (value << 8) | (uint)next;
+            }
+            return true;
+        }
+
+        private static bool MatchPrefix(byte[] buffer, int offset, byte[] prefix)
+        {
+            for (int i = 0; i < prefix.Length; i++) if (buffer[offset + i] != prefix[i]) return false;
+            return true;
+        }
+
+        private static string CheckMxf(FileStream stream)
+        {
+            long length = stream.Length;
+            if (length < 105) return "too short for an MXF Header Partition Pack";
+            int scanLimit = (int)Math.Min(length, 65536 + 16);
+            byte[] buffer = new byte[scanLimit];
+            if (!ReadExact(stream, buffer, 0, scanLimit)) return "could not read MXF header";
+            int found = -1;
+            for (int i = 0; i <= scanLimit - 16; i++)
+            {
+                if (buffer[i] != 0x06 || buffer[i + 1] != 0x0E) continue;
+                if (MatchPrefix(buffer, i, MxfHeaderPartitionPrefix) && buffer[i + 14] >= 0x01 && buffer[i + 14] <= 0x04 && buffer[i + 15] == 0x00)
+                { found = i; break; }
+            }
+            if (found < 0) return "no MXF Header Partition Pack (not a valid MXF container)";
+            stream.Position = found + 16;
+            ulong berLength;
+            if (!ReadBerLength(stream, out berLength)) return "invalid MXF Header Partition Pack length";
+            if (berLength < 88) return "MXF Header Partition Pack is too short (" + berLength + " bytes)";
+            long valueStart = stream.Position;
+            if (berLength > (ulong)(length - valueStart)) return "truncated MXF Header Partition Pack";
+            byte[] body = new byte[88];
+            if (!ReadExact(stream, body, 0, 88)) return "truncated MXF Header Partition Pack";
+            long afterPack = valueStart + (long)berLength;
+            ulong footerPartition = ReadBe64(body, 24);
+            ulong headerByteCount = ReadBe64(body, 32);
+            ulong indexByteCount = ReadBe64(body, 40);
+            if (headerByteCount > (ulong)(length - afterPack)) return "truncated MXF header metadata";
+            if (indexByteCount > (ulong)(length - afterPack)) return "truncated MXF index table";
+            if (footerPartition > 0)
+            {
+                if (footerPartition > (ulong)(length - found) || found + (long)footerPartition + 16 > length)
+                    return "truncated MXF (missing Footer Partition Pack)";
+                stream.Position = found + (long)footerPartition;
+                byte[] footerKey = new byte[16];
+                if (!ReadExact(stream, footerKey, 0, 16) || !MatchPrefix(footerKey, 0, MxfFooterPartitionPrefix)
+                    || footerKey[14] < 0x01 || footerKey[14] > 0x04 || footerKey[15] != 0x00)
+                    return "invalid MXF Footer Partition Pack";
+                ulong footerLength;
+                if (!ReadBerLength(stream, out footerLength) || footerLength < 88 || footerLength > (ulong)(length - stream.Position))
+                    return "truncated MXF Footer Partition Pack";
+            }
+            return null;
         }
 
         internal static string SourceRangeMessage(string stream, double offset, double duration, double rate, double sourceLength, string path)
@@ -664,6 +891,30 @@ namespace CutBridge.VegasConnector
             if (sourceFps > renderFps + 0.5) return 2;
             double relative = Math.Abs(sourceFps - renderFps) / renderFps;
             return relative >= 0.0005 && relative <= 0.002 ? 1 : 0;
+        }
+
+        // True when a snapshot should be retaken after UpdateUI: either a flat image (luma spread < 1),
+        // or a non-flat frame whose 32x18 grid matches a frame from the previous snapshot batch when either
+        // the timeline revision changed or the timestamp differs (same unchanged revision + same time is expected).
+        internal static bool ShouldRetakeSnapshot(double? lumaSpread, string gridHash,
+            IDictionary<string, double> previousBatch, string previousRevision, string currentRevision, double time)
+        {
+            if (lumaSpread != null && lumaSpread.Value < 1.0) return true;
+            if (String.IsNullOrEmpty(gridHash) || previousBatch == null || previousBatch.Count == 0) return false;
+            double previousTime;
+            if (!previousBatch.TryGetValue(gridHash, out previousTime)) return false;
+            return !String.Equals(previousRevision, currentRevision, StringComparison.Ordinal) || Math.Abs(previousTime - time) > 0.001;
+        }
+
+        // Stop and window close stay blocked only while an active VEGAS command runs, not while a render waits for approval.
+        internal static bool CanStopConnector(bool running, bool busy, bool awaitingApproval)
+        {
+            return !running || !busy || awaitingApproval;
+        }
+
+        internal static bool CanClosePanel(bool busy, bool awaitingApproval)
+        {
+            return !busy || awaitingApproval;
         }
     }
 

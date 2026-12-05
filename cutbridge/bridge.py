@@ -415,9 +415,12 @@ class Bridge:
             if heartbeat.get("version") != EXPECTED_CONNECTOR:
                 result["version_mismatch"] = self._version_note(heartbeat.get("version"))
             result["busy"] = heartbeat.get("busy") is True
-            for key in ("project_token", "render_percent", "interrupted_jobs", "export_mode", "encoder_preference", "interpolation", "close_media_on_focus_loss"):
+            for key in ("project_token", "render_percent", "interrupted_jobs", "export_mode", "encoder_preference", "interpolation", "close_media_on_focus_loss", "external_title"):
                 if heartbeat.get(key) is not None:
                     result[key] = heartbeat[key]
+            dialogs = self._normalize_dialogs(heartbeat.get("modal_dialogs"))
+            if dialogs:
+                result["modal_dialogs"] = dialogs
             if heartbeat.get("close_media_on_focus_loss") is True:
                 result["media_warning"] = ("VEGAS closes media files when it is not the active application, so edits can fail with "
                                            "\"VEGAS cannot read media\". Ask the user to turn on Keep media open in the CutBridge panel (it stays on across restarts).")
@@ -429,7 +432,12 @@ class Bridge:
                 return result
             result["state"] = "rendering" if rendering else "busy" if result["busy"] or active else "ready"
             if not active and heartbeat.get("action") in ("vegas_ui", "vegas_operation"):
-                result["detail"] = "VEGAS is busy with its own render or operation; queued requests wait."
+                ext_title = heartbeat.get("external_title")
+                suffix = f" Main window: {ext_title.strip()}." if isinstance(ext_title, str) and ext_title.strip() else ""
+                result["detail"] = f"VEGAS is busy with its own render or operation; queued requests wait.{suffix}"
+            if dialogs:
+                dialog_note = f"VEGAS has an open dialog: {', '.join(dialogs)}."
+                result["detail"] = f"{result['detail']} {dialog_note}" if "detail" in result else dialog_note
             return result
         holds = self._connector_holds_lock()
         if holds is False:
@@ -441,11 +449,72 @@ class Bridge:
             result["detail"] = self._unknown_lock_detail()
         elif rendering:
             result["state"] = "rendering"
-            result["detail"] = "Heartbeat is stale during a render. This is not evidence of failure; poll the render job."
+            dialogs = self._process_modal_dialogs(heartbeat.get("process_id"))
+            if dialogs:
+                result["modal_dialogs"] = dialogs
+                result["detail"] = f"Heartbeat is stale during a render; open dialog(s): {', '.join(dialogs)}. Check VEGAS; poll the render job."
+            else:
+                result["detail"] = "Heartbeat is stale during a render. This is not evidence of failure; poll the render job."
         else:
             result["state"] = "uncertain"
-            result["detail"] = "VEGAS holds the connector but stopped refreshing it (modal dialog, long operation or freeze). Do not resubmit; poll the job or check VEGAS."
+            dialogs = self._process_modal_dialogs(heartbeat.get("process_id"))
+            if dialogs:
+                result["modal_dialogs"] = dialogs
+                result["detail"] = f"VEGAS holds the connector and stopped refreshing it; open dialog(s): {', '.join(dialogs)}. Close the dialog in VEGAS; do not resubmit, poll the job or check VEGAS."
+            else:
+                result["detail"] = "VEGAS holds the connector but stopped refreshing it (modal dialog, long operation or freeze). Do not resubmit; poll the job or check VEGAS."
         return result
+
+    @staticmethod
+    def _normalize_dialogs(raw):
+        if not isinstance(raw, list):
+            return []
+        return [item.strip() for item in raw if isinstance(item, str) and item.strip()][:8]
+
+    @staticmethod
+    def _process_modal_dialogs(pid):
+        """Return titles of visible Win32 #32770 dialogs owned by pid without sending cross-thread messages."""
+        if os.name != "nt" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return []
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetClassNameW.restype = ctypes.c_int
+            user32.InternalGetWindowText.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.InternalGetWindowText.restype = ctypes.c_int
+            found = []
+
+            def callback(hwnd, _lparam):
+                if len(found) >= 8:
+                    return False
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                owner = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                if owner.value != pid:
+                    return True
+                cls_buf = ctypes.create_unicode_buffer(32)
+                if not user32.GetClassNameW(hwnd, cls_buf, 32) or cls_buf.value != "#32770":
+                    return True
+                title_buf = ctypes.create_unicode_buffer(128)
+                length = user32.InternalGetWindowText(hwnd, title_buf, 128)
+                title = title_buf.value[:length].strip() if length > 0 else ""
+                found.append(title or "(untitled dialog)")
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(callback), 0)
+            return found
+        except Exception:
+            return []
 
     @staticmethod
     def _same_path(first, second):
@@ -575,8 +644,12 @@ class Bridge:
                 raise ToolError(f"This VEGAS connector build does not have {action}. Close VEGAS, run {install_command()}, "
                                 "and restart the extension. Nothing was queued.")
             if status["busy"]:
-                if (status.get("connector") or {}).get("action") in ("vegas_ui", "vegas_operation"):
-                    raise ToolError("VEGAS is busy with its own render or operation (not a CutBridge job). Wait for it to finish, then submit again. Nothing was queued.")
+                connector = status.get("connector") or {}
+                if connector.get("action") in ("vegas_ui", "vegas_operation"):
+                    ext_title = connector.get("external_title")
+                    extra = (f" ({ext_title.strip()})" if isinstance(ext_title, str) and ext_title.strip()
+                             else " (for example, rendering, opening a project, or building audio peaks)")
+                    raise ToolError(f"VEGAS is busy with its own render or operation{extra} (not a CutBridge job). Wait for it to finish, then submit again. Nothing was queued.")
                 raise ToolError("VEGAS connector is busy. Poll the current job before submitting another.")
             active = self._active_vegas_job()
             if active:

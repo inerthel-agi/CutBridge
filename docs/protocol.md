@@ -71,9 +71,10 @@ once a failure is stored. A `failed` reply lists under `result.bakes` the clips
 written before the failure; they stay. Interpolation and bakes share the
 graphics card: one such job at a time in a server process. Terminal replies persist for seven days: the
 connector removes older terminal replies when it starts, never running ones.
-A reply that would exceed 1 MiB becomes a small `failed` reply with `oversize`
-(for an edit it says the edit was applied). A terminal reply that cannot be
-written is kept and retried on the next tick, and no new request is claimed
+A reply that would exceed 1 MiB or fail serialization becomes a small `failed` reply
+(for an edit it says the edit was applied; oversized replies carry `oversize`). A terminal reply that cannot be
+written is kept and retried on the next tick, spooled under `processing/<id>.reply` so a restart delivers
+it instead of reporting the finished job interrupted, and no new request is claimed
 meanwhile (`reply_pending` in the heartbeat). Temporary files older than an hour
 are pruned. They contain local file paths: do not attach them to a public issue. No
 automatic retry of mutations. Agents submit a job, poll its result, and finish one job before
@@ -168,9 +169,8 @@ is `awaiting_approval`, with the same card in `approval`.
 The wait ends when the user presses Export (the render runs, with a running
 reply that has `approved_utc`; its execution budget starts then), Refuse (failed,
 `approval: refused`), when the agent drops `cancel/<job_id>` (failed,
-`approval: cancelled`), when the connector is stopped programmatically
-(`stopped`; the panel's Stop button stays disabled while a render waits, so the
-user answers with Refuse), or after 30 minutes (`timed_out`). The region
+`approval: cancelled`), when the user stops the connector or closes the panel
+(`stopped`; nothing is rendered), or after 30 minutes (`timed_out`). The region
 shown on the card is the one rendered: Hold writes the validated region
 (`requested_start`, `requested_duration`; the card shows them snapped to frames
 as `start` and `duration`) into the request, so a timeline made longer while the
@@ -202,14 +202,14 @@ orange clip with a dash), and keeps **failed** for real errors.
 
 `heartbeat.json`: `{ "connector": "VEGAS", "version": "0.8.0", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
-"job_started_utc", "render_percent", "project_token", "interrupted_jobs",
+"external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
 "close_media_on_focus_loss": true|false|null, "process_id": 123 }`, plus diagnostic fields (`home`, `last_scan_utc`,
 `request_count`, `last_request_id`, `last_claim_error`, `all_files`,
 `all_entries`, `requests_directory_exists`, `request_probe_exists`, `home_source`,
 `sidecar_home`, `build_sha256`, `reply_pending`, `interrupted_detail`). The
-connector refreshes it during renders from VEGAS
-`RenderProgress`. It publishes idle before writing a terminal reply. A heartbeat
+connector refreshes it during renders from VEGAS `RenderProgress` (serialized with
+UI-thread writes) and removes it on clean stop or process exit. It publishes idle before writing a terminal reply. A heartbeat
 write that fails never stops the connector. All atomic writes retry briefly:
 Python's `open()` on Windows does not share delete access, so `File.Replace`
 can fail transiently while a reader is open.
@@ -219,20 +219,22 @@ can fail transiently while a reader is open.
 | State | Meaning |
 |---|---|
 | `ready` | Fresh heartbeat, no job. |
-| `busy` | Fresh heartbeat, a job is queued or running, or VEGAS is loading a project or running its own operation (heartbeat `action: vegas_operation`). While VEGAS is busy outside CutBridge the connector claims nothing: queued requests wait, and new submissions are refused with "VEGAS is busy with its own render or operation". |
-| `rendering` | A render runs: a CutBridge job, or one started from the VEGAS UI (heartbeat `action: vegas_ui`, `render_percent` read from the VEGAS title bar, no `job_id`). A stale heartbeat here is not evidence of failure. |
+| `busy` | Fresh heartbeat, a job is queued or running, or VEGAS is loading a project, building audio peaks, or running its own operation (heartbeat `action: vegas_operation`, `external_title` holds the main window title). While VEGAS is busy outside CutBridge the connector claims nothing: queued requests wait, and new submissions are refused with "VEGAS is busy with its own render or operation". |
+| `rendering` | A render runs: a CutBridge job, or one started from the VEGAS UI (heartbeat `action: vegas_ui`, `render_percent` and `external_title` read from the VEGAS title bar, no `job_id`). A stale heartbeat here is not evidence of failure; if VEGAS still holds `connector.lock`, `modal_dialogs` reports any visible `#32770` dialogs on `process_id`. |
 | `awaiting_approval` | A render job waits for the user to press Export or Refuse in the CutBridge panel; `approval` holds its card. Nothing has been rendered. |
-| `uncertain` | Stale heartbeat while VEGAS still holds `connector.lock` (modal dialog, freeze, long operation), or an unreadable heartbeat or undeterminable lock. Do not resubmit. |
+| `uncertain` | Stale heartbeat while VEGAS still holds `connector.lock` (modal dialog, freeze, long operation), or an unreadable heartbeat or undeterminable lock. When `connector.lock` is held, Python probes visible `#32770` dialogs on `process_id` and reports them in `modal_dialogs` and `detail`. Do not resubmit. |
 | `interrupted` | The connector stopped (lock free or heartbeat removed) with a job queued or running. |
 | `disconnected` | No connector. |
 
 The lock is probed only for a stale heartbeat. An existing running response
 remains authoritative. Live heartbeat fields (`connector`, `busy`, `project_token`,
 `render_percent`, `interrupted_jobs`, `export_mode`, `encoder_preference`,
-`interpolation`, `close_media_on_focus_loss`, `media_warning` and
+`interpolation`, `close_media_on_focus_loss`, `external_title`, `media_warning` and
 `version_mismatch`) are reported only when the heartbeat is fresh (`online: true`);
 when it is stale, `connector` is `null`, `busy` is `false`, those fields are omitted
-and `heartbeat_age_seconds` reports its age.
+and `heartbeat_age_seconds` reports its age (`modal_dialogs` comes from the fresh
+heartbeat when online, or from a live Win32 window probe of `process_id` when stale
+while `connector.lock` is held).
 
 `cutbridge_status` also reports `server`: its `version`, the connector version
 it expects, `root` (the project folder) and `restart_needed` when the package
@@ -464,7 +466,9 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
 - `snapshot`: `{shots:[{time, path}]}` (at most 16; the server chooses new `.png` paths in the media cache). Each is
   `Vegas.SaveSnapshot` at the project size, without a render. Read-only for the timeline; the play cursor is put
   back. Measured: frames came out entirely black unless `vegas.UpdateUI()` ran after the timeline changed, so it runs
-  first and a uniform image (luma spread under 1 on a 32x18 grid) is retaken once; `uniform` reports what is left.
+  first and a uniform image (luma spread under 1 on a 32x18 grid) or a frame whose 32x18 RGB grid repeats the
+  previous snapshot batch after a timeline revision change or at another timestamp is retaken once (seeking the
+  play cursor and calling `UpdateUI()`); `uniform` reports what is left.
   Measured 2026-10-22: with VEGAS's preference "Close media files when not the active application" on and VEGAS in
   the background, every shot blocked the UI for about 20 s and returned `Failed` without a file, even with only a
   title on screen; with the preference off, two 4K shots took 1.2 s. The first shot without a file ends the job: the
@@ -639,8 +643,11 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   the project, or video sources faster than the render (a 60 fps capture
   rendered at 29.97). The render is written to
   `<name>.cutbridge-<job>.partial.<ext>` beside the output and moved to the
-  final path only when VEGAS reports Complete and the file is not empty (a 0-byte
-  Complete fails the job: MAGIX HEVC did that, measured 2026-10-22). Side files
+  final path only when VEGAS reports Complete, the file is not empty (a 0-byte
+  Complete fails the job: MAGIX HEVC did that, measured 2026-10-22), and its
+  container header/structure is readable (checked for `.mp4`/`.m4v`/`.mov`,
+  `.avi`, `.mkv`/`.webm`, and `.mxf`, retrying briefly if held by a scanner; a file
+  still held is accepted, a lock not being a broken file). Side files
   the template wrote under the temporary name (XAVC S `...partialM01.xml`) are
   renamed after the output on success and removed on failure. Without `overwrite`, the move
   refuses an existing file on every attempt: a file created at the final path

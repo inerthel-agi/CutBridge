@@ -2275,6 +2275,10 @@ namespace CutBridge.VegasConnector
                     ShotPath(Protocol.String(shot, "path"), paths)));
             }
             Timecode cursor = vegas.Transport.CursorPosition;
+            string currentRevision = checkedRevision ?? Revision();
+            Dictionary<string, double> previousBatch = new Dictionary<string, double>(session.LastSnapshotFrames, StringComparer.Ordinal);
+            string previousRevision = session.LastSnapshotRevision;
+            Dictionary<string, double> batchFrames = new Dictionary<string, double>(StringComparer.Ordinal);
             List<object> results = new List<object>();
             try
             {
@@ -2282,11 +2286,17 @@ namespace CutBridge.VegasConnector
                 foreach (KeyValuePair<double, string> shot in shots)
                 {
                     Protocol.EnsureFresh(expires);
-                    results.Add(Shoot(shot.Key, shot.Value));
+                    results.Add(Shoot(shot.Key, shot.Value, previousBatch, previousRevision, currentRevision, batchFrames));
                     if (!File.Exists(shot.Value)) break;
                 }
             }
             finally { try { vegas.Transport.CursorPosition = cursor; } catch (Exception) { } }
+            if (batchFrames.Count > 0)
+            {
+                session.LastSnapshotRevision = currentRevision;
+                session.LastSnapshotFrames.Clear();
+                foreach (KeyValuePair<string, double> item in batchFrames) session.LastSnapshotFrames[item.Key] = item.Value;
+            }
             Dictionary<string, object> reply = new Dictionary<string, object>
             {
                 { "shots", results }, { "width", project.Video.Width }, { "height", project.Video.Height },
@@ -2310,18 +2320,26 @@ namespace CutBridge.VegasConnector
             return path;
         }
 
-        // One SaveSnapshot, retaken once when the image is one flat colour. The caller calls UpdateUI first and restores the cursor.
-        private Dictionary<string, object> Shoot(double time, string path)
+        // One SaveSnapshot, retaken once when the image is one flat colour or repeats a frame from the previous
+        // snapshot batch after a change or at another timestamp. The caller calls UpdateUI first and restores the cursor.
+        private Dictionary<string, object> Shoot(double time, string path,
+            IDictionary<string, double> previousBatch = null, string previousRevision = null,
+            string currentRevision = null, IDictionary<string, double> recordedBatch = null)
         {
-            object status = null; double? spread = null; bool retried = false;
+            object status = null; double? spread = null; string gridHash = null; bool retried = false;
             Step("taking a snapshot at " + N(time) + " s", delegate { status = vegas.SaveSnapshot(path, ImageFileFormat.PNG, Time(time)); });
-            if (File.Exists(path)) spread = LumaSpread(path);
-            if (spread != null && spread.Value < 1.0)
+            if (File.Exists(path)) spread = SampleFrame(path, out gridHash);
+            if (OutputRules.ShouldRetakeSnapshot(spread, gridHash, previousBatch, previousRevision, currentRevision, time))
             {
-                retried = true; vegas.UpdateUI(); Protocol.DeleteQuietly(path);
+                retried = true;
+                try { vegas.Transport.CursorPosition = Time(time); } catch (Exception) { }
+                vegas.UpdateUI(); Protocol.DeleteQuietly(path);
                 Step("retaking the snapshot at " + N(time) + " s", delegate { status = vegas.SaveSnapshot(path, ImageFileFormat.PNG, Time(time)); });
-                spread = File.Exists(path) ? LumaSpread(path) : null;
+                gridHash = null;
+                spread = File.Exists(path) ? SampleFrame(path, out gridHash) : null;
             }
+            if (recordedBatch != null && !String.IsNullOrEmpty(gridHash) && !recordedBatch.ContainsKey(gridHash))
+                recordedBatch[gridHash] = time;
             // Measured 2026-10-22: with "Close media files when not the active application" on and VEGAS in the background,
             // every shot blocked the UI for about 20 s and returned Failed, even with no media on screen: callers stop at the first.
             return new Dictionary<string, object>
@@ -2554,21 +2572,27 @@ namespace CutBridge.VegasConnector
             return new Dictionary<string, object> { { "problems", result["problems"] }, { "warnings", result["warnings"] }, { "first_problem", first } };
         }
 
-        // Spread (max - min) of luma over a 32x18 grid of samples: 0 means one flat colour.
-        private static double? LumaSpread(string path)
+        // Spread (max - min) of luma and an RGB fingerprint over a 32x18 grid of samples:
+        // spread < 1 means one flat colour; the fingerprint detects non-flat frames repeated from an earlier batch.
+        private static double? SampleFrame(string path, out string gridHash)
         {
+            gridHash = null;
             try
             {
                 using (System.Drawing.Bitmap image = new System.Drawing.Bitmap(path))
                 {
                     double low = 255, high = 0;
+                    System.Text.StringBuilder sample = new System.Text.StringBuilder(32 * 18 * 8);
+                    sample.Append(image.Width).Append('x').Append(image.Height).Append('|');
                     for (int y = 0; y < 18; y++)
                         for (int x = 0; x < 32; x++)
                         {
                             System.Drawing.Color c = image.GetPixel((int)((x + 0.5) * image.Width / 32), (int)((y + 0.5) * image.Height / 18));
                             double luma = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
                             low = Math.Min(low, luma); high = Math.Max(high, luma);
+                            sample.Append(c.R.ToString("x2")).Append(c.G.ToString("x2")).Append(c.B.ToString("x2"));
                         }
+                    gridHash = Protocol.Fingerprint(sample.ToString());
                     return high - low;
                 }
             }
@@ -3221,7 +3245,7 @@ namespace CutBridge.VegasConnector
             // Measured 2026-10-22: MAGIX HEVC reported Complete after 1 s with a 0-byte file; an empty output is a failure.
             bool empty = tempExists && new FileInfo(temp).Length == 0;
             // Measured 2026-10-23: the "Default Template" of AVC (H.264) reported Complete with an mp4 that has no moov atom.
-            string unreadable = tempExists && !empty && status == RenderStatus.Complete ? OutputRules.Mp4Problem(temp, extension) : null;
+            string unreadable = tempExists && !empty && status == RenderStatus.Complete ? OutputRules.ContainerProblem(temp, extension) : null;
             if (status != RenderStatus.Complete || !tempExists || empty || unreadable != null)
             {
                 bool removed = !tempExists || Protocol.DeleteQuietly(temp);

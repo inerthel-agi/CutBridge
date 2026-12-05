@@ -669,6 +669,64 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)  # no heartbeat: not ready
         self.assertEqual(json.loads(result.stdout)["home"], str(self.home))
 
+    def test_status_surfaces_modal_dialogs_online_and_on_uncertain(self):
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+            "busy": False, "state": "ready", "process_id": 123, "modal_dialogs": ["Missing Media"],
+        })
+        status = self.bridge.status()
+        self.assertEqual(status.get("modal_dialogs"), ["Missing Media"])
+        self.assertIn("Missing Media", status.get("detail", ""))
+
+        # Stale heartbeat while VEGAS holds lock (uncertain): probe process windows for #32770 dialogs.
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now() - timedelta(seconds=60)),
+            "busy": True, "state": "busy", "process_id": 456,
+        })
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True), \
+                patch.object(Bridge, "_process_modal_dialogs", return_value=["The system is low on memory"]):
+            status = self.bridge.status()
+            self.assertEqual(status["state"], "uncertain")
+            self.assertEqual(status.get("modal_dialogs"), ["The system is low on memory"])
+            self.assertIn("The system is low on memory", status["detail"])
+
+        # Stale heartbeat during a render while VEGAS holds lock: still reports any open modal dialog.
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now() - timedelta(seconds=60)),
+            "busy": True, "state": "rendering", "process_id": 456,
+        })
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True), \
+                patch.object(Bridge, "_process_modal_dialogs", return_value=["The system is low on memory"]):
+            status = self.bridge.status()
+            self.assertEqual(status["state"], "rendering")
+            self.assertEqual(status.get("modal_dialogs"), ["The system is low on memory"])
+            self.assertIn("The system is low on memory", status["detail"])
+
+    def test_external_title_and_peak_building_surfaced_in_status_and_submit(self):
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+            "busy": True, "state": "busy", "action": "vegas_operation",
+            "external_title": "42% - Building peaks - VEGAS Pro 23.0", "process_id": 123,
+        })
+        status = self.bridge.status()
+        self.assertEqual(status.get("external_title"), "42% - Building peaks - VEGAS Pro 23.0")
+        self.assertIn("busy with its own render or operation; queued requests wait.", status["detail"])
+        self.assertIn("42% - Building peaks", status["detail"])
+        with self.assertRaises(ToolError) as refused:
+            self.bridge.call("vegas_get_project", {})
+        self.assertIn("its own render or operation", str(refused.exception))
+        self.assertIn("42% - Building peaks", str(refused.exception))
+
+        # Without external_title, refusal still mentions building peaks as an example.
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+            "busy": True, "state": "busy", "action": "vegas_operation", "process_id": 123,
+        })
+        with self.assertRaises(ToolError) as refused_plain:
+            self.bridge.call("vegas_get_project", {})
+        self.assertIn("its own render or operation", str(refused_plain.exception))
+        self.assertIn("peaks", str(refused_plain.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

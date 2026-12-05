@@ -31,11 +31,15 @@ namespace CutBridge.VegasConnector
         internal bool AutoExport;
         internal string EncoderPreference = "gpu";   // "gpu" or "cpu": what the panel asks agents to prefer
         internal int Interpolation;                  // frame-rate multiplier the panel asks agents to apply to finished renders: 0 = Off, else 2, 3, 4 or 6
+        // Grid signatures of the previous snapshot batch, to detect non-flat stale preview frames (reset on ProjectChanged).
+        internal string LastSnapshotRevision;
+        internal readonly Dictionary<string, double> LastSnapshotFrames = new Dictionary<string, double>(StringComparer.Ordinal);
 
         internal void ProjectChanged()
         {
             ProjectToken = Guid.NewGuid().ToString("N"); ProjectChangedUtc = DateTime.UtcNow;
             LastJobId = LastAction = LastRevisionBefore = LastRevisionAfter = null;
+            LastSnapshotRevision = null; LastSnapshotFrames.Clear();
             MergedSources.Clear();
         }
 
@@ -79,7 +83,7 @@ namespace CutBridge.VegasConnector
         private bool requestsDirectoryExists, requestProbeExists;
         private string lastRequestId;
         private string lastClaimError;
-        private string sidecarHome;
+        private string sidecarHome, loggedMismatch;
         private int uiThreadId;
         // Native identity of the VEGAS main window, read on the UI thread (Start, Tick): the render progress thread uses only this copy.
         private volatile IntPtr mainWindow;
@@ -93,19 +97,27 @@ namespace CutBridge.VegasConnector
         private long lastServiceMs;                 // clock time of the last ServiceRender run by Tick (guarded by progressLock)
         private string tickPathLoggedJob, handlerPathLoggedJob;
         private readonly object serviceLock = new object();
+        // Leaf lock for shared connector state read across UI and RenderProgress threads (never held across VEGAS calls, log, or I/O).
+        private readonly object stateLock = new object();
+        // Serializes heartbeat.json writes and Stop cleanup (never held across VEGAS calls, log, or SendMessageTimeout).
+        private readonly object heartbeatLock = new object();
+        private volatile bool isRunning;
+        private volatile bool isBusy;
         // VEGAS busy outside CutBridge (a render or load started from the VEGAS UI), seen in the main window title.
         private string externalKind;      // null, "render" or "operation"
         private double externalPercent = -1;
+        private string externalTitle;
+        private string[] modalDialogs = new string[0];
         private PendingReply pending;
         private static string buildSha;
         private readonly List<string> recoveredInterrupted = new List<string>();
         private readonly List<object> recoveredDetail = new List<object>();
-        internal bool IsRunning { get { return connectorLock != null; } }
-        internal bool IsBusy { get; private set; }
+        internal bool IsRunning { get { return isRunning; } }
+        internal bool IsBusy { get { return isBusy; } private set { lock (stateLock) isBusy = value; } }
         // Read by the window to show what the connector is doing; all are written on the UI thread.
-        internal string CurrentAction { get { return IsBusy ? session.Action : null; } }
-        internal DateTime JobStartedUtc { get { return jobStartedUtc; } }
-        internal double RenderPercent { get { return IsBusy && session.Action == "render" ? renderPercent : -1; } }
+        internal string CurrentAction { get { lock (stateLock) return isBusy ? session.Action : null; } }
+        internal DateTime JobStartedUtc { get { lock (stateLock) return jobStartedUtc; } }
+        internal double RenderPercent { get { lock (stateLock) return isBusy && session.Action == "render" ? renderPercent : -1; } }
         internal readonly List<JobRecord> History = new List<JobRecord>();
         internal int CompletedJobs { get; private set; }
         internal int FailedJobs { get; private set; }
@@ -116,10 +128,12 @@ namespace CutBridge.VegasConnector
         {
             get
             {
-                if (!homeFromSidecar || sidecarHome == null || sidecarHome.Length == 0) return null;
-                try { if (String.Equals(Path.GetFullPath(sidecarHome), Path.GetFullPath(home), StringComparison.OrdinalIgnoreCase)) return null; }
+                string currentSidecar;
+                lock (stateLock) currentSidecar = sidecarHome;
+                if (!homeFromSidecar || currentSidecar == null || currentSidecar.Length == 0) return null;
+                try { if (String.Equals(Path.GetFullPath(currentSidecar), Path.GetFullPath(home), StringComparison.OrdinalIgnoreCase)) return null; }
                 catch (ArgumentException) { }
-                return "CutBridge.home now names " + sidecarHome + " but this connector uses " + home + ". Restart the extension.";
+                return "CutBridge.home now names " + currentSidecar + " but this connector uses " + home + ". Restart the extension.";
             }
         }
         // Test seams (simulated mailbox tests): run an action without a VEGAS project, and read its revision.
@@ -127,6 +141,7 @@ namespace CutBridge.VegasConnector
         internal Func<string, Dictionary<string, object>, DateTime, object> Executor;
         internal Func<string> RevisionReader;
         internal Func<string> MainWindowTitle;
+        internal Func<string[]> ModalDialogReader;
 #pragma warning restore 0649
         internal Session State { get { return session; } }
 
@@ -134,6 +149,7 @@ namespace CutBridge.VegasConnector
         {
             internal string Id, Path, State, Error, Action;
             internal object Result;
+            internal byte[] Bytes;
         }
 
         // A render held until the user answers in the panel (Auto export off). The job stays claimed, so nothing else runs.
@@ -154,21 +170,24 @@ namespace CutBridge.VegasConnector
         // The panel's controls. Settings are set on the UI thread and published in the heartbeat at once.
         internal bool AutoExport
         {
-            get { return session.AutoExport; }
-            set { if (session.AutoExport == value) return; session.AutoExport = value; log(value ? "Auto export on: renders start without asking." : "Auto export off: each render waits for your approval."); if (IsRunning) Heartbeat(true); }
+            get { lock (stateLock) return session.AutoExport; }
+            set { lock (stateLock) { if (session.AutoExport == value) return; session.AutoExport = value; } log(value ? "Auto export on: renders start without asking." : "Auto export off: each render waits for your approval."); if (IsRunning) Heartbeat(true); }
         }
         internal string EncoderPreference
         {
-            get { return session.EncoderPreference; }
-            set { if (value != "gpu" && value != "cpu" || session.EncoderPreference == value) return; session.EncoderPreference = value; log("Encoder preference: " + (value == "gpu" ? "graphics card (GPU)." : "processor (CPU).")); if (IsRunning) Heartbeat(true); }
+            get { lock (stateLock) return session.EncoderPreference; }
+            set { lock (stateLock) { if (value != "gpu" && value != "cpu" || session.EncoderPreference == value) return; session.EncoderPreference = value; } log("Encoder preference: " + (value == "gpu" ? "graphics card (GPU)." : "processor (CPU).")); if (IsRunning) Heartbeat(true); }
         }
         internal int Interpolation
         {
-            get { return session.Interpolation; }
+            get { lock (stateLock) return session.Interpolation; }
             set
             {
-                if (value != 0 && value != 2 && value != 3 && value != 4 && value != 6 || session.Interpolation == value) return;
-                session.Interpolation = value;
+                lock (stateLock)
+                {
+                    if (value != 0 && value != 2 && value != 3 && value != 4 && value != 6 || session.Interpolation == value) return;
+                    session.Interpolation = value;
+                }
                 log(value == 0 ? "Frame interpolation off." : "Frame interpolation: renders are multiplied by " + value + "x the frame rate.");
                 if (IsRunning) Heartbeat(true);
             }
@@ -177,19 +196,21 @@ namespace CutBridge.VegasConnector
         // On, it puts pooled media offline while another window is active, so agent edits fail with "VEGAS cannot read media".
         private bool? closeMedia;
         private long closeMediaReadMs = -1;
-        internal bool? CloseMediaOnFocusLoss { get { return closeMedia; } }
+        internal bool? CloseMediaOnFocusLoss { get { lock (stateLock) return closeMedia; } }
 
         private void ReadCloseMedia(bool force)
         {
             if (vegas == null || (!force && closeMediaReadMs >= 0 && clock.ElapsedMilliseconds - closeMediaReadMs < 5000)) return;
             bool? was = closeMedia;
-            closeMedia = Actions.CloseMediaOnFocusLoss(vegas); closeMediaReadMs = clock.ElapsedMilliseconds;
-            if (was != closeMedia)
+            bool? nowValue = Actions.CloseMediaOnFocusLoss(vegas);
+            lock (stateLock) { closeMedia = nowValue; }
+            closeMediaReadMs = clock.ElapsedMilliseconds;
+            if (was != nowValue)
             {
                 // VEGAS turns the preference back on at every start (measured 2026-10-21/22). With the toggle on, it is turned
                 // off whenever it comes back on; KeepMediaOpen reads it again, and a value that stays on is not retried in a loop.
-                if (closeMedia == true && keepMediaAlwaysOpen) { log("VEGAS turned \"Close media files when not the active application\" on; keeping media open as you chose."); KeepMediaOpen(); return; }
-                if (closeMedia == true) log("VEGAS closes media files when it is not the active application: agent edits can fail with \"cannot read media\". Turn on Keep media open.");
+                if (nowValue == true && keepMediaAlwaysOpen) { log("VEGAS turned \"Close media files when not the active application\" on; keeping media open as you chose."); KeepMediaOpen(); return; }
+                if (nowValue == true) log("VEGAS closes media files when it is not the active application: agent edits can fail with \"cannot read media\". Turn on Keep media open.");
                 if (IsRunning) Heartbeat(true);
             }
         }
@@ -199,11 +220,14 @@ namespace CutBridge.VegasConnector
         private bool keepMediaAlwaysOpen;
         internal bool KeepMediaAlwaysOpen
         {
-            get { return keepMediaAlwaysOpen; }
+            get { lock (stateLock) return keepMediaAlwaysOpen; }
             set
             {
-                if (keepMediaAlwaysOpen == value) return;
-                keepMediaAlwaysOpen = value;
+                lock (stateLock)
+                {
+                    if (keepMediaAlwaysOpen == value) return;
+                    keepMediaAlwaysOpen = value;
+                }
                 try { Protocol.WriteAtomic(Path.Combine(home, "settings.json"), new Dictionary<string, object> { { "keep_media_open", value } }); }
                 catch (Exception error) { log("Could not save the Keep media open setting: " + error.Message + ". It applies until VEGAS closes."); }
                 log(value ? "Keep media open is on: CutBridge keeps VEGAS's media files open, now and at every start." : "Keep media open is off: VEGAS's own setting applies.");
@@ -217,10 +241,11 @@ namespace CutBridge.VegasConnector
             try
             {
                 string path = Path.Combine(home, "settings.json");
-                keepMediaAlwaysOpen = false;
+                lock (stateLock) keepMediaAlwaysOpen = false;
                 if (!File.Exists(path)) return;
                 object saved;
-                keepMediaAlwaysOpen = Protocol.ReadObject(path).TryGetValue("keep_media_open", out saved) && saved is bool && (bool)saved;
+                bool keep = Protocol.ReadObject(path).TryGetValue("keep_media_open", out saved) && saved is bool && (bool)saved;
+                lock (stateLock) keepMediaAlwaysOpen = keep;
             }
             catch (Exception error) { log("Settings not read (" + error.Message + "); Keep media open stays off."); }
         }
@@ -242,11 +267,14 @@ namespace CutBridge.VegasConnector
         }
 
         // The waiting render's card, or null. Read by the window.
-        internal Dictionary<string, object> AwaitingRender { get { return awaiting == null ? null : awaiting.Summary; } }
+        internal Dictionary<string, object> AwaitingRender { get { lock (stateLock) return awaiting == null ? null : awaiting.Summary; } }
         internal void Decide(bool approve)
         {
-            if (awaiting == null || awaiting.Decision != 0) return;
-            awaiting.Decision = approve ? 1 : 2;
+            lock (stateLock)
+            {
+                if (awaiting == null || awaiting.Decision != 0) return;
+                awaiting.Decision = approve ? 1 : 2;
+            }
             log(approve ? "Render approved in the panel." : "Render refused in the panel.");
         }
 
@@ -261,9 +289,12 @@ namespace CutBridge.VegasConnector
         internal void Start()
         {
             if (IsRunning) return;
-            // A sidecar that names a missing folder means a moved or recloned CutBridge: do not recreate the old mailbox.
-            if (homeFromSidecar && !Directory.Exists(home))
-                throw new DirectoryNotFoundException("Mailbox folder not found: " + home + ". Run scripts/Install-Vegas.ps1 from the current CutBridge folder.");
+            // A sidecar that names a missing folder, or a leftover work\bridge without its repo, means a moved CutBridge.
+            if (homeFromSidecar)
+            {
+                string sidecarProblem = Protocol.SidecarHomeProblem(home, Directory.Exists);
+                if (sidecarProblem != null) throw new DirectoryNotFoundException(sidecarProblem);
+            }
             foreach (string dir in new string[] { "requests", "processing", "responses", "cancel" })
                 Directory.CreateDirectory(Path.Combine(home, dir));
             connectorLock = new FileStream(Path.Combine(home, "connector.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -271,12 +302,22 @@ namespace CutBridge.VegasConnector
             {
                 // A restart renews the project identity (the open project may have changed while stopped) and
                 // marks the instant before which queued requests are refused instead of executed.
-                session.ProjectChanged(); startedUtc = session.ProjectChangedUtc; pending = null;
+                lock (stateLock)
+                {
+                    isRunning = true;
+                    session.ProjectChanged(); startedUtc = session.ProjectChangedUtc; pending = null;
+                    recoveredInterrupted.Clear(); recoveredDetail.Clear();
+                    externalKind = null; externalPercent = -1; externalTitle = null;
+                    modalDialogs = new string[0];
+                    closeMedia = null; // read afresh, so a preference VEGAS turned back on at start is seen as a change
+                }
+                loggedMismatch = null;
                 uiThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId; mainWindow = MainWindowHandle();
-                recoveredInterrupted.Clear(); recoveredDetail.Clear();
+                AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
                 LoadSettings();
-                closeMedia = null; // read afresh, so a preference VEGAS turned back on at start is seen as a change
                 ReadCloseMedia(true);
+                RefreshSidecar();
+                PollModalDialogs();
                 RecoverInterrupted(); PruneMailbox(true); lastPruneMs = clock.ElapsedMilliseconds; Heartbeat(true);
                 if (vegas != null)
                 {
@@ -289,16 +330,32 @@ namespace CutBridge.VegasConnector
             catch { Stop(); throw; }
         }
 
+        // Best-effort cleanup for clean CLR exits that bypass BridgeWindow.FormClosed (touches no VEGAS API, never sleeps).
+        private void OnProcessExit(object sender, EventArgs args) { CleanupOnProcessExit(); }
+
+        internal void CleanupOnProcessExit()
+        {
+            try
+            {
+                string path = Path.Combine(home, "heartbeat.json");
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch (Exception) { }
+        }
+
         internal void Stop()
         {
-            if (awaiting != null) EndAwaiting("CutBridge was stopped in the panel before this render was approved. Nothing was rendered.", "stopped");
+            if (AwaitingRender != null) EndAwaiting("CutBridge was stopped in the panel before this render was approved. Nothing was rendered.", "stopped");
             if (IsBusy) return;
             if (connectorLock == null) return;
-            if (pending != null)
+            AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+            PendingReply toDeliver;
+            lock (stateLock) { toDeliver = pending; pending = null; }
+            if (toDeliver != null)
             {
-                if (TryDeliver(pending)) log("Delivered the pending reply for " + pending.Id + " before stopping.");
-                else log("Reply for " + pending.Id + " could not be written; it stays in processing and is reported failed (effects unknown) on the next start.");
-                pending = null;
+                if (TryDeliver(toDeliver)) log("Delivered the pending reply for " + toDeliver.Id + " before stopping.");
+                else log("Reply for " + toDeliver.Id + " could not be written; "
+                    + (File.Exists(SpoolPath(toDeliver.Id)) ? "it is saved in processing and will be delivered on the next start." : "it stays in processing and is reported failed (effects unknown) on the next start."));
             }
             if (vegas != null)
             {
@@ -306,7 +363,13 @@ namespace CutBridge.VegasConnector
                 vegas.RenderProgress -= OnRenderProgress;
                 WatchHostChanges(false);
             }
-            if (!Protocol.DeleteQuietly(Path.Combine(home, "heartbeat.json"))) log("Heartbeat cleanup: the file is held; it will go stale.");
+            bool removedHeartbeat;
+            lock (heartbeatLock)
+            {
+                lock (stateLock) isRunning = false;
+                removedHeartbeat = Protocol.DeleteQuietly(Path.Combine(home, "heartbeat.json"));
+            }
+            if (!removedHeartbeat) log("Heartbeat cleanup: the file is held; it will go stale.");
             connectorLock.Dispose(); connectorLock = null;
             log("Stopped.");
         }
@@ -316,7 +379,7 @@ namespace CutBridge.VegasConnector
         {
             try
             {
-                session.ProjectChanged();
+                lock (stateLock) session.ProjectChanged();
                 if (IsRunning) Heartbeat(true);
             }
             catch (Exception error) { Contain("ProjectOpened/Closed handler", error); }
@@ -375,14 +438,18 @@ namespace CutBridge.VegasConnector
                 long since;
                 lock (progressLock) { progressPercent = percent; progressThread = System.Threading.Thread.CurrentThread.ManagedThreadId; since = lastServiceMs; }
                 // Safety net: if Tick does not run while project.Render blocks the UI thread, act from this thread as before.
-                string job = session.JobId; long now = clock.ElapsedMilliseconds;
-                if (IsRunning && IsBusy && session.Action == "render" && job != null)
+                string job, action; bool running, busy; long lastBeat;
+                lock (stateLock) { job = session.JobId; action = session.Action; running = isRunning; busy = isBusy; lastBeat = heartbeatMs; }
+                long now = clock.ElapsedMilliseconds;
+                if (running && busy && action == "render" && job != null)
                 {
                     bool cancel = session.RenderRunning && File.Exists(CancelPath(job));
-                    bool due = heartbeatMs < 0 || now - heartbeatMs >= 2000;
+                    bool due = lastBeat < 0 || now - lastBeat >= 2000;
                     if (HandlerMustAct(now, since, cancel, due))
                     {
-                        if (handlerPathLoggedJob != job) { handlerPathLoggedJob = job; log("Tick is not running during render; using the handler thread."); }
+                        bool logFallback = false;
+                        lock (serviceLock) { if (handlerPathLoggedJob != job) { handlerPathLoggedJob = job; logFallback = true; } }
+                        if (logFallback) log("Tick is not running during render; using the handler thread.");
                         ServiceRender(true);
                     }
                 }
@@ -406,16 +473,20 @@ namespace CutBridge.VegasConnector
             {
                 double percent; int thread;
                 lock (progressLock) { percent = progressPercent; thread = progressThread; if (!fromHandler) lastServiceMs = clock.ElapsedMilliseconds; }
-                if (!fromHandler && session.JobId != null && tickPathLoggedJob != session.JobId)
-                { tickPathLoggedJob = session.JobId; log("Render service path: Tick (UI thread)."); }
-                if (percent >= 0) renderPercent = percent;
-                // Measurement probe (REL-19): which thread raises the event, once per job.
-                if (thread != 0 && session.JobId != null && threadLoggedJob != session.JobId)
+                string job;
+                lock (stateLock)
                 {
-                    threadLoggedJob = session.JobId;
+                    job = session.JobId;
+                    if (percent >= 0) renderPercent = percent;
+                }
+                if (!fromHandler && job != null && tickPathLoggedJob != job)
+                { tickPathLoggedJob = job; log("Render service path: Tick (UI thread)."); }
+                // Measurement probe (REL-19): which thread raises the event, once per job.
+                if (thread != 0 && job != null && threadLoggedJob != job)
+                {
+                    threadLoggedJob = job;
                     log("Probe: RenderProgress raised on thread " + thread + "; connector UI thread " + uiThreadId + (thread == uiThreadId ? " (same)." : " (DIFFERENT)."));
                 }
-                string job = session.JobId;
                 if (session.RenderRunning && job != null && File.Exists(CancelPath(job))
                     && (lastCancelMs < 0 || clock.ElapsedMilliseconds - lastCancelMs > 2000))
                 {
@@ -424,11 +495,14 @@ namespace CutBridge.VegasConnector
                         : pressedInfo != null ? "Cancel requested (" + job + "), nothing confirmed: " + pressedInfo + "."
                         : "Cancel requested, but the VEGAS main window shows no render progress with a Cancel button (" + job + "); nothing pressed.");
                 }
-                if (fromHandler && IsRunning) Heartbeat(false);
+                if (fromHandler && IsRunning) Heartbeat(false, true);
             }
             catch (Exception error) { Contain("render service", error); }
             finally { System.Threading.Monitor.Exit(serviceLock); }
         }
+
+        // Test seam (C10): exercises the RenderProgress worker-thread heartbeat path without a live VEGAS render.
+        internal void ServiceRenderHeartbeatForTest() { Heartbeat(false, true, true); }
 
         // Main window handle, or Zero when there is no host (tests) or it cannot be read. A VEGAS object: UI thread only
         // (Start and Tick refresh mainWindow, the copy the render progress thread may use).
@@ -457,9 +531,77 @@ namespace CutBridge.VegasConnector
             string kind = null, title = null; double percent = -1; bool loading;
             try { title = ReadMainTitle(); } catch (Exception error) { Contain("main window title", error); }
             if (title != null && Protocol.IsMainWindowProgress("Vegas.Class", title, out percent, out loading)) kind = loading ? "operation" : "render";
-            bool changed = kind != externalKind;
-            externalKind = kind; externalPercent = kind == "render" ? percent : -1;
-            if (changed) log(kind == null ? "VEGAS is no longer busy outside CutBridge." : "VEGAS is busy outside CutBridge (" + kind + "): requests wait.");
+            bool kindChanged, forceUpdate;
+            lock (stateLock)
+            {
+                kindChanged = kind != externalKind;
+                forceUpdate = kindChanged || (kind == "operation" && !String.Equals(title, externalTitle, StringComparison.Ordinal));
+                externalKind = kind; externalPercent = kind == "render" ? percent : -1;
+                externalTitle = kind != null ? title : null;
+            }
+            if (kindChanged) log(kind == null ? "VEGAS is no longer busy outside CutBridge." : "VEGAS is busy outside CutBridge (" + kind + ", title: '" + title + "'): requests wait.");
+            return forceUpdate;
+        }
+
+        // UI thread: visible Win32 #32770 dialogs owned by VEGAS (Missing Media, Low on Memory, Preferences...).
+        private string[] ReadModalDialogs()
+        {
+            if (ModalDialogReader != null) return ModalDialogReader() ?? new string[0];
+            if (vegas == null) return new string[0];
+            uint self = (uint)Process.GetCurrentProcess().Id;
+            IntPtr main = mainWindow;
+            List<string> found = new List<string>();
+            EnumWindows(delegate(IntPtr top, IntPtr unused)
+            {
+                if (found.Count >= 8) return false;
+                if (top == main || !IsWindowVisible(top)) return true;
+                uint owner; GetWindowThreadProcessId(top, out owner);
+                if (owner != self) return true;
+                StringBuilder cls = new StringBuilder(32);
+                GetClassName(top, cls, 32);
+                if (!String.Equals(cls.ToString(), "#32770", StringComparison.Ordinal)) return true;
+                string text = WindowText(top, 128);
+                found.Add(String.IsNullOrWhiteSpace(text) ? "(untitled dialog)" : text.Trim());
+                return true;
+            }, IntPtr.Zero);
+            return found.ToArray();
+        }
+
+        private bool PollModalDialogs()
+        {
+            string[] current;
+            try { current = ReadModalDialogs(); }
+            catch (Exception error) { Contain("modal dialog check", error); return false; }
+            bool changed;
+            lock (stateLock)
+            {
+                changed = current.Length != modalDialogs.Length;
+                if (!changed)
+                    for (int i = 0; i < current.Length; i++)
+                        if (!String.Equals(current[i], modalDialogs[i], StringComparison.Ordinal)) { changed = true; break; }
+                if (changed) modalDialogs = current;
+            }
+            if (changed) log(current.Length == 0 ? "VEGAS dialog closed." : "VEGAS dialog open: " + String.Join(", ", current));
+            return changed;
+        }
+
+        // UI thread (C2): refresh CutBridge.home so a sidecar edited while VEGAS runs is surfaced without a restart.
+        private bool RefreshSidecar()
+        {
+            if (!homeFromSidecar) return false;
+            string current = Protocol.SidecarHome(documents);
+            bool changed;
+            lock (stateLock)
+            {
+                changed = !String.Equals(current, sidecarHome, StringComparison.Ordinal);
+                sidecarHome = current;
+            }
+            string mismatch = HomeMismatch;
+            if (!String.Equals(mismatch, loggedMismatch, StringComparison.Ordinal))
+            {
+                loggedMismatch = mismatch;
+                log(mismatch ?? "CutBridge.home now matches this connector's folder.");
+            }
             return changed;
         }
 
@@ -573,14 +715,32 @@ namespace CutBridge.VegasConnector
             }
         }
 
-        private void Heartbeat(bool force)
+        private void Heartbeat(bool force, bool fromHandler = false, bool bypassThrottle = false)
         {
-            long now = clock.ElapsedMilliseconds;
-            if (!force && heartbeatMs >= 0 && now - heartbeatMs < 2000) return;
-            try { WriteHeartbeat(force); heartbeatMs = now; }
-            // Liveness is advisory: a failed write must never stop the connector or abort a job.
-            catch (IOException error) { heartbeatMs = now; log("Heartbeat write skipped: " + error.Message); }
-            catch (UnauthorizedAccessException error) { heartbeatMs = now; log("Heartbeat write skipped: " + error.Message); }
+            bool locked = fromHandler ? System.Threading.Monitor.TryEnter(heartbeatLock) : true;
+            if (!fromHandler) System.Threading.Monitor.Enter(heartbeatLock);
+            if (!locked) return;
+            string writeError = null;
+            try
+            {
+                long now = clock.ElapsedMilliseconds;
+                long lastBeat;
+                lock (stateLock) lastBeat = heartbeatMs;
+                if (!force && !bypassThrottle && lastBeat >= 0 && now - lastBeat < 2000) return;
+                Dictionary<string, object> beat = BuildHeartbeat(force, fromHandler);
+                if (beat == null) return;
+                string path = Path.Combine(home, "heartbeat.json");
+                try
+                {
+                    if (force) Protocol.WriteAtomic(path, beat); else Protocol.WriteAdvisory(path, beat);
+                    lock (stateLock) heartbeatMs = now;
+                }
+                // Liveness is advisory: a failed write must never stop the connector or abort a job.
+                catch (IOException error) { lock (stateLock) heartbeatMs = now; writeError = error.Message; }
+                catch (UnauthorizedAccessException error) { lock (stateLock) heartbeatMs = now; writeError = error.Message; }
+            }
+            finally { System.Threading.Monitor.Exit(heartbeatLock); }
+            if (writeError != null) log("Heartbeat write skipped: " + writeError);
         }
 
         private static string BuildSha()
@@ -602,63 +762,103 @@ namespace CutBridge.VegasConnector
             return buildSha.Length == 0 ? null : buildSha;
         }
 
-        private void WriteHeartbeat(bool force)
+        private Dictionary<string, object> BuildHeartbeat(bool force, bool fromHandler)
         {
-            bool external = !IsBusy && externalKind != null;
-            bool rendering = IsBusy ? session.Action == "render" && awaiting == null : externalKind == "render";
-            bool busy = IsBusy || external;
-            string action = IsBusy ? session.Action : external ? (externalKind == "render" ? "vegas_ui" : "vegas_operation") : null;
-            double percent = IsBusy ? renderPercent : externalPercent;
-            if (force && homeFromSidecar) sidecarHome = Protocol.SidecarHome(documents);
-            Dictionary<string, object> beat = new Dictionary<string, object>
+            if (force && !fromHandler && homeFromSidecar)
             {
-                { "connector", "VEGAS" }, { "version", Protocol.Version }, { "updated_utc", DateTime.UtcNow.ToString("o") },
-                { "busy", busy }, { "state", awaiting != null ? "awaiting_approval" : rendering ? "rendering" : busy ? "busy" : "ready" },
-                { "export_mode", session.AutoExport ? "auto" : "approval" }, { "encoder_preference", session.EncoderPreference },
-                { "interpolation", session.Interpolation == 0 ? (object)"off" : session.Interpolation },
-                { "close_media_on_focus_loss", closeMedia }, { "keep_media_open", keepMediaAlwaysOpen }, { "actions", Actions.Supported },
-                { "approval", awaiting == null ? null : awaiting.Summary },
-                { "job_id", IsBusy ? session.JobId : null }, { "action", action },
-                { "job_started_utc", IsBusy ? jobStartedUtc.ToString("o") : null },
-                { "render_percent", rendering && percent >= 0 ? (object)percent : null },
-                { "project_token", session.ProjectToken }, { "interrupted_jobs", recoveredInterrupted.ToArray() },
-                { "interrupted_detail", recoveredDetail.ToArray() },
-                { "process_id", Process.GetCurrentProcess().Id }, { "home", home },
-                { "home_source", homeFromSidecar ? "sidecar" : "environment" }, { "sidecar_home", homeFromSidecar ? sidecarHome : null },
-                { "build_sha256", BuildSha() }, { "reply_pending", pending == null ? null : pending.Id },
-                { "last_scan_utc", lastScanUtc == DateTime.MinValue ? null : lastScanUtc.ToString("o") },
-                { "request_count", requestCount }, { "last_request_id", lastRequestId }, { "last_claim_error", lastClaimError },
-                { "all_files", allFiles }, { "all_entries", allEntries }, { "requests_directory_exists", requestsDirectoryExists },
-                { "request_probe_exists", requestProbeExists }
-            };
-            string path = Path.Combine(home, "heartbeat.json");
-            if (force) Protocol.WriteAtomic(path, beat); else Protocol.WriteAdvisory(path, beat);
+                string current = Protocol.SidecarHome(documents);
+                lock (stateLock) sidecarHome = current;
+            }
+            Dictionary<string, object> beat;
+            lock (stateLock)
+            {
+                if (fromHandler && (!isRunning || !isBusy || session.Action != "render" || awaiting != null)) return null;
+                bool busyNow = isBusy;
+                bool external = !busyNow && externalKind != null;
+                bool rendering = busyNow ? session.Action == "render" && awaiting == null : externalKind == "render";
+                bool busy = busyNow || external;
+                string action = busyNow ? session.Action : external ? (externalKind == "render" ? "vegas_ui" : "vegas_operation") : null;
+                double percent = busyNow ? renderPercent : externalPercent;
+                string[] dialogs = new string[modalDialogs.Length];
+                Array.Copy(modalDialogs, dialogs, modalDialogs.Length);
+                beat = new Dictionary<string, object>
+                {
+                    { "connector", "VEGAS" }, { "version", Protocol.Version }, { "updated_utc", DateTime.UtcNow.ToString("o") },
+                    { "busy", busy }, { "state", awaiting != null ? "awaiting_approval" : rendering ? "rendering" : busy ? "busy" : "ready" },
+                    { "export_mode", session.AutoExport ? "auto" : "approval" }, { "encoder_preference", session.EncoderPreference },
+                    { "interpolation", session.Interpolation == 0 ? (object)"off" : session.Interpolation },
+                    { "close_media_on_focus_loss", closeMedia }, { "keep_media_open", keepMediaAlwaysOpen }, { "actions", Actions.Supported },
+                    { "approval", awaiting == null ? null : awaiting.Summary },
+                    { "job_id", busyNow ? session.JobId : null }, { "action", action },
+                    { "external_title", external ? externalTitle : null },
+                    { "modal_dialogs", dialogs },
+                    { "job_started_utc", busyNow ? jobStartedUtc.ToString("o") : null },
+                    { "render_percent", rendering && percent >= 0 ? (object)percent : null },
+                    { "project_token", session.ProjectToken }, { "interrupted_jobs", recoveredInterrupted.ToArray() },
+                    { "interrupted_detail", recoveredDetail.ToArray() },
+                    { "process_id", Process.GetCurrentProcess().Id }, { "home", home },
+                    { "home_source", homeFromSidecar ? "sidecar" : "environment" }, { "sidecar_home", homeFromSidecar ? sidecarHome : null },
+                    { "build_sha256", null }, { "reply_pending", pending == null ? null : pending.Id },
+                    { "last_scan_utc", lastScanUtc == DateTime.MinValue ? null : lastScanUtc.ToString("o") },
+                    { "request_count", requestCount }, { "last_request_id", lastRequestId }, { "last_claim_error", lastClaimError },
+                    { "all_files", allFiles }, { "all_entries", allEntries }, { "requests_directory_exists", requestsDirectoryExists },
+                    { "request_probe_exists", requestProbeExists }
+                };
+            }
+            beat["build_sha256"] = BuildSha();
+            return beat;
         }
 
         private string ResponsePath(string id) { return Path.Combine(home, "responses", id + ".json"); }
+        private string SpoolPath(string id) { return Path.Combine(home, "processing", id + ".reply"); }
 
-        // A reply always fits MaxJsonBytes: a result that does not is replaced by a small `failed` reply that says
-        // so, keeps the identifying fields, and (for an editing action) states that the edit was applied.
-        private void Reply(string id, string state, object result, string error)
+        // Encodes a reply so it always fits MaxJsonBytes and always serializes cleanly: an oversized or
+        // unserializable result becomes a small `failed` reply that keeps identifying fields and says whether an edit ran.
+        private byte[] EncodeReply(string id, string state, object result, string error, string action)
         {
-            try { Protocol.WriteAtomic(ResponsePath(id), Protocol.Reply(id, state, result, error)); }
+            try { return Protocol.Encode(Protocol.Reply(id, state, result, error)); }
             catch (Protocol.OversizeException)
             {
                 Dictionary<string, object> small = new Dictionary<string, object> { { "oversize", true }, { "original_state", state } };
-                Dictionary<string, object> full = result as Dictionary<string, object>;
-                if (full != null)
-                    foreach (string key in new string[] { "action", "project_token", "revision_before", "revision_after", "timeline_changed", "interrupted", "output_path", "output_exists", "output_bytes" })
-                    {
-                        object value;
-                        if (full.TryGetValue(key, out value) && (value == null || value is string || value is bool || value is int || value is long || value is double)) small[key] = value;
-                    }
-                bool edit = session.Action != null && Actions.Writes(session.Action);
+                CopySafeScalars(result as Dictionary<string, object>, small, false);
+                bool edit = action != null && Actions.Writes(action);
                 string message = state == "completed"
                     ? (edit ? "The command WAS applied, but its receipt exceeded 1 MiB and was not stored. Inspect the timeline with get_project and compare revision_before with revision_after; do not repeat the command."
                             : "The command ran, but its result exceeded 1 MiB and was not stored. Ask again for less data (a smaller limit or offset).")
                     : "The reply exceeded 1 MiB and was cut. " + (error == null ? "" : error.Length > 400 ? error.Substring(0, 400) : error);
-                Protocol.WriteAtomic(ResponsePath(id), Protocol.Reply(id, "failed", small, message));
+                return Protocol.Encode(Protocol.Reply(id, "failed", small, message));
             }
+            catch (Exception serializeError)
+            {
+                Dictionary<string, object> small = new Dictionary<string, object> { { "original_state", state } };
+                CopySafeScalars(result as Dictionary<string, object>, small, true);
+                bool edit = action != null && Actions.Writes(action);
+                string cause = serializeError.GetType().Name + ": " + serializeError.Message;
+                if (cause.Length > 400) cause = cause.Substring(0, 400);
+                string message = state == "completed"
+                    ? (edit ? "The command WAS applied, but its receipt could not be serialized (" + cause + "). Inspect the timeline with get_project; do not repeat the command."
+                            : "The command ran, but its result could not be serialized (" + cause + ").")
+                    : "The reply could not be serialized (" + cause + "). " + (error == null ? "" : error.Length > 400 ? error.Substring(0, 400) : error);
+                return Protocol.Encode(Protocol.Reply(id, "failed", small, message));
+            }
+        }
+
+        private static void CopySafeScalars(Dictionary<string, object> full, Dictionary<string, object> target, bool includeRevision)
+        {
+            if (full == null) return;
+            string[] keys = includeRevision
+                ? new string[] { "action", "project_token", "revision", "revision_before", "revision_after", "timeline_changed", "interrupted", "output_path", "output_exists", "output_bytes" }
+                : new string[] { "action", "project_token", "revision_before", "revision_after", "timeline_changed", "interrupted", "output_path", "output_exists", "output_bytes" };
+            foreach (string key in keys)
+            {
+                object value;
+                if (full.TryGetValue(key, out value) && (value == null || value is string || value is bool || value is int || value is long || value is double)) target[key] = value;
+            }
+        }
+
+        private void Reply(string id, string state, object result, string error)
+        {
+            Protocol.WriteAtomicBytes(ResponsePath(id), EncodeReply(id, state, result, error, session.Action));
         }
 
         private bool HasTerminalResponse(string id)
@@ -675,14 +875,41 @@ namespace CutBridge.VegasConnector
             catch (InvalidOperationException) { return false; }
         }
 
+        private bool TryDeliverSpooled(string id, string requestFile)
+        {
+            string spool = SpoolPath(id);
+            if (!File.Exists(spool)) return false;
+            string state; byte[] bytes;
+            try
+            {
+                Dictionary<string, object> saved = Protocol.ReadObject(spool);
+                if (Protocol.String(saved, "id") != id) { Protocol.DeleteQuietly(spool); return false; }
+                state = Protocol.String(saved, "state");
+                if (state != "completed" && state != "failed") { Protocol.DeleteQuietly(spool); return false; }
+                bytes = File.ReadAllBytes(spool);
+            }
+            catch (Exception) { Protocol.DeleteQuietly(spool); return false; }
+            PendingReply replay = new PendingReply { Id = id, Path = requestFile, State = state, Bytes = bytes };
+            if (TryDeliver(replay))
+            {
+                log("Delivered pending " + state + " reply for " + id + " from previous run.");
+                return true;
+            }
+            lock (stateLock) if (pending == null) pending = replay;
+            log("Pending " + state + " reply for " + id + " is still held; retrying.");
+            return true;
+        }
+
         private void RecoverInterrupted()
         {
-            foreach (string file in Directory.GetFiles(Path.Combine(home, "processing")))
+            string processingDir = Path.Combine(home, "processing");
+            foreach (string file in Directory.GetFiles(processingDir))
             {
                 if (!Protocol.IsRequestFile(file)) continue;
                 string id = Path.GetFileNameWithoutExtension(file);
                 if (!HasTerminalResponse(id))
                 {
+                    if (TryDeliverSpooled(id, file)) continue;
                     // Carry what the running reply recorded so the agent can compare the timeline explicitly.
                     Dictionary<string, object> diagnostic = new Dictionary<string, object> { { "interrupted", true } };
                     try
@@ -708,12 +935,21 @@ namespace CutBridge.VegasConnector
                     else
                         advice = "Connector stopped while this request was processing. Effects are unknown. Compare get_project revision with revision_before and inspect output files before continuing; the request was not replayed.";
                     Reply(id, "failed", diagnostic, advice);
-                    recoveredInterrupted.Add(id);
-                    recoveredDetail.Add(new Dictionary<string, object> { { "id", id }, { "recovered_utc", DateTime.UtcNow.ToString("o") } });
-                    if (recoveredInterrupted.Count > 50) { recoveredInterrupted.RemoveAt(0); recoveredDetail.RemoveAt(0); }
+                    lock (stateLock)
+                    {
+                        recoveredInterrupted.Add(id);
+                        recoveredDetail.Add(new Dictionary<string, object> { { "id", id }, { "recovered_utc", DateTime.UtcNow.ToString("o") } });
+                        if (recoveredInterrupted.Count > 50) { recoveredInterrupted.RemoveAt(0); recoveredDetail.RemoveAt(0); }
+                    }
                 }
+                else if (File.Exists(SpoolPath(id))) Protocol.DeleteQuietly(SpoolPath(id));
                 Protocol.DeleteQuietly(file);
                 log("Recovered interrupted request " + id + " without replay.");
+            }
+            foreach (string spool in Directory.GetFiles(processingDir, "*.reply"))
+            {
+                string id = Path.GetFileNameWithoutExtension(spool);
+                if (!File.Exists(Path.Combine(processingDir, id + ".json"))) Protocol.DeleteQuietly(spool);
             }
         }
 
@@ -749,13 +985,23 @@ namespace CutBridge.VegasConnector
             mutationJustEnded = false;
             mainWindow = MainWindowHandle();
             ReadCloseMedia(false);
-            if (IsBusy && session.Action == "render" && awaiting == null) ServiceRender(false);
-            if (pending != null)
+            bool sidecarChanged = RefreshSidecar();
+            bool dialogsChanged = PollModalDialogs();
+            if (sidecarChanged || dialogsChanged) Heartbeat(true);
+            if (IsBusy && CurrentAction == "render" && AwaitingRender == null) ServiceRender(false);
+            PendingReply currentPending;
+            lock (stateLock) currentPending = pending;
+            if (currentPending != null)
             {
-                if (TryDeliver(pending)) { log("Delivered the pending reply for " + pending.Id + "."); pending = null; }
+                if (TryDeliver(currentPending))
+                {
+                    log("Delivered the pending reply for " + currentPending.Id + ".");
+                    lock (stateLock) pending = null;
+                    Heartbeat(true);
+                }
                 else { Heartbeat(false); return; }
             }
-            if (awaiting != null) { ServiceApproval(); return; }
+            if (AwaitingRender != null) { ServiceApproval(); return; }
             if (IsBusy) { Heartbeat(false); return; }
             // REL-16: VEGAS busy outside CutBridge (UI render or project load): claim nothing, requests stay queued.
             bool externalChanged = PollExternalBusy();
@@ -764,34 +1010,43 @@ namespace CutBridge.VegasConnector
             try
             {
                 string requestDirectory = Path.Combine(home, "requests");
-                requestsDirectoryExists = Directory.Exists(requestDirectory);
-                requestProbeExists = File.Exists(Path.Combine(requestDirectory, "probe.txt"));
+                bool dirExists = Directory.Exists(requestDirectory);
+                bool probeExists = File.Exists(Path.Combine(requestDirectory, "probe.txt"));
                 string[] allRequestFiles = Directory.GetFiles(requestDirectory);
-                allFiles = allRequestFiles.Length;
-                allEntries = Directory.GetFileSystemEntries(requestDirectory).Length;
+                int entryCount = Directory.GetFileSystemEntries(requestDirectory).Length;
                 List<string> pendingFiles = new List<string>();
                 foreach (string candidate in allRequestFiles) if (Protocol.IsRequestFile(candidate)) pendingFiles.Add(candidate);
                 string[] files = pendingFiles.ToArray();
-                lastScanUtc = DateTime.UtcNow; requestCount = files.Length;
+                lock (stateLock)
+                {
+                    requestsDirectoryExists = dirExists; requestProbeExists = probeExists;
+                    allFiles = allRequestFiles.Length; allEntries = entryCount;
+                    lastScanUtc = DateTime.UtcNow; requestCount = files.Length;
+                }
                 Heartbeat(false);
                 Array.Sort(files, StringComparer.Ordinal);
                 foreach (string file in files)
                 {
                     string id = Path.GetFileNameWithoutExtension(file);
-                    lastRequestId = id;
+                    lock (stateLock) lastRequestId = id;
                     string claimed = Path.Combine(home, "processing", id + ".json");
+                    if (File.Exists(claimed)) { SettleExistingProcessing(file, claimed, id); continue; }
                     try { File.Move(file, claimed); }
                     catch (FileNotFoundException error)
                     {
                         string detail = "Claim file not found: " + error.Message + " (source exists: " + File.Exists(file) + ")";
                         if (lastClaimError != detail) log(detail);
-                        lastClaimError = detail;
+                        lock (stateLock) lastClaimError = detail;
                         continue;
                     }
-                    // A fresh request can be held briefly by a scanner; the rename did not happen, so nothing ran. Retry next tick.
-                    catch (IOException error) { DeferClaim(error); break; }
+                    // An existing processing/<id>.json must not starve subsequent requests; only a held source defers.
+                    catch (IOException error)
+                    {
+                        if (File.Exists(claimed)) { SettleExistingProcessing(file, claimed, id); continue; }
+                        DeferClaim(error); break;
+                    }
                     catch (UnauthorizedAccessException error) { DeferClaim(error); break; }
-                    lastClaimError = null;
+                    lock (stateLock) lastClaimError = null;
                     claimedId = id; claimedPath = claimed;
                     break;
                 }
@@ -814,18 +1069,51 @@ namespace CutBridge.VegasConnector
             try { ProcessRequest(claimedPath, claimedId); }
             catch (Exception error)
             {
-                // Unexpected: the request stays in processing (reported failed, effects unknown, on the next start).
-                // Other requests keep flowing; an I/O problem with one mailbox file never stops the connector.
-                IsBusy = false; session.JobId = null; awaiting = null;
+                // Unexpected: write a best-effort failed reply so the job does not hang in `running` until restart.
+                lock (stateLock) { isBusy = false; session.JobId = null; awaiting = null; }
+                Heartbeat(true);
                 log("Unexpected error while handling " + claimedId + ": " + error.Message);
+                try
+                {
+                    if (!HasTerminalResponse(claimedId))
+                    {
+                        byte[] fallback = EncodeReply(claimedId, "failed", null,
+                            "Unexpected connector error while handling this request (" + error.Message + "). Effects may be unknown; inspect get_project before continuing and do not replay automatically.", null);
+                        Protocol.WriteAtomicBytes(ResponsePath(claimedId), fallback);
+                    }
+                    Protocol.DeleteQuietly(claimedPath);
+                }
+                catch (Exception replyError) { log("Could not write fallback failure for " + claimedId + ": " + replyError.Message); }
             }
+        }
+
+        // C8: an existing processing/<id>.json collides with File.Move and would starve the queue if deferred with break.
+        private void SettleExistingProcessing(string requestFile, string processingFile, string id)
+        {
+            try
+            {
+                if (HasTerminalResponse(id))
+                {
+                    Protocol.DeleteQuietly(requestFile);
+                    Protocol.DeleteQuietly(processingFile);
+                    log("Skipped duplicate request " + id + " (processing file and terminal reply already exist).");
+                    return;
+                }
+                byte[] failed = EncodeReply(id, "failed", null, "A prior processing file already exists for this request ID. Effects are unknown; request not replayed.", null);
+                Protocol.WriteAtomicBytes(ResponsePath(id), failed);
+                Protocol.DeleteQuietly(requestFile);
+                Protocol.DeleteQuietly(processingFile);
+                log("Failed duplicate request " + id + " (orphan processing file existed); not replayed.");
+            }
+            catch (IOException error) { log("Could not settle duplicate request " + id + " (" + error.Message + "); skipped for now."); }
+            catch (UnauthorizedAccessException error) { log("Could not settle duplicate request " + id + " (" + error.Message + "); skipped for now."); }
         }
 
         private void DeferClaim(Exception error)
         {
             string detail = "Claim deferred: " + error.Message;
             if (lastClaimError != detail) log(detail);
-            lastClaimError = detail;
+            lock (stateLock) lastClaimError = detail;
         }
 
         private string ReadRevision()
@@ -848,16 +1136,19 @@ namespace CutBridge.VegasConnector
             catch (IOException error) { log("Reply for " + id + " not written yet (" + error.Message + "); request left in processing."); return; }
             catch (UnauthorizedAccessException error) { log("Reply for " + id + " not written yet (" + error.Message + "); request left in processing."); return; }
             lock (progressLock) { progressPercent = -1; progressThread = 0; lastServiceMs = clock.ElapsedMilliseconds; }
-            externalKind = null; externalPercent = -1;
-            IsBusy = true; renderPercent = -1; jobStartedUtc = claimedUtc;
-            session.JobId = id; session.Action = null; session.RevisionBefore = null;
+            lock (stateLock)
+            {
+                externalKind = null; externalPercent = -1; externalTitle = null;
+                isBusy = true; renderPercent = -1; jobStartedUtc = claimedUtc;
+                session.JobId = id; session.Action = null; session.RevisionBefore = null;
+            }
             string action = null;
             try
             {
                 Dictionary<string, object> request = Protocol.ReadObject(path);
                 DateTime expires = Protocol.Expiry(request, id);
                 action = Protocol.String(request, "action");
-                session.Action = action;
+                lock (stateLock) session.Action = action;
                 session.RequestCreatedUtc = Protocol.UtcTime(Protocol.String(request, "created_utc"));
                 if (session.RequestCreatedUtc.AddMilliseconds(5) < startedUtc)
                     throw new ArgumentException("The connector restarted before this request was claimed; it was not executed. Inspect get_project and submit the command again.");
@@ -900,7 +1191,7 @@ namespace CutBridge.VegasConnector
                 Finish(id, path, "failed", null, "The request could not be processed and nothing was executed: " + error.Message);
                 log("Failed request " + id + ": " + error.Message);
             }
-            finally { if (IsBusy && awaiting == null) { IsBusy = false; session.JobId = null; Heartbeat(true); } }
+            finally { bool clear; lock (stateLock) { clear = isBusy && awaiting == null; if (clear) { isBusy = false; session.JobId = null; } } if (clear) Heartbeat(true); }
         }
 
         private void Run(string id, string path, string action, Dictionary<string, object> parameters, DateTime deadline)
@@ -939,7 +1230,7 @@ namespace CutBridge.VegasConnector
             object start, duration;
             if (summary.TryGetValue("requested_start", out start) && start != null) parameters["start"] = start;
             if (summary.TryGetValue("requested_duration", out duration) && duration != null) parameters["duration"] = duration;
-            awaiting = new Awaiting { Id = id, Path = path, Parameters = parameters, Summary = summary, SinceMs = clock.ElapsedMilliseconds };
+            lock (stateLock) awaiting = new Awaiting { Id = id, Path = path, Parameters = parameters, Summary = summary, SinceMs = clock.ElapsedMilliseconds };
             try
             {
                 Reply(id, "running", new Dictionary<string, object>
@@ -966,7 +1257,9 @@ namespace CutBridge.VegasConnector
 
         private void EndAwaiting(string error, string outcome)
         {
-            Awaiting held = awaiting; awaiting = null;
+            Awaiting held;
+            lock (stateLock) { held = awaiting; awaiting = null; }
+            if (held == null) return;
             // For the agent the job still ends "failed" (a terminal state it already handles); the panel counts it as declined.
             bool declined = outcome != "not_asked";
             Finish(held.Id, held.Path, "failed", new Dictionary<string, object>
@@ -980,10 +1273,12 @@ namespace CutBridge.VegasConnector
         // project checks still apply: a render whose project was closed or replaced while it waited is refused.
         private void RunApproved()
         {
-            Awaiting held = awaiting; awaiting = null;
+            Awaiting held;
+            lock (stateLock) { held = awaiting; awaiting = null; }
+            if (held == null) return;
             DateTime now = DateTime.UtcNow;
             lock (progressLock) { progressPercent = -1; progressThread = 0; lastServiceMs = clock.ElapsedMilliseconds; }
-            renderPercent = -1; jobStartedUtc = now;
+            lock (stateLock) { renderPercent = -1; jobStartedUtc = now; }
             try
             {
                 try
@@ -1002,34 +1297,50 @@ namespace CutBridge.VegasConnector
                 Heartbeat(true); log("Running render (" + held.Id + ").");
                 Run(held.Id, held.Path, "render", held.Parameters, Protocol.ExecutionDeadline(now, now));
             }
-            finally { if (IsBusy && awaiting == null) { IsBusy = false; session.JobId = null; Heartbeat(true); } }
+            finally { bool clear; lock (stateLock) { clear = isBusy && awaiting == null; if (clear) { isBusy = false; session.JobId = null; } } if (clear) Heartbeat(true); }
         }
 
         // Publish idle before the terminal reply: an agent that reads the reply can submit at once.
-        // Never throws: a reply that cannot be written is retried by Tick, and processing/<id>.json stays until it is.
+        // Never throws: a reply that cannot be written is spooled and retried by Tick, and processing/<id>.json stays until it is.
         private void Finish(string id, string path, string state, object result, string error, string declined = null)
         {
-            mutationJustEnded = session.Action != null && Actions.Changes(session.Action);
-            IsBusy = false; session.JobId = null; jobEndedMs = clock.ElapsedMilliseconds; Heartbeat(true);
-            if (state == "completed") CompletedJobs++; else if (declined != null) DeclinedJobs++; else FailedJobs++;
-            History.Add(new JobRecord { Action = session.Action, Started = jobStartedUtc, Ended = DateTime.UtcNow, Ok = state == "completed", Declined = declined });
+            string action;
+            lock (stateLock)
+            {
+                action = session.Action;
+                mutationJustEnded = action != null && Actions.Changes(action);
+                isBusy = false; session.JobId = null; jobEndedMs = clock.ElapsedMilliseconds;
+            }
+            Heartbeat(true);
+            byte[] encoded = EncodeReply(id, state, result, error, action);
+            bool finalOk = state == "completed" && !EncodingFailed(encoded);
+            if (finalOk) CompletedJobs++; else if (declined != null) DeclinedJobs++; else FailedJobs++;
+            History.Add(new JobRecord { Action = action, Started = jobStartedUtc, Ended = DateTime.UtcNow, Ok = finalOk, Declined = declined });
             if (History.Count > 80) History.RemoveAt(0);
-            PendingReply reply = new PendingReply { Id = id, Path = path, State = state, Result = result, Error = error, Action = session.Action };
+            PendingReply reply = new PendingReply { Id = id, Path = path, State = finalOk ? "completed" : "failed", Result = result, Error = error, Action = action, Bytes = encoded };
             if (!TryDeliver(reply))
             {
-                pending = reply;
-                log("The " + state + " reply for " + id + " could not be written; retrying. The request stays in processing until it is.");
+                try { Protocol.WriteAtomicBytes(SpoolPath(id), encoded); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                lock (stateLock) pending = reply;
+                log("The " + reply.State + " reply for " + id + " could not be written; retrying. The request stays in processing until it is.");
                 Heartbeat(true);
             }
         }
 
+        private static bool EncodingFailed(byte[] encoded)
+        {
+            string head = Encoding.UTF8.GetString(encoded, 0, Math.Min(encoded.Length, 96));
+            return head.Contains("\"state\":\"failed\"");
+        }
+
         private bool TryDeliver(PendingReply reply)
         {
-            string keep = session.Action; session.Action = reply.Action;
-            try { Reply(reply.Id, reply.State, reply.Result, reply.Error); }
+            try { Protocol.WriteAtomicBytes(ResponsePath(reply.Id), reply.Bytes); }
             catch (IOException) { return false; }
             catch (UnauthorizedAccessException) { return false; }
-            finally { session.Action = keep; }
+            if (File.Exists(SpoolPath(reply.Id))) Protocol.DeleteQuietly(SpoolPath(reply.Id));
             if (!Protocol.DeleteQuietly(reply.Path)) log("Left " + reply.Id + " in processing (file held); its terminal reply is written.");
             if (File.Exists(CancelPath(reply.Id))) Protocol.DeleteQuietly(CancelPath(reply.Id));
             return true;

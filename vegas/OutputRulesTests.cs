@@ -64,6 +64,8 @@ namespace CutBridge.VegasConnector
                 UndoBlocks();
                 Palette();
                 Merge();
+                Containers(directory);
+                SnapshotAndPanelRules();
                 Console.WriteLine("OutputRules checks passed: " + checks);
                 return 0;
             }
@@ -250,8 +252,9 @@ namespace CutBridge.VegasConnector
                 Assert(OutputRules.Mp4Problem(mp4, ".MOV") == null, "moov first is fine");
                 File.WriteAllBytes(mp4, new byte[] { 0, 0, 0, 4, 1, 2, 3, 4 });
                 Assert(OutputRules.Mp4Problem(mp4, ".mp4").Contains("atom of 4 bytes"), "malformed atom named");
-                Assert(OutputRules.Mp4Problem(mp4, ".wav") == null && OutputRules.Mp4Problem(mp4, ".avi") == null, "other containers are not judged");
-                Assert(OutputRules.Mp4Problem(mp4 + ".missing", ".mp4") == null, "unreadable file is left to the other checks");
+                Assert(OutputRules.Mp4Problem(mp4, ".wav") == null, "non-video containers are not judged");
+                Assert(OutputRules.Mp4Problem(mp4, ".avi") != null, "corrupt avi is rejected");
+                Assert(OutputRules.Mp4Problem(mp4 + ".missing", ".mp4") != null, "missing file is not reported readable");
             }
             finally { try { File.Delete(mp4); } catch (IOException) { } }
             // CB-03: effect parameter values enter the fingerprint culture-free and unambiguous.
@@ -505,6 +508,114 @@ namespace CutBridge.VegasConnector
             }
             foreach (int[] pair in Theme.FilledPairs)
                 Assert(Theme.Contrast(pair[0], pair[1]) >= 4.5, "text " + pair[0].ToString("X6") + " on its fill " + pair[1].ToString("X6") + " is below 4.5:1");
+        }
+
+        private static byte[] Le32(uint value)
+        {
+            return new byte[] { (byte)(value & 0xFF), (byte)((value >> 8) & 0xFF), (byte)((value >> 16) & 0xFF), (byte)((value >> 24) & 0xFF) };
+        }
+
+        private static void Containers(string directory)
+        {
+            // C4: AVI (RIFF/AVI with hdrl and movi, including odd-sized chunk padding).
+            string avi = Path.Combine(directory, "sample.avi");
+            byte[] hdrl = Encoding.ASCII.GetBytes("LIST").Concat(Le32(13)).Concat(Encoding.ASCII.GetBytes("hdrl123456789")).Concat(new byte[] { 0 }).ToArray();
+            byte[] movi = Encoding.ASCII.GetBytes("LIST").Concat(Le32(8)).Concat(Encoding.ASCII.GetBytes("movi0000")).ToArray();
+            byte[] aviBody = Encoding.ASCII.GetBytes("AVI ").Concat(hdrl).Concat(movi).ToArray();
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("RIFF").Concat(Le32((uint)aviBody.Length)).Concat(aviBody).ToArray());
+            Assert(OutputRules.Mp4Problem(avi, ".avi") == null, "valid AVI passes");
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("RIFF").Concat(Le32((uint)(aviBody.Length + 20))).Concat(aviBody).ToArray());
+            Assert(OutputRules.Mp4Problem(avi, ".avi") != null, "truncated AVI fails");
+            byte[] noMovi = Encoding.ASCII.GetBytes("AVI ").Concat(hdrl).ToArray();
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("RIFF").Concat(Le32((uint)noMovi.Length)).Concat(noMovi).ToArray());
+            Assert(OutputRules.Mp4Problem(avi, ".avi") != null, "AVI without movi fails");
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("NOT_RIFF_DATA_00"));
+            Assert(OutputRules.Mp4Problem(avi, ".avi") != null, "garbage AVI fails");
+
+            // C4: MKV / WebM (EBML header + Matroska Segment).
+            string mkv = Path.Combine(directory, "sample.mkv");
+            byte[] ebml = new byte[] { 0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01 };
+            byte[] segment = new byte[] { 0x18, 0x53, 0x80, 0x67, 0x85, 0x15, 0x49, 0xA9, 0x66, 0x80 };
+            File.WriteAllBytes(mkv, ebml.Concat(segment).ToArray());
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") == null && OutputRules.Mp4Problem(mkv, ".webm") == null, "valid MKV/WebM passes");
+            byte[] voidEl = new byte[] { 0xEC, 0x82, 0x00, 0x00 };
+            byte[] unknownSeg = new byte[] { 0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x15, 0x49, 0xA9, 0x66, 0x80 };
+            File.WriteAllBytes(mkv, ebml.Concat(voidEl).Concat(unknownSeg).ToArray());
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") == null, "MKV with Void and unknown-size Segment passes");
+            File.WriteAllBytes(mkv, ebml);
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") != null, "MKV without Segment fails");
+            File.WriteAllBytes(mkv, new byte[] { 0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01, 0x18, 0x53, 0x80, 0x67, 0x90, 0x00 });
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") != null, "truncated MKV Segment fails");
+            File.WriteAllBytes(mkv, new byte[] { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 });
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") != null, "garbage MKV fails");
+
+            // C4: MXF (SMPTE ST 377-1 Header Partition Pack KLV, optional run-in, BER length >= 88).
+            string mxf = Path.Combine(directory, "sample.mxf");
+            byte[] mxfKey = new byte[] { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02, 0x04, 0x00 };
+            byte[] mxfBody = new byte[88];
+            File.WriteAllBytes(mxf, mxfKey.Concat(new byte[] { 0x81, 88 }).Concat(mxfBody).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") == null, "valid MXF passes");
+            File.WriteAllBytes(mxf, new byte[32].Concat(mxfKey).Concat(new byte[] { 88 }).Concat(mxfBody).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") == null, "valid MXF with run-in and short BER length passes");
+            File.WriteAllBytes(mxf, mxfKey.Concat(new byte[] { 0x81, 88 }).Concat(new byte[20]).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") != null, "truncated MXF Partition Pack fails");
+            File.WriteAllBytes(mxf, mxfKey.Concat(new byte[] { 40 }).Concat(new byte[100]).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf").Contains("too short"), "short MXF Partition Pack (<88 bytes) fails");
+            byte[] mxfFooterKey = new byte[] { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x04, 0x04, 0x00 };
+            byte[] headerWithFooter = new byte[88];
+            headerWithFooter[31] = 106; // FooterPartition offset = 16 + 2 + 88 = 106
+            byte[] completeMxf = mxfKey.Concat(new byte[] { 0x81, 88 }).Concat(headerWithFooter).Concat(mxfFooterKey).Concat(new byte[] { 88 }).Concat(new byte[88]).ToArray();
+            File.WriteAllBytes(mxf, completeMxf);
+            Assert(OutputRules.ContainerProblem(mxf, ".mxf") == null, "valid MXF with Footer Partition Pack passes");
+            File.WriteAllBytes(mxf, completeMxf.Take(120).ToArray());
+            Assert(OutputRules.ContainerProblem(mxf, ".mxf").Contains("Footer"), "MXF truncated before Footer Partition Pack fails");
+            File.WriteAllBytes(mxf, new byte[120]);
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") != null, "garbage MXF fails");
+
+            // C4: MP4 truncated atom and 64-bit extended size (size == 1).
+            string mp4Edge = Path.Combine(directory, "edge.mp4");
+            byte[] ftyp = new byte[] { 0, 0, 0, 12, (byte)'f', (byte)'t', (byte)'y', (byte)'p', 0, 0, 0, 0 };
+            byte[] moov = new byte[] { 0, 0, 0, 8, (byte)'m', (byte)'o', (byte)'o', (byte)'v' };
+            byte[] mdat64 = new byte[] { 0, 0, 0, 1, (byte)'m', (byte)'d', (byte)'a', (byte)'t', 0, 0, 0, 0, 0, 0, 0, 20, 1, 2, 3, 4 };
+            File.WriteAllBytes(mp4Edge, ftyp.Concat(mdat64).Concat(moov).ToArray());
+            Assert(OutputRules.ContainerProblem(mp4Edge, ".mp4") == null, "valid 64-bit mp4 atom passes");
+            byte[] truncMdat = new byte[] { 0, 0, 0, 99, (byte)'m', (byte)'d', (byte)'a', (byte)'t', 1, 2, 3, 4 };
+            File.WriteAllBytes(mp4Edge, ftyp.Concat(moov).Concat(truncMdat).ToArray());
+            Assert(OutputRules.ContainerProblem(mp4Edge, ".mp4").Contains("truncated"), "truncated mp4 atom after moov fails");
+
+            // C5: a held file is retried; still held, it is not refused (the render path deletes what is refused).
+            string lockedMp4 = Path.Combine(directory, "locked.mp4");
+            byte[] validMp4 = ftyp.Concat(moov).ToArray();
+            File.WriteAllBytes(lockedMp4, validMp4);
+            using (new FileStream(lockedMp4, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Assert(OutputRules.ContainerProblem(lockedMp4, ".mp4", 2) == null, "a held mp4 is left to the other checks: refusing it would delete a finished render");
+            File.WriteAllBytes(lockedMp4, ftyp);   // no moov: only the retry can see it
+            FileStream transient = new FileStream(lockedMp4, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Thread releaser = new Thread(delegate() { Thread.Sleep(120); transient.Dispose(); });
+            releaser.Start();
+            try { Assert(OutputRules.ContainerProblem(lockedMp4, ".mp4") != null, "a broken mp4 held for a moment is still refused once released"); }
+            finally { releaser.Join(10000); }
+        }
+
+        private static void SnapshotAndPanelRules()
+        {
+            // C6: flat frame OR non-flat frame matching a previous snapshot batch after a change or at another timestamp triggers retake.
+            Dictionary<string, double> previous = new Dictionary<string, double>(StringComparer.Ordinal) { { "hashA", 5.0 }, { "hashB", 10.0 } };
+            Assert(OutputRules.ShouldRetakeSnapshot(0.5, "hashNew", previous, "rev1", "rev1", 1.0), "flat picture always retaken");
+            Assert(!OutputRules.ShouldRetakeSnapshot(40.0, "hashNew", previous, "rev1", "rev2", 5.0), "new non-flat picture not retaken");
+            Assert(OutputRules.ShouldRetakeSnapshot(40.0, "hashA", previous, "rev1", "rev1", 7.0), "previous batch frame at a different timestamp triggers retake");
+            Assert(OutputRules.ShouldRetakeSnapshot(40.0, "hashA", previous, "rev1", "rev2", 5.0), "previous batch frame after a revision change triggers retake");
+            Assert(!OutputRules.ShouldRetakeSnapshot(40.0, "hashA", previous, "rev1", "rev1", 5.0), "same frame at same timestamp and unchanged revision does not waste a retake");
+            Assert(!OutputRules.ShouldRetakeSnapshot(40.0, "hashA", null, null, "rev1", 5.0), "first batch with no history does not retake non-flat frame");
+
+            // C11: Stop and panel close are allowed while a render waits for approval, blocked only while a command actively runs.
+            Assert(OutputRules.CanStopConnector(false, false, false), "stopped connector can start");
+            Assert(OutputRules.CanStopConnector(true, false, false), "idle running connector can stop");
+            Assert(OutputRules.CanStopConnector(true, true, true), "awaiting-approval render can stop");
+            Assert(!OutputRules.CanStopConnector(true, true, false), "actively executing command blocks stop");
+            Assert(OutputRules.CanClosePanel(false, false), "idle panel can close");
+            Assert(OutputRules.CanClosePanel(true, true), "panel awaiting render approval can close");
+            Assert(!OutputRules.CanClosePanel(true, false), "panel blocks close while a command executes");
         }
     }
 }
