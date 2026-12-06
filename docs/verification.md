@@ -1,5 +1,57 @@
 # Verification record
 
+## Connector hardening and passage sheets, live check 2026-12-06 (connector 069dab81, VEGAS Pro 23)
+
+Sources at `4d6cbcb`, CutBridge 0.8.0. `scripts/Install-Vegas.ps1` with VEGAS closed: exit 0, the installed
+`CutBridge.Vegas.dll` has the same SHA-256 as the fresh build (`069dab81…855ea`), the previous one saved under `work/`.
+A second run: "Already installed", no new backup (live check 1, first two parts; the third, a DLL held open, not run).
+VEGAS 23.0.0.302 then opened by the user on an empty unsaved project (1920x1080, 29.97 fps), CutBridge panel open. The
+running MCP server was older than the sources (`restart_needed: true`), so every call below went through the current
+code on disk (`cutbridge.bridge.Bridge`). No image was opened; `media_transfer` is `none`.
+
+Passed in VEGAS:
+
+- Heartbeat: `build_sha256` equals the build; `all_files`, `all_entries`, `requests_directory_exists` and
+  `request_probe_exists` are gone. `python -m cutbridge --status` exit 0, `ready`.
+- `scripts/smoke-vegas.py --edit-empty-project`: `connection`, `edit_split` and `delete` passed (no `--save`, so no
+  save or render).
+- Track mute and solo: each `get_project` track carries `mute` and `solo`. The user clicked Mute on an adjustment track
+  and on an audio track, and Solo on two video tracks: `get_project` showed exactly those states, and the revision
+  changed (`615efaca…` to `b116d0c7…`) with no CutBridge job in between. Mute on a plain video track not clicked.
+- Panel closed and reopened by the user: the connector came back `ready` in the same VEGAS process with a new
+  `project_token` (live check 3, token part).
+- Failed mutation and undo (live check 6, REL-11): `add_effect` Brightness and Contrast (J1), then `add_effect` with an
+  unknown parameter failed with the list of real parameters, `revision_before == revision_after`, `timeline_changed:
+  false`, still one effect; `undo_last(J1)` completed (`restored: null`), the effect gone and the revision back to the
+  one before J1; a repeated `undo_last(J1)` refused.
+- Pan/crop `replace: true` with a keyframe at 99 s on a 5 s event: refused before any change (revision and keyframes
+  unchanged). The rollback path behind it was therefore not reached.
+- Track insertion: `add_generated insert_at: 1`, `add_clips insert_video_track: 2` and `add_adjustment_track index: 0`
+  put the new track at exactly that index; `insert_at` without `expected_revision` is refused by the server.
+- `vegas_preflight`: gaps 0-10 s and 15-20 s reported as problems; a 1920x1080 pan/crop box on a 1280x720 source as
+  `foreign_size_box`; a 1080p template adds nothing, a portrait or 720p template adds `template_size_mismatch` as a
+  warning (the project had no Track Motion, so the problem case was not exercised). 0.2 to 0.4 s per call.
+- `scripts/verify-render.py`, export mode approval: 6/6. The script printed its approval notice at start,
+  `WAITING FOR APPROVAL: <file> (<template>) - click Export in the CutBridge panel (job …)` once per render, and
+  "Approved; waiting for vegas_render to finish..." after each click. A render cancelled at 5 % failed and left no file.
+- `scripts/verify-targets.py`: 16/16. Stable event ids across insertion; stale index, stale `expected_revision`, foreign
+  `project_token` and deleted id refused without change; 771 events over 2 pages with unique ids (no oversize reply at
+  that size); a 2 s WAV region render; a 40 s render whose status stayed `rendering` (20 samples, heartbeat age at most
+  2.1 s, never `uncertain`). The user had switched Auto export on before this script, so its renders did not wait.
+
+Passed with the real FFmpeg on `work/live-fixtures` (Python only, not a VEGAS check):
+
+- `cutbridge_contact_sheet fps`: `clip_a.mp4` at 30 shows its 150 frames once each over 5 chained sheets;
+  `clip_1080p60.mp4` at 30 shows 300 real frames in order; `vfr.mp4` at 12 shows 65 real frames in order;
+  `dual_audio.mp4` gives null `levels_db` (silent first stream) and `notes` names the 2 streams; `long_clip.mp4` (10 fps)
+  refuses 12 with the value to use.
+- Live check 12, `cutbridge_check_render`: the one-frame black interval at 2.0 s in `black_flash.mp4`; `truncated.mp4`
+  `ok: false` (6 decode errors, 3.947 of 9.993 s); `dual_audio.mp4` warns about its second stream.
+
+Not run: `scripts/verify-creative.py` (needs a 1080p60 rush), live checks 2, 4, 5, 8, 10, 11, 13 to 17 and 19, and an
+edit receipt over 1 MiB. Cleanup: the test projects were replaced by new empty ones with `vegas_new_project
+discard_changes: true` on the user's instruction; the project left by `verify-targets.py` is open and unsaved.
+
 ## A black outline on subtitles, 2026-11-13 (connector 9587f3bc, VEGAS Pro 23)
 
 White subtitles over a white Solid Color, ink measured through FFmpeg (dark pixels, luma under 64, and the median length of
