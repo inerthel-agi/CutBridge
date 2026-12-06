@@ -48,7 +48,7 @@ Fixtures (in `work/live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
 | 15 | Render started from the VEGAS UI (REL-16) | Render from File > Render As while the connector is idle; read `cutbridge_status`. | Record the state: it must not claim `ready` during the render. |
 | 16 | Window at 100/125/150 % (UX-08/09, REL-19) | Change Windows scaling, reopen the window, read the DPI probe line; Tab, Space, Enter on the buttons and chips; note the thread id logged for `RenderProgress`. | Record awareness, clipping, keyboard behaviour and the thread id. |
 | 17 | Modal-dialog format (PROTO-05) | Do this last. Ask for `add_clips` with `png_in_mov.mov`. | The server refuses it before import. If you force it through, VEGAS opens a modal dialog: click it away and note what happened. |
-| 18 | Live scripts | `python scripts/smoke-vegas.py --edit-empty-project`, then `verify-render.py`, `verify-targets.py`, `verify-creative.py --rush <a clip> --sections audio` | `connection: passed`; no section skipped without a `SKIPPED:` line. |
+| 18 | Live scripts | `python scripts/smoke-vegas.py --edit-empty-project`, then `verify-render.py`, `verify-targets.py`, `verify-creative.py --rush <a clip> --sections audio` | `connection: passed`; no section skipped without a `SKIPPED:` line. With `export_mode: approval` (default), each script prints a notice at startup and prompts when a render waits for Export in the CutBridge panel. |
 | 19 | GPU encoder (REL-22) | Render the same project with an NVENC template and a CPU one. | NVENC is clearly faster; record both durations and the real-time factor. |
 
 ## Re-check session (after the Lot 3b fixes)

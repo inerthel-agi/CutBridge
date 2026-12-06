@@ -69,16 +69,30 @@ namespace CutBridge.VegasConnector
                 File.WriteAllText(Path.Combine(home, "requests", "probe.txt"), "diagnostic marker");
                 File.WriteAllText(Path.Combine(home, "requests", "invalid.json"), "not a request");
                 File.WriteAllText(Path.Combine(home, "requests", "0123456789abcdef0123456789abcdef.json.tmp"), "not published");
+                Directory.CreateDirectory(Path.Combine(home, "requests", "stray-dir"));
                 first.Tick();
                 // Force a fresh heartbeat without waiting for the normal two-second interval.
                 first.Stop(); first.Start(); first.Tick();
                 Dictionary<string, object> diagnostics = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
                 Assert(first.IsRunning, "non-request files excluded without failure");
-                Assert(Protocol.Integer(diagnostics, "request_count", 0, Int32.MaxValue, -1) == 0
-                    && Protocol.Integer(diagnostics, "all_files", 0, Int32.MaxValue, -1) >= 3, "diagnostics distinguish files from valid requests");
-                Assert(Protocol.Boolean(diagnostics, "request_probe_exists", false), "diagnostic marker visible by direct file lookup");
+                Assert(Protocol.Integer(diagnostics, "request_count", 0, Int32.MaxValue, -1) == 0, "non-request files do not count as pending requests");
+                Assert(!diagnostics.ContainsKey("all_files") && !diagnostics.ContainsKey("all_entries")
+                    && !diagnostics.ContainsKey("requests_directory_exists") && !diagnostics.ContainsKey("request_probe_exists"),
+                    "D1: removed diagnostic scan fields are omitted from heartbeat.json");
+                Assert(File.Exists(Path.Combine(home, "requests", "probe.txt")), "non-json file untouched");
                 Assert(File.Exists(Path.Combine(home, "requests", "invalid.json")), "invalid filename untouched");
                 Assert(File.Exists(Path.Combine(home, "requests", "0123456789abcdef0123456789abcdef.json.tmp")), "unpublished temporary sibling untouched");
+                // Uppercase .JSON request filename is still discovered by the single *.json scan.
+                string upperExpired = "2123456789abcdef0123456789abcdef";
+                Protocol.WriteAtomic(Path.Combine(home, "requests", upperExpired + ".JSON"), new Dictionary<string, object>
+                {
+                    { "id", upperExpired }, { "created_utc", DateTime.UtcNow.AddMinutes(-2).ToString("o") },
+                    { "expires_utc", DateTime.UtcNow.AddMinutes(-1).ToString("o") }, { "action", "get_project" },
+                    { "params", new Dictionary<string, object>() }
+                });
+                first.Tick();
+                Assert(Protocol.String(Protocol.ReadObject(Path.Combine(home, "responses", upperExpired + ".json")), "state") == "failed",
+                    "D1: uppercase .JSON request still claimed by single *.json scan");
 
                 string expired = "0123456789abcdef0123456789abcdef";
                 Protocol.WriteAtomic(Path.Combine(home, "requests", expired + ".json"), new Dictionary<string, object>
@@ -404,10 +418,10 @@ namespace CutBridge.VegasConnector
                 Assert(Protocol.String(Response(home, lapsing), "state") == "failed" && Protocol.String(Response(home, lapsing), "error").Contains("expired") && executed == 0, "queued request expiry still applies after an external busy period");
                 bridge.MainWindowTitle = null;
 
-                // REL-05: a 2 MiB result becomes a small failed reply; the connector keeps running.
+                // REL-05 & N1: a 2 MiB result becomes a small failed reply keeping revision and revision_before; the connector keeps running.
                 bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
                 {
-                    return new Dictionary<string, object> { { "action", action }, { "revision_before", "aa" }, { "blob", new string('x', 2 * Protocol.MaxJsonBytes) } };
+                    return new Dictionary<string, object> { { "action", action }, { "revision_before", "aa" }, { "revision", "bb" }, { "blob", new string('x', 2 * Protocol.MaxJsonBytes) } };
                 };
                 bridge.RevisionReader = delegate { return "aa"; };
                 string big = Submit(home, "get_project", none, 0, 120);
@@ -419,7 +433,11 @@ namespace CutBridge.VegasConnector
                 string bigEdit = Submit(home, "delete_event", none, 0, 120);
                 bridge.Tick();
                 reply = Response(home, bigEdit);
-                Assert(Protocol.String(reply, "error").Contains("WAS applied") && Protocol.String(Protocol.Object(reply["result"], "result"), "revision_before") == "aa", "oversize edit receipt says the edit was applied and keeps revision_before");
+                Dictionary<string, object> bigEditResult = Protocol.Object(reply["result"], "result");
+                Assert(Protocol.String(reply, "error").Contains("WAS applied") && Protocol.String(reply, "error").Contains("compare revision_before with revision")
+                    && !Protocol.String(reply, "error").Contains("revision_after")
+                    && Protocol.String(bigEditResult, "revision_before") == "aa" && Protocol.String(bigEditResult, "revision") == "bb",
+                    "N1: oversize edit receipt says the edit was applied and keeps both revision_before and revision");
 
                 // C3: an unexpected non-I/O serializer exception must still write a terminal failed reply and clear processing.
                 bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline) { return new ExplodingResult(); };

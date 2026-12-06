@@ -25,25 +25,52 @@ def main():
     arguments = parser.parse_args()
     bridge = Bridge(arguments.home)
 
-    def execute(tool, params):
+    def execute(tool, params, timeout=60, approval_timeout=1860):
         receipt = bridge.call(tool, params)
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + timeout
+        approval_deadline = None
+        announced_approval = False
+        awaiting = False
         result = {}
-        while time.monotonic() < deadline:
+        while time.monotonic() < (approval_deadline if awaiting else deadline):
             result = bridge.job_status(receipt['job_id'])
             if result['state'] == 'completed':
                 return result['result']
             if result['state'] == 'failed':
                 raise ToolError(f"{tool}: {result.get('error')}")
+            if result.get('connector_state') == 'interrupted':
+                raise ToolError(f"{tool}: connector interrupted ({result.get('detail') or 'stopped'}); "
+                                f"job_id {receipt['job_id']} has unknown effects, never replay it automatically")
+            payload = result.get('result')
+            held = result['state'] == 'running' and isinstance(payload, dict) and payload.get('awaiting_approval') is True
+            if held:
+                if not announced_approval:
+                    card = payload.get('render') if isinstance(payload.get('render'), dict) else {}
+                    target = card.get('file_name') or params.get('path') or tool
+                    tpl = f" ({card['template']})" if card.get('template') else ''
+                    print(f"WAITING FOR APPROVAL: {target}{tpl} - click Export in the CutBridge panel (job {receipt['job_id']}).", flush=True)
+                    announced_approval = True
+                if not awaiting:
+                    awaiting = True
+                    approval_deadline = time.monotonic() + approval_timeout
+            elif awaiting:
+                awaiting = False
+                deadline = time.monotonic() + timeout
+                print(f"Approved; waiting for {tool} to finish...", flush=True)
             time.sleep(0.2)
-        raise ToolError(f"{tool}: still unresolved after 60 seconds (last job state: {result.get('state')}, "
+        if awaiting:
+            raise ToolError(f"{tool}: still awaiting approval in the CutBridge panel after {approval_timeout} seconds "
+                            f"(job_id {receipt['job_id']}); click Export or Refuse, never replay it automatically")
+        raise ToolError(f"{tool}: still unresolved after {timeout} seconds (last job state: {result.get('state')}, "
                         f"job_id {receipt['job_id']}); it may still run, so never replay it automatically")
 
     status = bridge.status()
-    print('status: ' + json.dumps(status, ensure_ascii=False, indent=2))
+    print('status: ' + json.dumps(status, ensure_ascii=False, indent=2), flush=True)
     if not status['online']:
         raise ToolError(f"Connector not online (state: {status['state']}, home: {status['home']}). "
                         'Open VEGAS and Tools > Extensions > CutBridge; the window footer must show the same home.')
+    if arguments.edit_empty_project and arguments.save and status.get('export_mode') == 'approval':
+        print('NOTE: export_mode is approval; the render will wait for Export in the CutBridge panel.', flush=True)
     project = execute('vegas_get_project', {})
     report = {'connection': 'passed', 'project': project}
     if not arguments.edit_empty_project:

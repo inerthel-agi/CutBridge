@@ -79,8 +79,6 @@ namespace CutBridge.VegasConnector
         private DateTime jobStartedUtc;
         private double renderPercent = -1;
         private int requestCount;
-        private int allFiles, allEntries;
-        private bool requestsDirectoryExists, requestProbeExists;
         private string lastRequestId;
         private string lastClaimError;
         private string sidecarHome, loggedMismatch;
@@ -800,9 +798,7 @@ namespace CutBridge.VegasConnector
                     { "home_source", homeFromSidecar ? "sidecar" : "environment" }, { "sidecar_home", homeFromSidecar ? sidecarHome : null },
                     { "build_sha256", null }, { "reply_pending", pending == null ? null : pending.Id },
                     { "last_scan_utc", lastScanUtc == DateTime.MinValue ? null : lastScanUtc.ToString("o") },
-                    { "request_count", requestCount }, { "last_request_id", lastRequestId }, { "last_claim_error", lastClaimError },
-                    { "all_files", allFiles }, { "all_entries", allEntries }, { "requests_directory_exists", requestsDirectoryExists },
-                    { "request_probe_exists", requestProbeExists }
+                    { "request_count", requestCount }, { "last_request_id", lastRequestId }, { "last_claim_error", lastClaimError }
                 };
             }
             beat["build_sha256"] = BuildSha();
@@ -820,10 +816,10 @@ namespace CutBridge.VegasConnector
             catch (Protocol.OversizeException)
             {
                 Dictionary<string, object> small = new Dictionary<string, object> { { "oversize", true }, { "original_state", state } };
-                CopySafeScalars(result as Dictionary<string, object>, small, false);
+                CopySafeScalars(result as Dictionary<string, object>, small);
                 bool edit = action != null && Actions.Writes(action);
                 string message = state == "completed"
-                    ? (edit ? "The command WAS applied, but its receipt exceeded 1 MiB and was not stored. Inspect the timeline with get_project and compare revision_before with revision_after; do not repeat the command."
+                    ? (edit ? "The command WAS applied, but its receipt exceeded 1 MiB and was not stored. Inspect the timeline with get_project and compare revision_before with revision; do not repeat the command."
                             : "The command ran, but its result exceeded 1 MiB and was not stored. Ask again for less data (a smaller limit or offset).")
                     : "The reply exceeded 1 MiB and was cut. " + (error == null ? "" : error.Length > 400 ? error.Substring(0, 400) : error);
                 return Protocol.Encode(Protocol.Reply(id, "failed", small, message));
@@ -831,7 +827,7 @@ namespace CutBridge.VegasConnector
             catch (Exception serializeError)
             {
                 Dictionary<string, object> small = new Dictionary<string, object> { { "original_state", state } };
-                CopySafeScalars(result as Dictionary<string, object>, small, true);
+                CopySafeScalars(result as Dictionary<string, object>, small);
                 bool edit = action != null && Actions.Writes(action);
                 string cause = serializeError.GetType().Name + ": " + serializeError.Message;
                 if (cause.Length > 400) cause = cause.Substring(0, 400);
@@ -843,12 +839,10 @@ namespace CutBridge.VegasConnector
             }
         }
 
-        private static void CopySafeScalars(Dictionary<string, object> full, Dictionary<string, object> target, bool includeRevision)
+        private static void CopySafeScalars(Dictionary<string, object> full, Dictionary<string, object> target)
         {
             if (full == null) return;
-            string[] keys = includeRevision
-                ? new string[] { "action", "project_token", "revision", "revision_before", "revision_after", "timeline_changed", "interrupted", "output_path", "output_exists", "output_bytes" }
-                : new string[] { "action", "project_token", "revision_before", "revision_after", "timeline_changed", "interrupted", "output_path", "output_exists", "output_bytes" };
+            string[] keys = { "action", "project_token", "revision", "revision_before", "revision_after", "timeline_changed", "interrupted", "output_path", "output_exists", "output_bytes" };
             foreach (string key in keys)
             {
                 object value;
@@ -1010,19 +1004,10 @@ namespace CutBridge.VegasConnector
             try
             {
                 string requestDirectory = Path.Combine(home, "requests");
-                bool dirExists = Directory.Exists(requestDirectory);
-                bool probeExists = File.Exists(Path.Combine(requestDirectory, "probe.txt"));
-                string[] allRequestFiles = Directory.GetFiles(requestDirectory);
-                int entryCount = Directory.GetFileSystemEntries(requestDirectory).Length;
                 List<string> pendingFiles = new List<string>();
-                foreach (string candidate in allRequestFiles) if (Protocol.IsRequestFile(candidate)) pendingFiles.Add(candidate);
+                foreach (string candidate in Directory.GetFiles(requestDirectory, "*.json")) if (Protocol.IsRequestFile(candidate)) pendingFiles.Add(candidate);
                 string[] files = pendingFiles.ToArray();
-                lock (stateLock)
-                {
-                    requestsDirectoryExists = dirExists; requestProbeExists = probeExists;
-                    allFiles = allRequestFiles.Length; allEntries = entryCount;
-                    lastScanUtc = DateTime.UtcNow; requestCount = files.Length;
-                }
+                lock (stateLock) { lastScanUtc = DateTime.UtcNow; requestCount = files.Length; }
                 Heartbeat(false);
                 Array.Sort(files, StringComparer.Ordinal);
                 foreach (string file in files)

@@ -72,7 +72,7 @@ written before the failure; they stay. Interpolation and bakes share the
 graphics card: one such job at a time in a server process. Terminal replies persist for seven days: the
 connector removes older terminal replies when it starts, never running ones.
 A reply that would exceed 1 MiB or fail serialization becomes a small `failed` reply
-(for an edit it says the edit was applied; oversized replies carry `oversize`). A terminal reply that cannot be
+(for an edit it says the edit was applied and keeps `revision_before` and `revision`; oversized replies carry `oversize`). A terminal reply that cannot be
 written is kept and retried on the next tick, spooled under `processing/<id>.reply` so a restart delivers
 it instead of reporting the finished job interrupted, and no new request is claimed
 meanwhile (`reply_pending` in the heartbeat). Temporary files older than an hour
@@ -208,8 +208,7 @@ orange clip with a dash), and keeps **failed** for real errors.
 "external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
 "close_media_on_focus_loss": true|false|null, "process_id": 123 }`, plus diagnostic fields (`home`, `last_scan_utc`,
-`request_count`, `last_request_id`, `last_claim_error`, `all_files`,
-`all_entries`, `requests_directory_exists`, `request_probe_exists`, `home_source`,
+`request_count`, `last_request_id`, `last_claim_error`, `home_source`,
 `sidecar_home`, `build_sha256`, `reply_pending`, `interrupted_detail`). The
 connector refreshes it during renders from VEGAS `RenderProgress` (serialized with
 UI-thread writes) and removes it on clean stop or process exit. It publishes idle before writing a terminal reply. A heartbeat
@@ -267,7 +266,7 @@ list answers an unknown action with "Unsupported action" after queueing.
 - `project_token`: random per connector start (so Stop then Start issues a new
   one), renewed on VEGAS `ProjectOpened` and `ProjectClosed`. Nothing is written into the project.
 - `revision`: 16 hex characters of SHA-256 over video settings, tracks (name,
-  video composite mode and level) and each event's ID, name, timing, source,
+  mute, solo, video composite mode and level) and each event's ID, name, timing, source,
   offset, mute, fades and playback rate, plus every track, event and transition
   effect's plug-in, bypass and OFX parameter values (keyframes of animated
   Double parameters included; secret plug-in state excluded). Computed
@@ -342,7 +341,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
 
 - `get_project`: `{offset?:0, limit?:500, track_indices?, start?, end?}`.
   Return project path, video width/height/fps, `project_token`, `revision`,
-  tracks and events with `track_index`, `event_index`, `event_id`, name,
+  tracks (each with `mute` and `solo`, which the revision covers) and events
+  with `track_index`, `event_index`, `event_id`, name,
   start/duration seconds, active source path, source offset, mute, fades and
   playback rate. Filters select tracks and events overlapping `[start, end)`.
   A page holds at most 500 events and 256 tracks. Follow `next_offset` until

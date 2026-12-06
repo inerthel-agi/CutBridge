@@ -21,18 +21,43 @@ bridge = Bridge()
 checks = []
 
 
-def run(tool, params, timeout=300, during=None):
-    """Submit one job and wait for its terminal reply; `during(job_id)` runs on each poll."""
+def run(tool, params, timeout=300, during=None, approval_timeout=1860):
+    """Submit one job and wait for its terminal reply; `during(job_id, reply)` runs on each poll."""
     receipt = bridge.call(tool, params)
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    approval_deadline = None
+    announced_approval = False
+    awaiting = False
+    while time.monotonic() < (approval_deadline if awaiting else deadline):
         reply = bridge.job_status(receipt["job_id"])
         if reply["state"] in ("completed", "failed"):
             reply["job_id"] = receipt["job_id"]
             return reply
+        if reply.get("connector_state") == "interrupted":
+            raise ToolError(f"{tool}: connector interrupted ({reply.get('detail') or 'stopped'}); "
+                            f"job_id {receipt['job_id']} has unknown effects, not replayed")
+        payload = reply.get("result")
+        held = reply["state"] == "running" and isinstance(payload, dict) and payload.get("awaiting_approval") is True
+        if held:
+            if not announced_approval:
+                card = payload.get("render") if isinstance(payload.get("render"), dict) else {}
+                target = card.get("file_name") or params.get("path") or tool
+                tpl = f" ({card['template']})" if card.get("template") else ""
+                print(f"WAITING FOR APPROVAL: {target}{tpl} - click Export in the CutBridge panel (job {receipt['job_id']}).", flush=True)
+                announced_approval = True
+            if not awaiting:
+                awaiting = True
+                approval_deadline = time.monotonic() + approval_timeout
+        elif awaiting:
+            awaiting = False
+            deadline = time.monotonic() + timeout
+            print(f"Approved; waiting for {tool} to finish...", flush=True)
         if during:
             during(receipt["job_id"], reply)
         time.sleep(0.2)
+    if awaiting:
+        raise ToolError(f"{tool}: still awaiting approval in the CutBridge panel after {approval_timeout}s "
+                        f"(job_id {receipt['job_id']}); click Export or Refuse, not replayed")
     raise ToolError(f"{tool} unresolved after {timeout}s; not replayed")
 
 
@@ -56,6 +81,8 @@ def main():
           status["state"] == "ready" and "version_mismatch" not in status and status["server"]["restart_needed"] is False,
           {"state": status["state"], "connector": (status.get("connector") or {}).get("version"), "expected": EXPECTED_CONNECTOR,
            "server": status["server"]})
+    if status.get("export_mode") == "approval":
+        print("NOTE: export_mode is approval; each render will wait for Export in the CutBridge panel.", flush=True)
     project = ok("vegas_get_project", {})
     names = {event["name"] for track in project["tracks"] for event in track["events"]}
     if project["path"] or (project["event_count"] and names != {"verify"}):

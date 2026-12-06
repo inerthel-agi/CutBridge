@@ -194,7 +194,7 @@ namespace CutBridge.VegasConnector
             foreach (CommandMarker marker in project.CommandMarkers) { text.Append('K').Append(marker.Position.Nanos).Append(marker.CommandType); AppendName(text, marker.CommandParameter); }
             foreach (Track track in project.Tracks)
             {
-                text.Append('T').Append(track.Index).Append(track.IsVideo() ? 'v' : 'a').Append(track.Events.Count).Append('|');
+                text.Append(OutputRules.TrackHeader(track.Index, track.IsVideo(), track.Events.Count, track.Mute, track.Solo));
                 AppendName(text, track.Name);
                 VideoTrack videoTrack = track as VideoTrack;
                 if (videoTrack != null)
@@ -378,6 +378,7 @@ namespace CutBridge.VegasConnector
                 Dictionary<string, object> trackItem = new Dictionary<string, object>
                 {
                     { "track_index", track.Index }, { "type", track.IsVideo() ? "video" : "audio" }, { "name", track.Name },
+                    { "mute", track.Mute }, { "solo", track.Solo },
                     { "event_count", track.Events.Count }, { "matched_events", trackMatched },
                     { "events_truncated", events.Count < trackMatched }, { "events", events }
                 };

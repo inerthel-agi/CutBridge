@@ -1260,6 +1260,38 @@ namespace CutBridge.VegasConnector
             }
             return null;
         }
+
+        // ---- Revision and panel lifecycle rules (Batch 9) -------------------------------------------------
+
+        // R1: track header for the revision fingerprint, covering index, kind, event count, mute and solo state.
+        internal static string TrackHeader(int index, bool isVideo, int eventCount, bool mute, bool solo)
+        {
+            return "T" + index.ToString(CultureInfo.InvariantCulture) + (isVideo ? "v" : "a")
+                + eventCount.ToString(CultureInfo.InvariantCulture) + "," + (mute ? "1" : "0") + "," + (solo ? "1" : "0") + "|";
+        }
+
+        // W1: create and open a panel without leaking it on failure or dropping a live panel when Activate fails.
+        internal static void OpenPanel<T>(ref T slot, Func<T, bool> isDisposed, Func<T> create, Action<T> open, Action<T> activate, Action<T> dispose) where T : class
+        {
+            if (slot == null || isDisposed(slot))
+            {
+                T created = create();
+                try
+                {
+                    open(created);
+                }
+                catch (Exception)
+                {
+                    if (created != null) { try { dispose(created); } catch (Exception) { } }
+                    throw;
+                }
+                slot = created;
+            }
+            else
+            {
+                activate(slot);
+            }
+        }
     }
 
     // The window palette (0xRRGGBB): Apple's dark system colours over graphite. It lives here, without drawing types,

@@ -1552,6 +1552,7 @@ namespace CutBridge.VegasConnector
             if (disposing)
             {
                 if (current == this) current = null;
+                try { if (bridge != null && bridge.IsRunning) bridge.Stop(); } catch (Exception) { }
                 timer.Stop(); timer.Dispose(); motion.Stop(); motion.Dispose(); hints.Dispose();
                 if (mark != null) mark.Dispose(); if (appIcon != null) appIcon.Dispose();
             }

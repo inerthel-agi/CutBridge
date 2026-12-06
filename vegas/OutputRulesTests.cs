@@ -68,6 +68,7 @@ namespace CutBridge.VegasConnector
                 SnapshotAndPanelRules();
                 MutationValidationAndRollback();
                 PlacementAndPreflight();
+                RevisionAndPanelLifecycle();
                 Console.WriteLine("OutputRules checks passed: " + checks);
                 return 0;
             }
@@ -858,6 +859,109 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.PreflightCardNote(new Dictionary<string, object> { { "problems", 0 }, { "warnings", 2 }, { "first_problem", null } }) == null,
                 "B9: clean preflight returns null note");
             Assert(OutputRules.PreflightCardNote(null) == null, "B9: missing preflight returns null note");
+        }
+
+        private sealed class FakePanel
+        {
+            internal bool Disposed;
+            internal int Activated;
+        }
+
+        private static void RevisionAndPanelLifecycle()
+        {
+            // R1: track revision header must distinguish mute and solo on both video and audio tracks.
+            string v00 = OutputRules.TrackHeader(0, true, 3, false, false);
+            string v10 = OutputRules.TrackHeader(0, true, 3, true, false);
+            string v01 = OutputRules.TrackHeader(0, true, 3, false, true);
+            string v11 = OutputRules.TrackHeader(0, true, 3, true, true);
+            HashSet<string> videoStates = new HashSet<string> { v00, v10, v01, v11 };
+            Assert(videoStates.Count == 4, "R1: all four mute/solo states produce distinct video track headers");
+            string a00 = OutputRules.TrackHeader(0, false, 3, false, false);
+            string a10 = OutputRules.TrackHeader(0, false, 3, true, false);
+            string a01 = OutputRules.TrackHeader(0, false, 3, false, true);
+            string a11 = OutputRules.TrackHeader(0, false, 3, true, true);
+            HashSet<string> audioStates = new HashSet<string> { a00, a10, a01, a11 };
+            Assert(audioStates.Count == 4 && !videoStates.Contains(a00), "R1: all four mute/solo states produce distinct audio track headers, distinct from video");
+            Assert(OutputRules.TrackHeader(0, true, 3, false, false) != OutputRules.TrackHeader(1, true, 3, false, false), "R1: track index changes header");
+            Assert(OutputRules.TrackHeader(0, true, 3, false, false) != OutputRules.TrackHeader(0, true, 4, false, false), "R1: event count changes header");
+
+            // W1: failed Show/StartBridge disposes the newly created panel and leaves slot null; failed Activate keeps live panel.
+            FakePanel slot = null;
+            List<FakePanel> created = new List<FakePanel>();
+            bool threw = false;
+            try
+            {
+                OutputRules.OpenPanel(
+                    ref slot,
+                    delegate(FakePanel p) { return p.Disposed; },
+                    delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                    delegate(FakePanel p) { throw new InvalidOperationException("show failed"); },
+                    delegate(FakePanel p) { p.Activated++; },
+                    delegate(FakePanel p) { p.Disposed = true; });
+            }
+            catch (InvalidOperationException error) { threw = error.Message == "show failed"; }
+            Assert(threw && slot == null && created.Count == 1 && created[0].Disposed,
+                "W1: failed open disposes created panel, keeps slot null, and rethrows original error");
+
+            // Dispose throwing must not mask the primary open error.
+            threw = false;
+            try
+            {
+                OutputRules.OpenPanel(
+                    ref slot,
+                    delegate(FakePanel p) { return p.Disposed; },
+                    delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                    delegate(FakePanel p) { throw new InvalidOperationException("primary open error"); },
+                    delegate(FakePanel p) { p.Activated++; },
+                    delegate(FakePanel p) { p.Disposed = true; throw new ObjectDisposedException("secondary"); });
+            }
+            catch (InvalidOperationException error) { threw = error.Message == "primary open error"; }
+            Assert(threw && slot == null && created.Count == 2 && created[1].Disposed,
+                "W1: dispose error does not mask primary open failure");
+
+            // Subsequent open succeeds and commits the slot; second call activates instead of creating a duplicate.
+            OutputRules.OpenPanel(
+                ref slot,
+                delegate(FakePanel p) { return p.Disposed; },
+                delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                delegate(FakePanel p) { },
+                delegate(FakePanel p) { p.Activated++; },
+                delegate(FakePanel p) { p.Disposed = true; });
+            Assert(slot != null && slot == created[2] && !slot.Disposed && slot.Activated == 0, "W1: successful open commits slot");
+            OutputRules.OpenPanel(
+                ref slot,
+                delegate(FakePanel p) { return p.Disposed; },
+                delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                delegate(FakePanel p) { },
+                delegate(FakePanel p) { p.Activated++; },
+                delegate(FakePanel p) { p.Disposed = true; });
+            Assert(created.Count == 3 && slot.Activated == 1, "W1: existing live panel is activated rather than duplicated");
+
+            // A failing Activate on an already-live panel does not clear or dispose the live panel.
+            threw = false;
+            try
+            {
+                OutputRules.OpenPanel(
+                    ref slot,
+                    delegate(FakePanel p) { return p.Disposed; },
+                    delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                    delegate(FakePanel p) { },
+                    delegate(FakePanel p) { throw new InvalidOperationException("activate failed"); },
+                    delegate(FakePanel p) { p.Disposed = true; });
+            }
+            catch (InvalidOperationException error) { threw = error.Message == "activate failed"; }
+            Assert(threw && slot == created[2] && !slot.Disposed, "W1: failed Activate preserves live panel slot");
+
+            // Once the panel is disposed (user closed it), a later open creates a replacement.
+            slot.Disposed = true;
+            OutputRules.OpenPanel(
+                ref slot,
+                delegate(FakePanel p) { return p.Disposed; },
+                delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                delegate(FakePanel p) { },
+                delegate(FakePanel p) { p.Activated++; },
+                delegate(FakePanel p) { p.Disposed = true; });
+            Assert(created.Count == 4 && slot == created[3] && !slot.Disposed, "W1: disposed panel is replaced on next open");
         }
     }
 }

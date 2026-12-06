@@ -6,7 +6,10 @@ with a PATH that only holds the fake shims, Python and the Windows system folder
 These are simulated script tests, not tests performed in VEGAS.
 """
 
+import contextlib
 import ctypes
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+from cutbridge.bridge import EXPECTED_CONNECTOR
+from cutbridge.schemas import ToolError
 
 ROOT = Path(__file__).resolve().parent.parent
 POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
@@ -450,6 +457,199 @@ class ScriptFiles(unittest.TestCase):
                    "::ParseFile($_.FullName,[ref]$null,[ref]$e); if ($e) { $_.Name; $e } }")
         done = subprocess.run([str(POWERSHELL), "-NoProfile", "-Command", command], capture_output=True, cwd=str(ROOT), timeout=120)
         self.assertEqual(done.stdout.decode().strip(), "", done.stdout.decode())
+
+    def test_agents_md_requires_full_vegas_test_suite(self):
+        # T1: AGENTS.md must require running scripts/Test-Vegas.ps1 (without -OfflineOnly) so mailbox tests are not skipped.
+        text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"scripts/Test-Vegas\.ps1(?!\s+-OfflineOnly)")
+
+
+def _load_script(name):
+    path = ROOT / "scripts" / name
+    spec = importlib.util.spec_from_file_location(f"cutbridge_script_{path.stem.replace('-', '_')}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class LiveScriptApprovalTests(unittest.TestCase):
+    """L1: live-check scripts must surface export_mode and awaiting_approval instead of silently timing out."""
+
+    def test_verify_scripts_announce_and_wait_for_render_approval(self):
+        for name in ("verify-render.py", "verify-targets.py", "verify-creative.py"):
+            with self.subTest(script=name):
+                mod = _load_script(name)
+                now = [0.0]
+
+                class FakeBridge:
+                    def __init__(self, replies):
+                        self._replies = list(replies)
+                        self.polls = 0
+
+                    def call(self, tool, params):
+                        return {"job_id": "a" * 32, "state": "pending"}
+
+                    def job_status(self, job_id):
+                        idx = min(self.polls, len(self._replies) - 1)
+                        self.polls += 1
+                        return dict(self._replies[idx])
+
+                # 1) Awaiting approval for 20 s (> timeout=10), then approved, then completed.
+                holding = {"state": "running", "result": {"awaiting_approval": True,
+                           "render": {"file_name": "out.mp4", "template": "Internet HD 1080p 29.97 fps"}}}
+                replies = [holding, holding, holding, holding,
+                           {"state": "running", "result": {"approved_utc": "2026-12-06T00:00:00Z"}},
+                           {"state": "completed", "result": {"ok": True}}]
+                fake = FakeBridge(replies)
+                out = io.StringIO()
+
+                def advance(_seconds):
+                    now[0] += 5.0
+
+                with mock.patch.object(mod, "bridge", fake), \
+                     mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                     mock.patch.object(mod.time, "sleep", side_effect=advance), \
+                     contextlib.redirect_stdout(out):
+                    reply = mod.run("vegas_render", {}, timeout=10)
+                self.assertEqual(reply["state"], "completed")
+                text = out.getvalue()
+                self.assertIn("out.mp4", text)
+                self.assertIn("Export", text)
+                self.assertEqual(text.count("out.mp4"), 1, f"approval prompt repeated unexpectedly: {text!r}")
+
+                # 2) Never approved -> timeout message explicitly states it is awaiting approval.
+                now[0] = 0.0
+                stuck = FakeBridge([holding])
+
+                def advance_big(_seconds):
+                    now[0] += 500.0
+
+                with mock.patch.object(mod, "bridge", stuck), \
+                     mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                     mock.patch.object(mod.time, "sleep", side_effect=advance_big), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ToolError) as caught:
+                        mod.run("vegas_render", {}, timeout=10)
+                self.assertIn("approval", str(caught.exception).lower())
+
+                # 3) Interrupted connector fails immediately instead of hanging until timeout.
+                now[0] = 0.0
+                dead = FakeBridge([{"state": "running", "connector_state": "interrupted", "detail": "connector stopped"}])
+                with mock.patch.object(mod, "bridge", dead), \
+                     mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                     mock.patch.object(mod.time, "sleep", side_effect=advance), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ToolError) as caught:
+                        mod.run("vegas_render", {}, timeout=10)
+                self.assertIn("interrupted", str(caught.exception).lower())
+                self.assertEqual(dead.polls, 1)
+
+    def test_verify_scripts_announce_export_mode_at_startup(self):
+        for name in ("verify-render.py", "verify-targets.py", "verify-creative.py"):
+            with self.subTest(script=name):
+                mod = _load_script(name)
+
+                class StartupBridge:
+                    def status(self):
+                        return {"online": True, "state": "ready", "export_mode": "approval",
+                                "connector": {"version": EXPECTED_CONNECTOR}, "server": {"restart_needed": False}}
+
+                    def call(self, tool, params):
+                        return {"job_id": "b" * 32, "state": "pending"}
+
+                    def job_status(self, job_id):
+                        return {"state": "completed", "result": {"path": "existing.veg", "tracks": [], "event_count": 1}}
+
+                out = io.StringIO()
+                with mock.patch.object(mod, "bridge", StartupBridge()), \
+                     mock.patch.object(mod.shutil, "which", return_value="ffmpeg"), \
+                     mock.patch.object(sys, "argv", [name]), \
+                     contextlib.redirect_stdout(out):
+                    with self.assertRaises((SystemExit, ToolError)):
+                        mod.main()
+                text = out.getvalue()
+                self.assertIn("approval", text.lower(), f"{name} did not announce export_mode=approval at startup: {text!r}")
+                self.assertIn("Export", text)
+
+    def test_smoke_vegas_save_announces_and_waits_for_render_approval(self):
+        mod = _load_script("smoke-vegas.py")
+        tag = "testl1" + "0" * 26
+        scratch = ROOT / "work" / f"smoke-{tag}"
+        self.addCleanup(shutil.rmtree, scratch, True)
+        now = [0.0]
+
+        class SmokeBridge:
+            def __init__(self, _home=None):
+                self.jobs = {}
+                self.seq = 0
+                self.project_state = "empty"
+                self.mute = False
+
+            def status(self):
+                return {"online": True, "state": "ready", "home": str(scratch), "export_mode": "approval"}
+
+            def call(self, tool, params):
+                self.seq += 1
+                jid = f"{self.seq:032x}"
+                self.jobs[jid] = [tool, params, 0]
+                return {"job_id": jid, "state": "pending"}
+
+            def job_status(self, job_id):
+                tool, params, polls = self.jobs[job_id]
+                self.jobs[job_id][2] = polls + 1
+                if tool == "vegas_get_project":
+                    if self.project_state == "empty":
+                        return {"state": "completed", "result": {"path": None, "tracks": [], "truncated": False, "project_token": "t" * 32}}
+                    if self.project_state == "one":
+                        return {"state": "completed", "result": {"tracks": [{"events": [{"event_id": "1", "duration": 1.5, "offset": 0.25, "mute": self.mute}]}]}}
+                    return {"state": "completed", "result": {"tracks": [{"events": [{"event_id": "1", "duration": 0.75}, {"event_id": "2", "duration": 0.75}]}]}}
+                if tool == "vegas_probe_media":
+                    return {"state": "completed", "result": {"media": [{"has_audio": True}]}}
+                if tool == "vegas_set_project":
+                    return {"state": "completed", "result": {"width": 1920, "height": 1080, "fps": 30}}
+                if tool == "vegas_add_clips":
+                    self.project_state = "one"
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_edit_event":
+                    self.mute = params["mute"]
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_split_event":
+                    self.project_state = "two"
+                    return {"state": "completed", "result": {"right_event_id": "2"}}
+                if tool == "vegas_delete_event":
+                    self.project_state = "one"
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_save_project":
+                    Path(params["path"]).write_bytes(b"veg-stub")
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_list_renderers":
+                    return {"state": "completed", "result": {"renderers": [{"name": "Wave", "extensions": ".wav", "templates": ["16-bit PCM"]}]}}
+                if tool == "vegas_render":
+                    if polls < 4:  # 80 s (> 60 s default timeout) awaiting approval
+                        return {"state": "running", "result": {"awaiting_approval": True,
+                                "render": {"file_name": "render.wav", "template": "16-bit PCM"}}}
+                    if polls == 4:
+                        return {"state": "running", "result": {"approved_utc": "2026-12-06T00:00:00Z"}}
+                    Path(params["path"]).write_bytes(b"RIFF" + b"\0" * 60)
+                    return {"state": "completed", "result": {"path": params["path"]}}
+                raise AssertionError(f"unexpected tool {tool}")
+
+        def advance(_seconds):
+            now[0] += 20.0
+
+        fake_uuid = mock.Mock(hex=tag)
+        out = io.StringIO()
+        with mock.patch.object(mod, "Bridge", SmokeBridge), \
+             mock.patch.object(mod.uuid, "uuid4", return_value=fake_uuid), \
+             mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(mod.time, "sleep", side_effect=advance), \
+             mock.patch.object(sys, "argv", ["smoke-vegas.py", "--edit-empty-project", "--save"]), \
+             contextlib.redirect_stdout(out):
+            mod.main()
+        text = out.getvalue()
+        self.assertIn("approval", text.lower())
+        self.assertIn("render.wav", text)
+        self.assertIn("Export", text)
 
 
 if __name__ == "__main__":
