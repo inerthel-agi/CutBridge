@@ -215,9 +215,8 @@ class DirectionTests(unittest.TestCase):
         self.assertEqual((bound["applied"][0].get("chain_differs"), unreadable["binding_unreadable"]), (True, True))
         self.assertEqual(coherence["comparisons"], [{"pair": sketches, "same_region": False, "same_shape": True}])
         self.assertEqual(coherence["budget"], {"directions": {"declared": 2, "recorded": 1}, "sketches": {"declared": 1, "recorded": 2}})
-        from test_profiles import VERDICT
-        import re
-        self.assertEqual(set(re.findall(r"[a-z]+", json.dumps(coherence).lower())) & VERDICT, set())
+        from test_profiles import VERDICT, words
+        self.assertEqual(words(coherence) & VERDICT, set())
 
     def test_workspace_stays_inside_the_output_root(self):
         allowed = self.root / "allowed"

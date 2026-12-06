@@ -168,8 +168,11 @@ class WaitTests(unittest.TestCase):
             clock.now += status_cost
             return statuses.pop(0) if statuses else real_status()
 
-        self.enterContext(patch("cutbridge.bridge.time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)))
-        self.enterContext(patch.object(bridge, "status", side_effect=status))
+        # start/addCleanup rather than enterContext, which needs Python 3.11 (CI also runs 3.10).
+        for patcher in (patch("cutbridge.bridge.time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)),
+                        patch.object(bridge, "status", side_effect=status)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         return clock
 
     @staticmethod
