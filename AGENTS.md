@@ -14,6 +14,12 @@ Distinguish simulated connector tests from tests performed in VEGAS itself.
 For editing through CutBridge, follow `docs/agent-usage.md`. Do not report a
 queued job as completed. Poll its terminal response before continuing.
 
+When the CutBridge MCP server is connected, call `cutbridge_report_session`
+with your model name at the start of each conversation and again after every
+model switch, so the VEGAS window shows the model in use. MCP never reports it.
+Declare only a name you know (from your instructions or from the user); if you
+do not know it, declare nothing rather than guess.
+
 Private session notes (montage reviews, personal paths, names) belong in
 `notes/`, which git ignores, never in `docs/`. Run
 `python scripts/check-publication.py` before publishing.
