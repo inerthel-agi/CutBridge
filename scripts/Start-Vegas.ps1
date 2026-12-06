@@ -41,5 +41,5 @@ while ([DateTime]::UtcNow -lt $deadline) {
     Start-Sleep -Seconds 2
 }
 if ($running -and $fresh) { Write-Output "VEGAS is running and the CutBridge connector is online. Mailbox: $mailbox" }
-elseif ($running) { Write-Output "VEGAS is running but no fresh heartbeat appeared in $WaitSeconds s. Mailbox checked: $heartbeatPath. Check the CutBridge window and the mailbox path in its footer." }
-else { Write-Output "No vegas230 process seen within $WaitSeconds s. Check Steam and the VEGAS license, then retry." }
+elseif ($running) { throw "VEGAS is running but no fresh heartbeat appeared in $WaitSeconds s. Mailbox checked: $heartbeatPath. Check the CutBridge window and the mailbox path in its footer." }
+else { throw "No vegas230 process seen within $WaitSeconds s. Check Steam and the VEGAS license, then retry." }

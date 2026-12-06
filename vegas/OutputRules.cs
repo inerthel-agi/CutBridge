@@ -921,6 +921,21 @@ namespace CutBridge.VegasConnector
             return !busy || awaitingApproval;
         }
 
+        // S1: approval card attention transition (1 = flash panel + VEGAS and chime, -1 = stop flashing, 0 = no change).
+        internal static int ApprovalAttentionChange(bool hadApproval, bool hasApproval, bool preview)
+        {
+            if (preview) return 0;
+            if (!hadApproval && hasApproval) return 1;
+            if (hadApproval && !hasApproval) return -1;
+            return 0;
+        }
+
+        // S2: refresh the Keep media open chip whenever either VEGAS's close-media preference or the saved toggle changed.
+        internal static bool ShouldRefreshMediaChip(bool? closeMedia, bool? shownCloseMedia, bool keepMedia, bool? shownKeepMedia)
+        {
+            return closeMedia != shownCloseMedia || shownKeepMedia == null || keepMedia != shownKeepMedia.Value;
+        }
+
         // ---- Validation and rollback rules (Batch 6) ------------------------------------------------------
 
         internal sealed class EffectParameterInfo

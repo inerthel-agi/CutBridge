@@ -62,6 +62,19 @@ function Read-Text([string]$Path) {
     if (Test-Path -LiteralPath $Path -PathType Leaf) { return [System.IO.File]::ReadAllText($Path, $utf8).Trim() }
     return $null
 }
+function Read-InstalledDigest([string]$Path) {
+    $text = Read-Text $Path
+    if (-not $text) { return @{ Sources = $null; Dll = $null } }
+    $lines = @($text -split "`r?`n")
+    $sources = $lines[0].Trim()
+    $dll = $null
+    if ($lines.Count -ge 2 -and $lines[1].Trim() -match '^dll=([0-9A-Fa-f]{64})$') { $dll = $Matches[1].ToUpperInvariant() }
+    return @{ Sources = $sources; Dll = $dll }
+}
+function Try-FileSha256([string]$Path) {
+    try { return Get-FileSha256 $Path }
+    catch [System.IO.IOException] { return $null }
+}
 function Normalize-PathText([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
     try { return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/') }
@@ -128,8 +141,14 @@ if (-not (Test-Path -LiteralPath $assemblyPath) -or -not $newDigest) {
 New-Item -ItemType Directory -Path $ExtensionDirectory -Force | Out-Null
 $backupPath = $null
 if (Test-Path -LiteralPath $destinationPath) {
-    # The compiler output differs from build to build, so compare the digest of the build inputs.
-    if ((Read-Text $installedDigestPath) -eq $newDigest -and (Test-SamePath (Read-Text $mailboxSettingPath) $mailboxPath)) {
+    # The compiler output differs from build to build, so compare the build-input digest,
+    # the recorded hash of the installed DLL itself (to catch corruption or replacement), and CutBridge.home.
+    $installed = Read-InstalledDigest $installedDigestPath
+    $currentDllHash = if ($installed.Sources -eq $newDigest -and $installed.Dll -and (Test-SamePath (Read-Text $mailboxSettingPath) $mailboxPath)) {
+        Try-FileSha256 $destinationPath
+    } else { $null }
+    if ($currentDllHash -and $currentDllHash -eq $installed.Dll) {
+        New-Item -ItemType Directory -Path $mailboxPath -Force | Out-Null
         Write-Output "Already installed: $destinationPath"
         return
     }
@@ -143,9 +162,11 @@ if (Test-Path -LiteralPath $destinationPath) {
         Sort-Object Name -Descending | Select-Object -Skip 5 | Remove-Item
 }
 $temporaryPath = $destinationPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+$installedDllHash = $null
 try {
     Copy-Item -LiteralPath $assemblyPath -Destination $temporaryPath
-    if ((Get-FileSha256 $assemblyPath) -ne (Get-FileSha256 $temporaryPath)) {
+    $installedDllHash = Get-FileSha256 $assemblyPath
+    if ($installedDllHash -ne (Get-FileSha256 $temporaryPath)) {
         throw 'Copied connector hash does not match the build.'
     }
     if (Test-Path -LiteralPath $destinationPath) { [System.IO.File]::Replace($temporaryPath, $destinationPath, [NullString]::Value) }
@@ -170,7 +191,7 @@ foreach ($guarded in @($mailboxPath, $ExtensionDirectory, $projectRoot)) {
     }
     catch { Write-Verbose "Permission check of $guarded skipped: $($_.Exception.Message)" }
 }
-Write-AtomicText $installedDigestPath $newDigest
+Write-AtomicText $installedDigestPath ($newDigest + "`ndll=" + $installedDllHash)
 Write-AtomicText $mailboxSettingPath $mailboxPath
 Write-Output "Installed $destinationPath"
 if ($backupPath) { Write-Output "Previous connector saved at $backupPath" }

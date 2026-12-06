@@ -712,8 +712,13 @@ namespace CutBridge.VegasConnector
                 bridge.CleanupOnProcessExit();
                 Assert(!File.Exists(Path.Combine(home, "heartbeat.json")), "C1: process-exit cleanup removes heartbeat.json");
                 bridge.Stop();
+                Protocol.WriteAtomic(Path.Combine(home, "settings.json"), new Dictionary<string, object> { { "keep_media_open", true } });
                 Bridge freshBridge = new Bridge(null, delegate { }, home, false, docs);
+                Assert(!freshBridge.KeepMediaAlwaysOpen && freshBridge.CloseMediaOnFocusLoss == null,
+                    "S2: before Start, KeepMediaAlwaysOpen is false and CloseMediaOnFocusLoss is null");
                 freshBridge.Start();
+                Assert(freshBridge.KeepMediaAlwaysOpen && freshBridge.CloseMediaOnFocusLoss == null,
+                    "S2: Start loads keep_media_open=true even while CloseMediaOnFocusLoss stays null (unreadable/no VEGAS)");
                 beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
                 Assert(!freshBridge.AutoExport && Protocol.String(beat, "export_mode") == "approval",
                     "C1: fresh connector always starts with export_mode approval");

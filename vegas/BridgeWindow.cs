@@ -137,6 +137,7 @@ namespace CutBridge.VegasConnector
         private readonly SectionBar rateBar = new SectionBar("FRAME RATE");
         private readonly Chip rateOff = new Chip("Off"), rate2 = new Chip("2×"), rate3 = new Chip("3×"), rate4 = new Chip("4×"), rate6 = new Chip("6×");
         private bool? shownCloseMedia = false;
+        private bool? shownKeepMedia;
         private readonly ApprovalCard approval = new ApprovalCard();
         private Dictionary<string, object> shownApproval;
         private readonly AgentList agents = new AgentList();
@@ -206,7 +207,7 @@ namespace CutBridge.VegasConnector
             preferCpu.Toggled += delegate { Guard("encoder", delegate { if (bridge != null) bridge.EncoderPreference = "cpu"; ShowExportSettings(); }); };
             rateOff.Toggled += delegate { SetRate(0); }; rate2.Toggled += delegate { SetRate(2); }; rate3.Toggled += delegate { SetRate(3); };
             rate4.Toggled += delegate { SetRate(4); }; rate6.Toggled += delegate { SetRate(6); };
-            keepMedia.Toggled += delegate { Guard("keep media open", delegate { if (bridge != null) bridge.KeepMediaAlwaysOpen = keepMedia.Checked; shownCloseMedia = null; RefreshMediaWarning(); }); };
+            keepMedia.Toggled += delegate { Guard("keep media open", delegate { if (bridge != null) bridge.KeepMediaAlwaysOpen = keepMedia.Checked; shownKeepMedia = null; RefreshMediaWarning(); }); };
             approval.Export.Pressed += delegate { Guard("approve render", delegate { if (bridge != null) bridge.Decide(true); }); };
             approval.Refuse.Pressed += delegate { Guard("refuse render", delegate { if (bridge != null) bridge.Decide(false); }); };
             FormClosing += delegate(object sender, FormClosingEventArgs args)
@@ -882,7 +883,7 @@ namespace CutBridge.VegasConnector
                 using (SolidBrush fill = new SolidBrush(contrastMode ? Card : Color.FromArgb(40, accent))) g.FillEllipse(fill, avatar);
                 using (Pen ring = new Pen(contrastMode ? accent : Color.FromArgb(150, accent))) g.DrawEllipse(ring, avatar.X, avatar.Y, avatar.Width - 1, avatar.Height - 1);
                 Color glyph = s.Online ? Ink : Muted;
-                string mark = SvgIcons.For(s.Client + " " + s.RawClient);
+                string mark = AgentSessions.BrandMark(s);
                 // The client mark when it can be drawn; any parse or GDI+ failure falls back to the letter avatar.
                 if (mark == null || !SvgIcons.Fill(g, mark, new RectangleF(avatar.X + S(7), avatar.Y + S(7), avatar.Width - S(14), avatar.Height - S(14)), glyph))
                     Draw(g, s.Client.Length > 0 ? s.Client.Substring(0, 1).ToUpperInvariant() : "?", FBold, glyph, avatar, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -1327,24 +1328,27 @@ namespace CutBridge.VegasConnector
         private void RefreshMediaWarning()
         {
             bool? close = preview ? Environment.GetEnvironmentVariable("CUTBRIDGE_PREVIEW_MEDIA") == "1" : bridge == null ? (bool?)null : bridge.CloseMediaOnFocusLoss;
-            if (close == shownCloseMedia) return;
+            bool keep = !preview && bridge != null && bridge.KeepMediaAlwaysOpen;
+            if (!OutputRules.ShouldRefreshMediaChip(close, shownCloseMedia, keep, shownKeepMedia)) return;
             shownCloseMedia = close;
-            keepMedia.Checked = bridge != null && bridge.KeepMediaAlwaysOpen;
+            shownKeepMedia = keep;
+            keepMedia.Checked = keep;
             keepMedia.Warn = close == true;
             keepMedia.Invalidate();
             ShowExportSettings(); exportBar.Relayout();
         }
 
-        // The card appears (and the taskbar button flashes) when a render starts waiting, and goes when it is answered.
+        // The card appears (flashing panel + VEGAS on the taskbar with a system chime, without stealing focus) when a render starts waiting, and clears when it is answered.
         private void ShowApproval(Dictionary<string, object> summary)
         {
             if (summary == shownApproval) return;
-            bool appeared = summary != null && shownApproval == null;
+            int attention = OutputRules.ApprovalAttentionChange(shownApproval != null, summary != null, preview);
             shownApproval = summary; approval.Summary = summary; approval.Visible = summary != null;
             if (layoutRef != null) layoutRef.RowStyles[4].Height = summary != null ? CardHeight : 0;
             Grow(summary != null ? CardHeight : 0);
             approval.Invalidate();
-            if (appeared && !preview && IsHandleCreated) Guard("attention", Flash);
+            if (attention > 0 && IsHandleCreated) Guard("attention", Flash);
+            else if (attention < 0 && IsHandleCreated) Guard("attention", StopFlash);
         }
 
         private static int CardHeight { get { return S(204); } }
@@ -1363,11 +1367,34 @@ namespace CutBridge.VegasConnector
         [DllImport("user32.dll")] private static extern bool FlashWindowEx(ref FlashInfo info);
         [StructLayout(LayoutKind.Sequential)] private struct FlashInfo { internal uint Size; internal IntPtr Window; internal uint Flags, Count, Timeout; }
 
-        // Taskbar attention without stealing focus from VEGAS: flash until the window comes to the front.
+        private IntPtr VegasMainWindowHandle()
+        {
+            try { return host == null || host.MainWindow == null ? IntPtr.Zero : host.MainWindow.Handle; }
+            catch (Exception) { return IntPtr.Zero; }
+        }
+
+        private static void FlashHandle(IntPtr window, uint flags)
+        {
+            if (window == IntPtr.Zero) return;
+            FlashInfo info = new FlashInfo { Size = (uint)Marshal.SizeOf(typeof(FlashInfo)), Window = window, Flags = flags };
+            FlashWindowEx(ref info);
+        }
+
+        // Taskbar attention + system chime without stealing focus: flash panel and VEGAS until brought to front.
         private void Flash()
         {
-            FlashInfo info = new FlashInfo { Size = (uint)Marshal.SizeOf(typeof(FlashInfo)), Window = Handle, Flags = 3 | 12 }; // FLASHW_ALL | FLASHW_TIMERNOFG
-            FlashWindowEx(ref info);
+            const uint startFlags = 3 | 12; // FLASHW_ALL | FLASHW_TIMERNOFG
+            FlashHandle(Handle, startFlags);
+            IntPtr vegasWindow = VegasMainWindowHandle();
+            if (vegasWindow != IntPtr.Zero && vegasWindow != Handle) FlashHandle(vegasWindow, startFlags);
+            try { System.Media.SystemSounds.Exclamation.Play(); } catch (Exception) { }
+        }
+
+        private void StopFlash()
+        {
+            FlashHandle(Handle, 0); // FLASHW_STOP
+            IntPtr vegasWindow = VegasMainWindowHandle();
+            if (vegasWindow != IntPtr.Zero && vegasWindow != Handle) FlashHandle(vegasWindow, 0);
         }
 
         // The export bar's chips and state line follow the bridge settings (defaults while the bridge is absent).

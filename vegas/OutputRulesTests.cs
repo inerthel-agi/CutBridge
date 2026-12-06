@@ -630,6 +630,24 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.CanClosePanel(false, false), "idle panel can close");
             Assert(OutputRules.CanClosePanel(true, true), "panel awaiting render approval can close");
             Assert(!OutputRules.CanClosePanel(true, false), "panel blocks close while a command executes");
+
+            // S1: approval card attention fires once on appearance, stops on clearance, and stays silent in preview.
+            Assert(OutputRules.ApprovalAttentionChange(false, true, false) == 1, "S1: appearing approval card starts taskbar flash and chime");
+            Assert(OutputRules.ApprovalAttentionChange(true, true, false) == 0, "S1: steady waiting approval card does not re-chime");
+            Assert(OutputRules.ApprovalAttentionChange(true, false, false) == -1, "S1: cleared approval card stops taskbar flashing");
+            Assert(OutputRules.ApprovalAttentionChange(false, false, false) == 0, "S1: idle state needs no attention change");
+            Assert(OutputRules.ApprovalAttentionChange(false, true, true) == 0 && OutputRules.ApprovalAttentionChange(true, false, true) == 0,
+                "S1: preview window never flashes or chimes");
+
+            // S2: Keep media open chip refreshes when KeepMediaAlwaysOpen changes even if CloseMediaOnFocusLoss stays null.
+            Assert(OutputRules.ShouldRefreshMediaChip(null, null, true, false),
+                "S2: saved Keep media open loaded on Start refreshes chip even when VEGAS preference is unreadable (null -> null)");
+            Assert(!OutputRules.ShouldRefreshMediaChip(null, null, true, true),
+                "S2: unchanged unreadable preference and toggle skips redundant refresh");
+            Assert(OutputRules.ShouldRefreshMediaChip(null, null, false, null),
+                "S2: invalidated shownKeepMedia forces refresh even when preference stays null");
+            Assert(OutputRules.ShouldRefreshMediaChip(true, false, false, false),
+                "S2: changed VEGAS close-media preference refreshes chip");
         }
 
         private static void MutationValidationAndRollback()

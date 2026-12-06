@@ -164,7 +164,10 @@ template name carries NVENC, QSV, AMF, VCE or Quick Sync), `matches_preference`,
 and frame: under 0.06 low, under 0.12 medium, else high), `duration`,
 `estimated_bytes` (bitrate x duration, an average: VBR files differ),
 `free_bytes` on the output drive and `replaces_existing`. The heartbeat state
-is `awaiting_approval`, with the same card in `approval`.
+is `awaiting_approval`, with the same card in `approval`. When the card appears,
+the panel flashes both the CutBridge panel and the VEGAS main window on the
+taskbar and plays the Windows system exclamation sound without stealing focus
+(stopping the flash once answered or cleared).
 
 The wait ends when the user presses Export (the render runs, with a running
 reply that has `approved_utc`; its execution budget starts then), Refuse (failed,
@@ -326,7 +329,9 @@ every five seconds. Fields: `id`, `client_name`, `client_title`, `client_version
 States are `initializing`, `connected`, `disconnected`. A fifteen-second timeout
 removes live status; inactive rows older than two minutes leave the display.
 Session files are limited to 16 KiB in the UI reader. Malformed neighbors are
-ignored. Names are untrusted declarations, not authentication information.
+ignored. Client names, brand marks (driven by `client_name` only, never
+`client_label`) and model labels are untrusted self-declarations, not
+authentication information.
 
 Model sources are `not_reported`, `agent_reported`, or `configured`.
 `cutbridge_report_session` updates only the calling MCP session and never enters

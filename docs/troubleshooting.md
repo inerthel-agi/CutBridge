@@ -4,7 +4,7 @@
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `disconnected` | The CutBridge window is not open in VEGAS. | In VEGAS: Tools > Extensions > CutBridge, or run `scripts/Start-Vegas.ps1`. If the entry is missing, run `scripts/Install-Vegas.ps1`. |
+| `disconnected` | The CutBridge window is not open in VEGAS. | In VEGAS: Tools > Extensions > CutBridge, or run `scripts/Start-Vegas.ps1` (exits non-zero if VEGAS does not start or publish a fresh heartbeat within `-WaitSeconds`). If the entry is missing, run `scripts/Install-Vegas.ps1`. |
 | `uncertain` | Stale heartbeat while VEGAS still holds the lock: modal dialog, freeze or a long operation. `cutbridge_status` lists visible `#32770` dialogs in `modal_dialogs` and `detail` when detectable. | Look for the named dialog in VEGAS (Missing Media, codec error, low on memory) and close it. Do not resubmit the job. |
 | `interrupted` | The connector stopped with a job queued or running. | Stop polling. Reopen the CutBridge window, read the project, compare `revision` with the failed job's `revision_before`. Nothing is replayed. |
 | `cutbridge_interpolate` says it needs RIFE | RIFE (`rife-ncnn-vulkan`) is not installed where CutBridge looks. | Unpack the Windows release of nihui/rife-ncnn-vulkan, then set `CUTBRIDGE_RIFE` to its `.exe` or unpack it under `work/tools/rife` (docs/agent-usage.md, Setup). |
@@ -48,7 +48,9 @@ FFmpeg returns, so a long render can pass a short tool timeout in your client.
 
 1. Close VEGAS.
 2. Get the new code and run `scripts/Install-Vegas.ps1`. It prints "Already
-   installed" when nothing changed. If `CutBridge.home` points to another clone
+   installed" only when the build-input digest, the installed DLL's SHA-256 and
+   `CutBridge.home` all match (creating `work/bridge` if missing), so a
+   corrupted or replaced DLL is reinstalled. If `CutBridge.home` points to another clone
    that still exists on disk, it refuses unless `-Force` is passed; if the
    previous folder no longer exists (moved or renamed), it updates
    `CutBridge.home` with a note.

@@ -61,13 +61,22 @@ namespace CutBridge.VegasConnector
             return title.Length > 0 ? title : (raw.Length > 0 ? raw : "Unknown MCP client");
         }
 
+        // Drive the brand mark from the MCP initialize client_name only, never an agent-declared client_label.
+        internal static string BrandMark(AgentSession session)
+        {
+            return SvgIcons.For(session == null ? null : session.RawClient);
+        }
+
         private static string Text(Dictionary<string, object> data, string key)
         {
             object raw;
             string value = data.TryGetValue(key, out raw) ? raw as string : null;
             if (value == null) return "";
             value = value.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
-            return value.Length > 160 ? value.Substring(0, 160) : value;
+            if (value.Length <= 160) return value;
+            int cut = 160;
+            if (Char.IsHighSurrogate(value[cut - 1]) && Char.IsLowSurrogate(value[cut])) cut--;
+            return value.Substring(0, cut);
         }
 
         private static DateTime ParseDate(string value)
@@ -104,7 +113,7 @@ namespace CutBridge.VegasConnector
                 ModelSource = model.Length > 0 ? sourceLabel : "Not reported", Updated = updated, Online = online,
                 State = online ? "Session open" : (state == "disconnected" ? "Disconnected" : (fresh ? "Connecting" : "No heartbeat")),
                 LastTool = Text(data, "last_tool"), ActivityUtc = ParseDate(Text(data, "last_activity_utc")), Activity = ParseDate(Text(data, "last_activity_utc")).ToLocalTime().ToString("HH:mm:ss"),
-                Detail = "MCP client: " + raw + "\nModel: " + (model.Length > 0 ? model : "Not reported") + "\nSource: " + sourceLabel + "\nModel labels are declarations, not verified model identity.\nReported: " + Text(data, "model_reported_utc") + "\nSession: " + id
+                Detail = "MCP client: " + raw + "\nModel: " + (model.Length > 0 ? model : "Not reported") + "\nSource: " + sourceLabel + "\nClient names, marks and model labels are self-declared, not verified identity.\nReported: " + Text(data, "model_reported_utc") + "\nSession: " + id
             };
         }
 
@@ -121,10 +130,10 @@ namespace CutBridge.VegasConnector
                 Array.Sort(files, delegate(FileInfo a, FileInfo b) { return b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc); });
                 foreach (FileInfo file in files)
                 {
-                    if (++inspected > 256) break;
                     // Newest first: once a file is older than the display window, every later one is too.
                     if ((now - file.LastWriteTimeUtc).TotalSeconds > 125) break;
                     if (!Protocol.IsRequestFile(file.FullName) || file.Length > 16384) continue;
+                    if (++inspected > 256) break;
                     try
                     {
                         AgentSession session = Parse(Protocol.ReadObject(file.FullName), file.FullName, now);

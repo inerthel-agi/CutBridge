@@ -59,8 +59,14 @@ else {
     New-Item -ItemType Directory -Path $fixtureDirectory | Out-Null
     try {
         $fixturePath = $null
-        $pythonCommand = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($pythonCommand) {
+        $pythonCandidates = @(Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+        $pythonPath = $null
+        foreach ($candidate in $pythonCandidates) {
+            if ($candidate -like '*\WindowsApps\*') { continue }
+            $pythonPath = $candidate
+            break
+        }
+        if ($pythonPath) {
             $generator = @'
 import sys, uuid
 from datetime import timedelta
@@ -75,8 +81,23 @@ target = Path(sys.argv[2]) / (job_id + ".json")
 write_json(target, request, replace=False)
 print(target)
 '@
-            $fixtureOutput = $generator | & $pythonCommand.Source - $projectRoot $fixtureDirectory
-            if ($LASTEXITCODE -eq 0 -and $fixtureOutput) { $fixturePath = [string]($fixtureOutput | Select-Object -Last 1) }
+            $previousPreference = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $fixtureOutput = $generator | & $pythonPath - $projectRoot $fixtureDirectory
+                $fixtureCode = $LASTEXITCODE
+            }
+            catch {
+                $fixtureOutput = $null
+                $fixtureCode = 1
+            }
+            finally {
+                $ErrorActionPreference = $previousPreference
+            }
+            if ($fixtureCode -eq 0 -and $fixtureOutput) {
+                $candidatePath = [string]($fixtureOutput | Select-Object -Last 1)
+                if ($candidatePath -and (Test-Path -LiteralPath $candidatePath -PathType Leaf)) { $fixturePath = $candidatePath }
+            }
         }
         if (-not $fixturePath) { Write-Output 'NOTE: Python fixture not generated; the .NET filename check is not exercised.' }
         $mailboxExecutable = Join-Path $testDirectory 'MailboxTests.exe'
@@ -88,7 +109,7 @@ print(target)
         if ($fixturePath) { $mailboxArguments += $fixturePath }
         & $mailboxExecutable @mailboxArguments
         if ($LASTEXITCODE -ne 0) { throw 'Mailbox checks failed.' }
-        $results['Mailbox'] = 'PASS'
+        $results['Mailbox'] = if ($fixturePath) { 'PASS' } else { 'INCOMPLETE' }
     }
     finally { Remove-Item -LiteralPath $fixtureDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -96,5 +117,9 @@ $summary = ($results.Keys | ForEach-Object { "$_ $($results[$_])" }) -join ', '
 Write-Output "RESULT: $summary (simulated connector tests, not run inside VEGAS)"
 if ($results['Mailbox'] -eq 'SKIPPED' -and -not $OfflineOnly) {
     Write-Error 'Mailbox checks need ScriptPortal.Vegas.dll. Supply -VegasAppPath, or use -OfflineOnly to accept the skip.'
+    exit 1
+}
+if ($results['Mailbox'] -eq 'INCOMPLETE') {
+    Write-Error 'Mailbox checks did not exercise the Python request fixture (no usable Python on PATH, or fixture generation failed). Install Python 3.10+ (not the Microsoft Store WindowsApps alias).'
     exit 1
 }

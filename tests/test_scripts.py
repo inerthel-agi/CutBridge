@@ -328,7 +328,75 @@ class ScriptHarness(unittest.TestCase):
         written = (self.documents / "CutBridge.home").read_text(encoding="utf-8")
         self.assertEqual(os.path.normcase(os.path.realpath(written)), os.path.normcase(os.path.realpath(str(self.project / "work" / "bridge"))))
 
-    # --- Test-Vegas.ps1 (TEST-01) ---
+    def test_install_replaces_corrupted_dll_and_recreates_missing_mailbox(self):
+        # S11: the "Already installed" early return must verify the installed DLL hash and ensure work\bridge exists,
+        # while still treating an unchanged sources digest with a fresh non-deterministic build as already installed.
+        self.prepare_build(b"connector-1", "digest-1")
+        self.assertEqual(self.install().returncode, 0)
+        mailbox = self.project / "work" / "bridge"
+        self.assertTrue(mailbox.is_dir())
+
+        # Non-deterministic rebuild (same sources digest, new bin DLL bytes) while installed DLL is intact stays idempotent.
+        self.prepare_build(b"connector-1-rebuilt", "digest-1")
+        shutil.rmtree(mailbox)
+        self.assertFalse(mailbox.exists())
+        already = self.install()
+        self.assertEqual(already.returncode, 0, already.text)
+        self.assertIn("Already installed", already.text)
+        self.assertTrue(mailbox.is_dir(), "Already installed early return must recreate a missing mailbox folder")
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-1")
+        self.assertEqual(self.backups(), [])
+
+        # Corrupted or hand-replaced installed DLL with untouched digest and sidecar must be replaced.
+        (self.documents / "CutBridge.Vegas.dll").write_bytes(b"corrupted-dll")
+        repaired = self.install()
+        self.assertEqual(repaired.returncode, 0, repaired.text)
+        self.assertNotIn("Already installed", repaired.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-1-rebuilt")
+        self.assertEqual(len(self.backups()), 1)
+        self.assertEqual(self.backups()[0].read_bytes(), b"corrupted-dll")
+
+    # --- Start-Vegas.ps1 (S6) ---
+
+    @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
+    def test_start_vegas_exits_nonzero_when_vegas_process_never_appears(self):
+        running = self.ps_command("if (Get-Process -Name 'vegas230' -ErrorAction SilentlyContinue) { 'yes' }")
+        if running.stdout.decode().strip() == "yes":
+            self.skipTest("VEGAS is currently running on this machine")
+        fake_vegas = self.temp / "fake-vegas"
+        fake_vegas.mkdir()
+        (fake_vegas / "ScriptPortal.Vegas.dll").write_bytes(b"stub")
+        noop_cs = self.temp / "noop.cs"
+        noop_cs.write_text("class P { static void Main() {} }\n", encoding="ascii")
+        csc = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+        built = subprocess.run([str(csc), "/nologo", "/target:winexe", f"/out:{fake_vegas / 'launch_vegas230.exe'}", str(noop_cs)],
+                               capture_output=True, timeout=60)
+        self.assertEqual(built.returncode, 0, built.stdout.decode("utf-8", "replace"))
+        done = self.ps("Start-Vegas.ps1", "-VegasAppPath", str(fake_vegas), "-WaitSeconds", "1")
+        self.assertNotEqual(done.returncode, 0, done.text)
+        self.assertIn("No vegas230 process seen", done.text)
+
+    # --- Test-Vegas.ps1 (TEST-01, S7) ---
+
+    def _find_vegas_app_dir(self):
+        helper = self.project / "scripts" / "VegasPath.ps1"
+        done = self.ps_command(f". '{helper}'; Resolve-VegasAppPath -Optional")
+        path = done.stdout.decode("utf-8", "replace").strip()
+        return path if done.returncode == 0 and path and (Path(path) / "ScriptPortal.Vegas.dll").is_file() else None
+
+    def _make_windowsapps_python_alias(self):
+        alias_dir = self.temp / "Microsoft" / "WindowsApps"
+        alias_dir.mkdir(parents=True, exist_ok=True)
+        stub_cs = self.temp / "store_python.cs"
+        stub_cs.write_text(
+            'class P { static int Main() { System.Console.Error.WriteLine("Python was not found"); return 9009; } }\n',
+            encoding="ascii")
+        csc = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+        alias_exe = alias_dir / "python.exe"
+        built = subprocess.run([str(csc), "/nologo", "/target:exe", f"/out:{alias_exe}", str(stub_cs)],
+                               capture_output=True, timeout=60)
+        self.assertEqual(built.returncode, 0, built.stdout.decode("utf-8", "replace"))
+        return alias_dir
 
     @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
     def test_offline_only_runs_protocol_and_session_and_skips_mailbox(self):
@@ -336,6 +404,30 @@ class ScriptHarness(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.text)
         self.assertIn("SKIPPED: mailbox checks", done.text)
         self.assertRegex(done.text, r"RESULT: Protocol PASS, Session PASS, Rules PASS, Mailbox SKIPPED")
+
+    @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
+    def test_test_vegas_skips_windowsapps_python_alias_and_fails_without_usable_python(self):
+        # S7: skip the Store alias when a real Python follows on PATH; fail (not Mailbox PASS) when no usable Python exists.
+        vegas_dir = self._find_vegas_app_dir()
+        if not vegas_dir:
+            self.skipTest("ScriptPortal.Vegas.dll not installed")
+        alias_dir = self._make_windowsapps_python_alias()
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        base_sys = [system, system / "WindowsPowerShell" / "v1.0"]
+
+        # Case 1: WindowsApps alias precedes real Python -> alias skipped, fixture generated, Mailbox PASS.
+        with_real = self.env(path_parts=[alias_dir, Path(sys.executable).parent, *base_sys])
+        passed = self.ps("Test-Vegas.ps1", "-VegasAppPath", vegas_dir, env=with_real, timeout=600)
+        self.assertEqual(passed.returncode, 0, passed.text)
+        self.assertNotIn("Python fixture not generated", passed.text)
+        self.assertIn("Mailbox PASS", passed.text)
+
+        # Case 2: Only WindowsApps alias (no usable Python) -> must not report Mailbox PASS and must exit non-zero.
+        only_alias = self.env(path_parts=[alias_dir, *base_sys])
+        failed = self.ps("Test-Vegas.ps1", "-VegasAppPath", vegas_dir, env=only_alias, timeout=600)
+        self.assertNotEqual(failed.returncode, 0, failed.text)
+        self.assertNotIn("Mailbox PASS", failed.text)
+        self.assertIn("Mailbox INCOMPLETE", failed.text)
 
 
 class ScriptFiles(unittest.TestCase):
