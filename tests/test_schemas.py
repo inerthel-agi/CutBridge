@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -230,6 +231,15 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ToolError) as exists:
             validate_tool("vegas_save_project", {"path": str(existing)})
         self.assertIn("overwrite=true", str(exists.exception))
+        locked = self.dir / "locked.mp4"
+        locked.write_bytes(b"keep")
+        os.chmod(locked, stat.S_IREAD)
+        self.addCleanup(os.chmod, locked, stat.S_IREAD | stat.S_IWRITE)
+        render = {"path": str(locked), "renderer": "r", "template": "t", "overwrite": True}
+        with self.assertRaisesRegex(ToolError, "read-only"):
+            validate_tool("vegas_render", render)
+        os.chmod(locked, stat.S_IREAD | stat.S_IWRITE)
+        self.assertEqual(validate_tool("vegas_render", render)["path"], str(locked))
 
     # TEST-03: render and motion validation
     def test_render_and_motion_validation(self):

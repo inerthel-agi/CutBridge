@@ -10,6 +10,10 @@
   still read every time) and keeps each event's media path while the take is
   unchanged and VEGAS reports no media pool change. The revision covers the
   same data as before.
+- Fixed: `vegas_render` with `overwrite=true` onto a read-only file rendered in
+  full, then failed to replace the file and left the finished render beside it
+  as a `.partial` file. `vegas_render` and `vegas_save_project` now refuse a
+  read-only target before any job is queued.
 - Fixed: `cutbridge_profile` and `cutbridge_evidence` read the beats of a sound
   that starts after its file's start (the file's own sound or a supplied
   `music`) from the file's second 0: a late sound was cut short or read before

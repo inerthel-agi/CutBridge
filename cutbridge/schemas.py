@@ -535,6 +535,9 @@ def output_path(value, overwrite=False, *, veg=False, label="path"):
         raise ToolError(f"{label}: output path is a directory; give a file name: {path}")
     if path.exists() and not overwrite:
         raise ToolError(f"{label}: file exists: {path}. Pass overwrite=true only if the user asked to replace it; otherwise choose a new name.")
+    # Refused before the work: VEGAS would render in full, then fail to move the result onto it (live check 4, 2026-12-06).
+    if path.is_file() and not os.access(path, os.W_OK):
+        raise ToolError(f"{label}: file is read-only: {path}. Nothing was written; ask the user to clear its read-only attribute, or choose a new name.")
     if path.is_symlink():
         raise ToolError(f"{label}: output cannot be a symbolic link")
     return path
