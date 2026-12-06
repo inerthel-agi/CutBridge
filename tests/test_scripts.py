@@ -180,7 +180,7 @@ class ScriptHarness(unittest.TestCase):
         self.shim("agy")
         env, config = self.antigravity_env()
         config.parent.mkdir(parents=True)
-        stored = json.dumps({"mcpServers": {"cutbridge": {"command": "python.exe", "args": ["C:\elsewhere\__main__.py"]}}})
+        stored = json.dumps({"mcpServers": {"cutbridge": {"command": "python.exe", "args": [r"C:\elsewhere\__main__.py"]}}})
         config.write_text(stored, encoding="utf-8")
         done = self.ps("Connect-Agents.ps1", "-Apply", "-Agents", "antigravity", env=env)
         self.assertNotEqual(done.returncode, 0)
