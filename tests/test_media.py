@@ -510,6 +510,186 @@ class ContactSheetTests(unittest.TestCase):
         self.assertNotIn("select=", " ".join(main))
 
 
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class ContactSheetPassageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.base = Path(cls.temp.name)
+        cls.bridge = Bridge(cls.base / "bridge")
+        cls.cache = cls.bridge.media_cache()
+        # 59.94 fps MP4 with a 440 Hz tone starting mid-range at 2.0 s.
+        cls.ntsc_mp4 = cls.base / "ntsc.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=60000/1001:d=6",
+               "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*gte(t,2.0)':s=48000:d=6",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.ntsc_mp4))
+        # 59.94 fps MKV (ms PTS rounding, AAC priming delay, container duration > last video frame), tone from 1.5 s.
+        cls.ntsc_mkv = cls.base / "ntsc.mkv"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=60000/1001:d=4",
+               "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*gte(t,1.5)':s=48000:d=4",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.ntsc_mkv))
+        # Exact 30 fps MP4 with a 440 Hz tone starting at 1.5 s.
+        cls.exact30 = cls.base / "exact30.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=6",
+               "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*gte(t,1.5)':s=48000:d=6",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.exact30))
+        # Exact 24 fps video-only MP4 (no sound stream, also tests fps > 24 refusal).
+        cls.video_only_24 = cls.base / "silent24.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=2", "-c:v", "mpeg4", "-q:v", "3", str(cls.video_only_24))
+        # VFR file with no frames between 8 s and 12 s.
+        cls.gap = cls.base / "gap.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=14,select='lt(t,8)+gte(t,12)'",
+               "-fps_mode", "vfr", "-c:v", "mpeg4", "-q:v", "3", str(cls.gap))
+        # Video ends at 2 s while audio continues to 4 s (container duration 4 s).
+        cls.audio_tail = cls.base / "audio_tail.mkv"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2",
+               "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.audio_tail))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def call(self, path, **arguments):
+        return self.bridge.call("cutbridge_contact_sheet", {"path": str(path), **arguments})
+
+    def test_fps_tile_count_spacing_and_audio_levels_on_59_94_and_exact_rate(self):
+        half_ntsc = 0.5 * 1001 / 60000
+        sheet = self.call(self.ntsc_mp4, start=0.0, end=3.0, fps=12, columns=6, tile_width=120)
+        self.assertEqual((sheet["tiles"], sheet["columns"], sheet["rows"], sheet["fps"]), (36, 6, 6, 12))
+        self.assertEqual(sheet["labels_burned"], media.FONT.is_file())
+        self.assertIsNone(sheet["next_start"])
+        self.assertEqual(len(sheet["times"]), 36)
+        for k, observed in enumerate(sheet["times"]):
+            self.assertAlmostEqual(observed, k / 12, delta=half_ntsc + 0.0006, msg=f"ntsc_mp4 tile {k}")
+        self.assertEqual(len(sheet["levels_db"]), 36)
+        self.assertTrue(all(v is None or v < -60 for v in sheet["levels_db"][:23]), sheet["levels_db"][:25])
+        self.assertTrue(all(v is not None and -15 < v < -5 for v in sheet["levels_db"][24:]), sheet["levels_db"][23:])
+        self.assertIsInstance(sheet["notes"], str)
+
+        mkv = self.call(self.ntsc_mkv, start=0.0, end=2.5, fps=12, columns=6, tile_width=120, labels=False)
+        self.assertEqual((mkv["tiles"], mkv["fps"]), (30, 12))
+        self.assertIsNone(mkv["next_start"])
+        for k, observed in enumerate(mkv["times"]):
+            self.assertAlmostEqual(observed, k / 12, delta=half_ntsc + 0.001, msg=f"ntsc_mkv tile {k}")
+        self.assertEqual(len(mkv["levels_db"]), 30)
+        self.assertTrue(all(v is None or v < -60 for v in mkv["levels_db"][:17]), mkv["levels_db"][:20])
+        self.assertTrue(all(v is not None and -15 < v < -5 for v in mkv["levels_db"][18:]), mkv["levels_db"][17:])
+
+        exact = self.call(self.exact30, start=0.5, end=2.5, fps=10, columns=5, tile_width=120, labels=False)
+        self.assertEqual((exact["tiles"], exact["columns"], exact["rows"], exact["fps"]), (20, 5, 4, 10))
+        self.assertIsNone(exact["next_start"])
+        for k, observed in enumerate(exact["times"]):
+            self.assertAlmostEqual(observed, 0.5 + k / 10, delta=0.5 / 30 + 0.0006, msg=f"exact30 tile {k}")
+        self.assertEqual(len(exact["levels_db"]), 20)
+        self.assertTrue(all(v is None or v < -60 for v in exact["levels_db"][:9]), exact["levels_db"][:12])
+        self.assertTrue(all(v is not None and -15 < v < -5 for v in exact["levels_db"][10:]), exact["levels_db"][9:])
+
+    def test_chaining_next_start_covers_range_with_no_repeat_and_no_hole(self):
+        half_ntsc = 0.5 * 1001 / 60000
+        # 59.94 fps at 12 fps across two pages: [0, 3) + [3, 5.5) = 66 tiles.
+        p1 = self.call(self.ntsc_mp4, start=0.0, end=5.5, fps=12, columns=6, tile_width=100, labels=False)
+        self.assertEqual((p1["tiles"], p1["next_start"]), (36, 3.0))
+        p2 = self.call(self.ntsc_mp4, start=p1["next_start"], end=5.5, fps=12, columns=6, tile_width=100, labels=False)
+        self.assertEqual(p2["tiles"], 30)
+        self.assertIsNone(p2["next_start"])
+        combined = p1["times"] + p2["times"]
+        self.assertEqual(len(combined), 66)
+        self.assertTrue(all(b > a for a, b in zip(combined, combined[1:])), combined)
+        for k, observed in enumerate(combined):
+            self.assertAlmostEqual(observed, k / 12, delta=half_ntsc + 0.0006)
+        self.assertAlmostEqual(p2["times"][0] - p1["times"][-1], 1 / 12, delta=1001 / 60000 + 0.001)
+
+        # 59.94 fps at a non-divisor rate (7 fps) across two pages over [0, 6).
+        q1 = self.call(self.ntsc_mp4, start=0.0, end=6.0, fps=7, columns=6, tile_width=100, labels=False)
+        self.assertEqual(q1["tiles"], 36)
+        self.assertAlmostEqual(q1["next_start"], 36 / 7, delta=1e-5)
+        q2 = self.call(self.ntsc_mp4, start=q1["next_start"], end=6.0, fps=7, columns=6, tile_width=100, labels=False)
+        self.assertEqual(q2["tiles"], 6)
+        self.assertIsNone(q2["next_start"])
+        q_all = q1["times"] + q2["times"]
+        self.assertTrue(all(b > a for a, b in zip(q_all, q_all[1:])), q_all)
+        for k, observed in enumerate(q_all):
+            self.assertAlmostEqual(observed, k / 7, delta=half_ntsc + 0.0006)
+
+        # Exact 30 fps at 30 fps across two pages: every frame once, none skipped.
+        e1 = self.call(self.exact30, start=0.0, end=2.0, fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual((e1["tiles"], e1["next_start"]), (36, 1.2))
+        e2 = self.call(self.exact30, start=e1["next_start"], end=2.0, fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual(e2["tiles"], 24)
+        self.assertIsNone(e2["next_start"])
+        self.assertEqual(e1["times"] + e2["times"], [round(k / 30, 3) for k in range(60)])
+
+        # 59.94 fps MKV chained to EOF (container duration 4.021 > last video frame 3.987): never returns an empty next_start.
+        start, mkv_times, pages = 0.0, [], 0
+        while start is not None:
+            page = self.call(self.ntsc_mkv, start=start, fps=30, columns=6, tile_width=100, labels=False)
+            self.assertEqual(len(page["levels_db"]), page["tiles"])
+            mkv_times.extend(page["times"])
+            start = page["next_start"]
+            pages += 1
+            self.assertLessEqual(pages, 5)
+        self.assertEqual(len(mkv_times), 120)
+        self.assertTrue(all(b > a for a, b in zip(mkv_times, mkv_times[1:])))
+
+    def test_a_start_between_frames_still_reaches_the_last_frame(self):
+        # 37 frames at 30 fps: from start 0.01 the second sheet's only frame (1.2 s) lies just before its start.
+        clip = self.base / "frames37.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30", "-frames:v", "37", "-c:v", "mpeg4", "-q:v", "3", str(clip))
+        first = self.call(clip, start=0.01, fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual(first["tiles"], 36)
+        self.assertIsNotNone(first["next_start"])
+        last = self.call(clip, start=first["next_start"], fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual((last["times"], last["next_start"]), ([1.2], None))
+        # A span shorter than a frame shows the frame nearest its start instead of refusing.
+        self.assertEqual(self.call(self.exact30, start=0.005, end=0.025, fps=10, labels=False)["times"], [0.0])
+
+    def test_video_only_file_omits_levels_db_and_explains_in_notes(self):
+        sheet = self.call(self.video_only_24, start=0.0, end=1.0, fps=12, columns=4, tile_width=120, labels=False)
+        self.assertEqual((sheet["tiles"], sheet["fps"]), (12, 12))
+        self.assertIsNone(sheet["next_start"])
+        self.assertNotIn("levels_db", sheet)
+        self.assertIsInstance(sheet["notes"], str)
+        self.assertIn("audio", sheet["notes"].lower())
+
+    def test_fps_refusals_name_the_fix(self):
+        with self.assertRaisesRegex(ToolError, "not both") as err:
+            self.call(self.exact30, fps=12, count=8)
+        self.assertIn("omit", str(err.exception))
+        with self.assertRaisesRegex(ToolError, "not both"):
+            media.contact_sheet(self.exact30, self.cache, fps=12, count=8)
+
+        with self.assertRaisesRegex(ToolError, "24") as err:
+            self.call(self.video_only_24, fps=25)
+        self.assertIn("fps <=", str(err.exception))
+
+        for label, path, start, end, rate in (
+            ("sub-frame span", self.exact30, 0.018, 0.030, 10),
+            ("vfr gap", self.gap, 9.0, 11.0, 6),
+            ("audio-only tail", self.audio_tail, 2.5, 3.5, 6),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ToolError, "(?i)no video frame") as err:
+                    self.call(path, start=start, end=end, fps=rate, labels=False)
+                self.assertRegex(str(err.exception), "widen|move")
+
+    def test_fps_is_part_of_the_cache_key(self):
+        slow = self.call(self.exact30, start=0.0, end=2.0, fps=6, columns=4, tile_width=100, labels=False)
+        fast = self.call(self.exact30, start=0.0, end=2.0, fps=12, columns=4, tile_width=100, labels=False)
+        self.assertEqual((slow["tiles"], fast["tiles"]), (12, 24))
+        self.assertNotEqual(slow["path"], fast["path"])
+        self.assertEqual((slow["cached"], fast["cached"]), (False, False))
+        again = self.call(self.exact30, start=0.0, end=2.0, fps=12, columns=4, tile_width=100, labels=False)
+        self.assertTrue(again["cached"])
+        self.assertEqual(again["path"], fast["path"])
+
+    def test_reply_without_fps_is_unchanged(self):
+        sheet = self.call(self.ntsc_mp4, start=0.0, end=3.0, count=4, columns=2, tile_width=120, labels=False)
+        for key in ("fps", "next_start", "levels_db", "notes"):
+            self.assertNotIn(key, sheet)
+        self.assertEqual(sheet["tiles"], 4)
+
+
 class CacheTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

@@ -309,13 +309,19 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   user's `media_transfer` setting is not `none`, an image block (the same holds
   for `cutbridge_contact_sheet` and `cutbridge_fx_preview`). Frames are temporary cache files: copy one before using it as a
   clip. The tool itself looks at nothing.
-- `cutbridge_contact_sheet {path,start?,end?,count?,columns?,tile_width?,output?}`: up
-  to 36 evenly spaced frames in one JPEG with burned timecodes, plus the
-  observed `times` in reading order. Each tile is one seek, so long files are
-  fast. Unused cells are grey; across a gap in the file tile times repeat and
-  `repeated_tiles` says so. Pass `output` (a new `.jpg`/`.jpeg` path whose
-  parent exists) to save a copy outside the pruned cache. Start with a coarse
-  sheet of the whole file, then a finer one on the range that matters.
+- `cutbridge_contact_sheet {path,start?,end?,count?,fps?,columns?,tile_width?,output?}`: up
+  to 36 frames in one JPEG with burned timecodes, plus the observed `times` in
+  reading order. Without `fps`, `count` frames are spread evenly over `[start, end)`
+  (one seek per tile, fast on long files; across a gap tile times repeat and
+  `repeated_tiles` says so). With `fps` (1 to 30, not with `count`, at most the
+  file's own frame rate), consecutive frames are sampled from `start` at that
+  rate (up to `36 / fps` s per sheet) with `next_start` for the next sheet (or
+  `null` at the end), per-tile audio `levels_db` (dBFS RMS for `[time, time + 1/fps)`
+  on stream 0, or omitted with a `notes` line when there is no audio stream),
+  and `fps` in the cache key; ranges with no video frame are refused. Unused
+  cells are grey. Pass `output` (a new `.jpg`/`.jpeg` path whose parent exists)
+  to save a copy outside the pruned cache. Start with a coarse sheet of the
+  whole file, then a finer one on the range that matters.
 - `cutbridge_audio_levels {path,start?,end?,window?,audio_stream?,series?}`: the
   eight loudest windows, `rms_db_min`/`rms_db_max` and `silent_windows` (the
   window is chosen automatically and returned); `series: true` adds every window
@@ -456,6 +462,25 @@ recording that filter labelled frames about one second off.
 Transcription needs a whisper.cpp model file that the user downloads and
 chooses (CutBridge downloads none; ggml `base` is about 140 MB, `small` about
 470 MB). Without one, use a transcript or an `.srt` the user supplies.
+
+### Watching a passage
+
+To follow a short movement, cut, or transition closely with its sound lined up:
+
+1. Call `cutbridge_contact_sheet` on `[start, end)` with `fps` (for example `12`
+   for 3 s per 36-tile sheet, or `6` for 6 s; omit `count`, keep `fps` at or
+   below the file's frame rate).
+2. While `next_start` is not `null`, call `cutbridge_contact_sheet` again with
+   `start` set to `next_start` and the same `end` and `fps` to continue with no
+   repeated or skipped frame.
+3. Read `levels_db` alongside `times` and the tiles to locate audio hits or
+   dropouts on the exact tile without a second tool call (when the file has no
+   audio stream, `levels_db` is omitted and `notes` says so).
+4. Pair with `cutbridge_transcribe` for spoken words and `cutbridge_detect`
+   (`kind: scenes` for exact cut times and flash frames, `kind: silence` for
+   pauses).
+
+Limit: these sheets are samples at a chosen rate, not a viewing.
 
 This version supports clips, audio, timing, fades, video settings, project save,
 and render, plus:

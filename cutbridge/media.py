@@ -374,16 +374,120 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=Non
     return _publish_sheet(result, dest)
 
 
-def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_width=320, labels=True, output=None):
+MAX_SHEET_TILES = 36
+
+
+def _has_video_frame(path, start, end):
+    """True when at least one decoded video frame lies in [start, end)."""
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{start:.6f}",
+                 "-t", f"{max(0.001, end - start):.6f}", "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+                 "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"], 120)
+    seen = [start + float(value) for value in SHOWINFO.findall(done.stderr.decode("utf-8", "replace"))]
+    margin = min(1e-5, (end - start) / 2)
+    return any(at < end - margin for at in seen)
+
+
+def _tile_levels(path, times, fps):
+    """One RMS dBFS value per tile for [time, time + 1/fps) on audio stream 0, using _audio_rms."""
+    step = 1.0 / fps
+    measured = _audio_rms(path, max(0.0, times[0]), times[-1] + step, step, 0, align=True)
+    if not measured:
+        return [None] * len(times)
+    tolerance = 0.5 * step + 0.002
+    values = []
+    for at in times:
+        nearest = min(measured, key=lambda item: abs(item["time"] - at))
+        values.append(nearest["rms_db"] if abs(nearest["time"] - at) <= tolerance else None)
+    return values
+
+
+def contact_sheet(path, cache, start=0.0, end=None, count=None, columns=4, tile_width=320, labels=True, output=None, fps=None):
+    if fps is not None and count is not None:
+        raise ToolError("Pass fps or count, not both: omit count to sample at fps, or omit fps to spread count frames evenly.")
     dest = output_path(str(output), label="arguments.output") if output is not None else None
     meta = info(path, cache)
-    _need_video(meta)
+    video = _need_video(meta)
     end = meta["duration"] if end is None else min(end, meta["duration"])
     if end <= start:
         raise ToolError("end must be greater than start and inside the media")
+    use_labels = labels and FONT.is_file()
+    if fps is not None:
+        source_fps = video.get("fps")
+        if not source_fps or source_fps <= 0:
+            raise ToolError("The file's frame rate could not be determined; omit fps and use count instead.")
+        if fps > source_fps:
+            cap = math.floor(source_fps * 1000) / 1000
+            raise ToolError(f"fps ({fps:g}) exceeds the file's frame rate ({source_fps:.3f} fps); use fps <= {cap:g} or omit fps and use count.")
+        audio_streams = sum(1 for stream in meta["streams"] if stream["type"] == "audio")
+
+        def build_fps(base):
+            half = 0.5 / source_fps
+            # A tile is the frame nearest its target, so a frame up to half a frame before start belongs to the range:
+            # the refusal and next_start use the same tolerance, or a chain can end one frame short of the file.
+            if not _has_video_frame(path, max(0.0, start - half), end):
+                raise ToolError(f"No video frame falls in [{start:g}, {end:g}) s; widen the range or move start/end to where the video has frames.")
+            out = base.with_suffix(".jpg")
+            targets = [start + k / fps for k in range(MAX_SHEET_TILES) if k == 0 or start + k / fps < end - 1e-5]
+            seek = math.floor(max(0.0, start - half - 1.0 / source_fps) * 1000) / 1000
+            rel_start = start - seek
+            max_t = end - seek + half
+            dur = max(0.05, (targets[-1] - seek) + half + 2.0 / source_fps)
+            # Single-pass decoded-timestamp selection (never the fps filter): picks the nearest source frame for each target.
+            expr = (f"if(eq(n,0),st(0,0),0);"
+                    f"if(lt(ld(0),{len(targets)})*lt(t,{max_t:.9f})*gte(t,{rel_start:.9f}+ld(0)/{fps:.9f}-{half + 1e-6:.9f}),"
+                    f"st(0,max(ld(0)+1,floor((t-{rel_start:.9f}+{half - 1e-6:.9f})*{fps:.9f})+1)),0)")
+
+            def render(cols, grid_rows):
+                chain = f"showinfo,select='{expr}',{_width(tile_width)},showinfo"
+                if use_labels:
+                    chain += _drawtext(f"text='%{{pts\\:hms\\:{seek:.3f}}}'")
+                chain += f",tile={cols}x{grid_rows}:color=0x808080"
+                return _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-y",
+                             "-ss", f"{seek:.6f}", "-t", f"{dur:.6f}", "-i", str(path), "-map", "0:v:0",
+                             "-vf", chain, "-fps_mode", "passthrough", "-frames:v", "1", "-q:v", "4", str(out)], 300)
+
+            cols = min(columns, len(targets))
+            grid_rows = math.ceil(len(targets) / cols)
+            done = render(cols, grid_rows)
+            by_index = {}
+            for index, value in SHOWINFO_N.findall(done.stderr.decode("utf-8", "replace")):
+                by_index.setdefault(int(index), []).append(seek + float(value))
+            indices = sorted(by_index)
+            all_pts = by_index[indices[0]] if indices else []
+            selected = by_index[indices[-1]] if len(indices) >= 2 else []
+            in_range = any(start - half - 1e-4 <= at < end - 1e-5 for at in all_pts)
+            if not in_range or not selected or not out.is_file():
+                raise ToolError(f"No video frame falls in [{start:g}, {end:g}) s; widen the range or move start/end to where the video has frames.")
+            actual_cols = min(columns, len(selected))
+            actual_rows = math.ceil(len(selected) / actual_cols)
+            if (actual_cols, actual_rows) != (cols, grid_rows):
+                render(actual_cols, actual_rows)
+                cols, grid_rows = actual_cols, actual_rows
+            seen = [round(at, 3) + 0.0 for at in selected]
+            w, h = _size(out)
+            after = round(start + MAX_SHEET_TILES / fps, 6)
+            next_start = after if (len(targets) == MAX_SHEET_TILES and after < end - 1e-5 and _has_video_frame(path, max(0.0, after - half), end)) else None
+            result = {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size,
+                      "columns": cols, "rows": grid_rows, "tiles": len(seen), "times": seen,
+                      "labels_burned": use_labels, "order": "left to right, top to bottom",
+                      "fill": "unused cells are mid grey, not black", "fps": fps, "next_start": next_start}
+            if audio_streams:
+                result["levels_db"] = _tile_levels(path, selected, fps)
+                note = "levels_db is dBFS RMS per [time, time + 1/fps) tile window on audio stream 0 (null means digital silence)."
+                if audio_streams > 1:
+                    note += f" The file has {audio_streams} audio streams."
+                result["notes"] = note
+            else:
+                result["notes"] = "No audio stream in the file; levels_db omitted."
+            return result
+
+        result = _cached(cache, _key(path, "sheet", start=start, end=end, fps=fps, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                         build_fps)
+        return _publish_sheet(result, dest)
+
+    count = 16 if count is None else count
     columns = min(columns, count)
     rows = math.ceil(count / columns)
-    use_labels = labels and FONT.is_file()
 
     def build(base):
         out = base.with_suffix(".jpg")
@@ -603,6 +707,16 @@ def master_audio(path, cache, output, target_lufs=-14.0, true_peak_max=-1.0, ove
             "notes": "Only the first audio stream is kept (AAC 256 kb/s, 48 kHz); video streams are copied without re-encoding."}
 
 
+def _audio_rms(path, start, end, window, audio_stream=0, align=False):
+    samples = max(1, round(48000 * window))
+    resample = "aresample=48000:first_pts=0" if align else "aresample=48000"
+    chain = f"{resample},asetnsamples=n={samples}:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-"
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+                 "-i", str(path), "-map", f"0:a:{audio_stream}", "-af", chain, "-f", "null", "-"], 300)
+    return [{"time": round(start + float(t), 3), "rms_db": None if "inf" in value else round(float(value), 1)}
+            for t, value in LEVEL.findall(done.stdout.decode("utf-8", "replace"))]
+
+
 def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0, series=False):
     meta = info(path, cache)
     streams = sum(1 for stream in meta["streams"] if stream["type"] == "audio")
@@ -626,12 +740,7 @@ def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0, 
         raise ToolError(f"More than {MAX_WINDOWS} windows requested; narrow the range or use window >= {max(0.1, smallest):g} s")
 
     def build(_):
-        samples = round(48000 * window)
-        chain = f"aresample=48000,asetnsamples=n={samples}:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-"
-        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
-                     "-i", str(path), "-map", f"0:a:{audio_stream}", "-af", chain, "-f", "null", "-"], 300)
-        levels = [{"time": round(start + float(t), 3), "rms_db": None if "inf" in value else round(float(value), 1)}
-                  for t, value in LEVEL.findall(done.stdout.decode("utf-8", "replace"))]
+        levels = _audio_rms(path, start, end, window, audio_stream)
         loud = sorted((item for item in levels if item["rms_db"] is not None), key=lambda item: -item["rms_db"])[:8]
         warnings = [f"The file has {streams} audio streams; only stream {audio_stream} was measured. Pass audio_stream to measure another."] if streams > 1 else []
         return {"kind": "levels", "path": str(path), "window": window, "windows": len(levels), "levels": levels,

@@ -754,7 +754,15 @@ destination and its sidecar must not exist.
 - Analysis tools (Python only, no VEGAS job): `frame_sheet` (chosen frames from
   several files, 16:9 cells, labels drawn from a text file with expansion off;
   optional `output` `.jpg`/`.jpeg` writes a new copy outside the cache using the
-  usual output-path rules, as `contact_sheet` also accepts),
+  usual output-path rules, as `contact_sheet` also accepts), `contact_sheet`
+  (with optional `fps` 1 to 30, mutually exclusive with `count` and at most the
+  file's frame rate: up to 36 consecutive frames from `start` selected by
+  decoded timestamp rather than the `fps` filter, refusing ranges with no video
+  frame; adds `fps`, `next_start` or null for lossless chaining, `levels_db`
+  per-tile dBFS RMS over `[time, time + 1/fps)` on audio stream 0 when sound is
+  present, and a single-string `notes` line explaining `levels_db` or the lack
+  of an audio stream; `fps` is part of the cache key, and replies without `fps`
+  are unchanged),
   `detect` (`scdet` scene changes and one- or two-frame shots, or `silencedetect`
   silences), `beat_grid` (standard-library port of the montage scripts'
   `beat_grid.py`: 8 kHz mono, 40-160 Hz and 40-4000 Hz onsets from 40 ms windows

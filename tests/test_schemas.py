@@ -466,6 +466,17 @@ class SchemaTests(unittest.TestCase):
                         self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
                     validate_tool(name, {**base, "output": valid_out})
 
+    def test_contact_sheet_fps_validation(self):
+        for rate in (1, 12, 29.97, 30):
+            with self.subTest(fps=rate):
+                self.assertEqual(validate_tool("cutbridge_contact_sheet", {"path": str(self.clip), "fps": rate})["fps"], rate)
+        for bad in (0, 0.5, 30.1, 60, True, "12"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ToolError, "fps"):
+                validate_tool("cutbridge_contact_sheet", {"path": str(self.clip), "fps": bad})
+        with self.assertRaisesRegex(ToolError, "not both") as caught:
+            validate_tool("cutbridge_contact_sheet", {"path": str(self.clip), "fps": 12, "count": 16})
+        self.assertIn("omit", str(caught.exception))
+
     # PROTO-15
     def test_tool_list_stays_within_its_size_budget(self):
         # Every tools/list turn pays for this in client context. Measured 27557 bytes with vegas_merge_project and

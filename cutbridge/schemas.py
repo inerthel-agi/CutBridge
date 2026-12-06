@@ -136,8 +136,9 @@ TOOLS = [
     tool("cutbridge_extract_frame", "Write one JPEG/PNG still at a timecode (seconds) to the media cache and return its path, size and the observed frame time. A sample for you to look at, not an analysis of the content.",
          obj({"path": PATH, "time": TIME, "width": {"type": "integer", "minimum": 64, "maximum": 1920, "default": 960},
               "format": {"type": "string", "enum": ["jpg", "png"], "default": "jpg"}}, ("path", "time"))),
-    tool("cutbridge_contact_sheet", "Contact sheet of evenly spaced frames (max 36) with burned timecodes; returns path and observed times. Grey filler for missing tiles; repeated_tiles warns on repeats. Optional output (.jpg) saves a copy outside the cache. Samples, not an understanding.",
+    tool("cutbridge_contact_sheet", "Contact sheet (max 36 tiles) with burned timecodes and observed times: count frames spread over [start, end), or consecutive frames at fps (1-30, not with count) with next_start and per-tile audio levels_db (dBFS). Grey filler; repeated_tiles warns on repeats. Optional output (.jpg) saves outside cache. Samples, not a viewing.",
          obj({"path": PATH, "start": TIME, "end": DURATION, "count": {"type": "integer", "minimum": 1, "maximum": 36, "default": 16},
+              "fps": {"type": "number", "minimum": 1, "maximum": 30},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
               "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True},
               "output": PATH},
@@ -661,8 +662,10 @@ def validate_tool(name, arguments):
     elif name in MEDIA_TOOLS:
         source = absolute_path(arguments["path"], file=True, label="arguments.path")
         validate_crop(arguments.get("crop"), "arguments.crop")
-        if name == "cutbridge_contact_sheet" and "output" in arguments:
-            if output_path(arguments["output"], label="arguments.output").suffix.lower() not in (".jpg", ".jpeg"):
+        if name == "cutbridge_contact_sheet":
+            if "fps" in arguments and "count" in arguments:
+                raise ToolError("Pass fps or count, not both: omit count to sample at fps, or omit fps to spread count frames evenly.")
+            if "output" in arguments and output_path(arguments["output"], label="arguments.output").suffix.lower() not in (".jpg", ".jpeg"):
                 raise ToolError("arguments.output must be .jpg or .jpeg")
         if name == "cutbridge_check_render":
             for index, span in enumerate(arguments.get("expect", {}).get("allowed_black", [])):
