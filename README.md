@@ -44,9 +44,9 @@ then the retail folder, then your Steam libraries. For another location:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-Vegas.ps1 -VegasAppPath 'C:\Program Files\VEGAS\VEGAS Pro 23.0'
 ```
 
-Agent registration uses the clients' own commands. Codex registers the server
-in its user configuration; Claude and Gemini register it for this project, so
-run them from this folder. To connect only Claude, use `-Agents claude -Apply`.
+Agent registration uses the clients' own commands. Codex and Antigravity
+(through its `agy` CLI) register the server in their user configuration; Claude
+and Gemini register it for this project, so run them from this folder. To connect only Claude, use `-Agents claude -Apply`.
 Without `-Apply`, the script prints the commands. Re-running it keeps matching
 entries and refuses to replace a different server named `cutbridge`.
 
@@ -117,7 +117,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `--model` | String | None | Declare a model label for this MCP process; it does not select the model. |
 | `--wait-default` | Seconds, 0 to 50 | 20 | MCP server: how long a VEGAS tool waits for its job before answering. 0 returns the receipt at once. |
 | `-VegasAppPath` | Path | Detected | VEGAS application folder for the install, build, test and start scripts. |
-| `-Agents` | String array | `codex`, `claude`, `gemini` | Clients to register. Missing ones only warn unless named. |
+| `-Agents` | String array | `codex`, `claude`, `gemini`, `antigravity` | Clients to register. Missing ones only warn unless named. |
 | `-PythonPath` | Path | First `python` on `PATH` | Interpreter registered with the clients (3.10 or later). |
 | `-Apply` | Boolean | Off | Register instead of printing commands. |
 | `-Uninstall`, `-WhatIf` | Switch | Off | Remove this clone's connector (`-WhatIf` previews). |

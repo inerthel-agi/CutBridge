@@ -1,9 +1,9 @@
 [CmdletBinding()]
 param(
     # Clients to register. When omitted, every client found on PATH is used and missing ones
-    # only produce a warning. When given, a missing client is an error.
-    [ValidateSet('codex', 'claude', 'gemini')]
-    [string[]]$Agents = @('codex', 'claude', 'gemini'),
+    # only produce a warning. When given, a missing client is an error. antigravity uses the agy CLI.
+    [ValidateSet('codex', 'claude', 'gemini', 'antigravity')]
+    [string[]]$Agents = @('codex', 'claude', 'gemini', 'antigravity'),
     [switch]$Apply,
     # Python interpreter to register. Empty = first python on PATH that is not the Microsoft
     # Store alias. Must be Python 3.10 or newer.
@@ -61,18 +61,20 @@ $commands = @{
     codex = @('mcp', 'add', 'cutbridge', '--', $pythonPath, $serverPath)
     claude = @('mcp', 'add', '--transport', 'stdio', '--scope', 'project', 'cutbridge', '--', $pythonPath, $serverPath)
     gemini = @('mcp', 'add', '--transport', 'stdio', '--scope', 'project', 'cutbridge', $pythonPath, $serverPath)
+    antigravity = @('mcp', 'add', 'cutbridge', '--', $pythonPath, $serverPath)
 }
+$cliNames = @{ codex = 'codex'; claude = 'claude'; gemini = 'gemini'; antigravity = 'agy' }
 $explicitAgents = $PSBoundParameters.ContainsKey('Agents')
 $found = [ordered]@{}
 foreach ($agentName in $Agents) {
-    $agentCommand = Get-Command $agentName -ErrorAction SilentlyContinue | Select-Object -First 1
+    $agentCommand = Get-Command $cliNames[$agentName] -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($agentCommand) { $found[$agentName] = $agentCommand; continue }
     if ($explicitAgents) { throw "$agentName was requested with -Agents but its CLI is not on PATH." }
     Write-Warning "$agentName CLI not found on PATH; skipped."
 }
 if ($found.Count -eq 0) {
     throw ('No MCP client CLI found. Looked for: ' + ($Agents -join ', ') +
-        '. Install at least one (Codex, Claude Code or Gemini CLI) and make sure it is on PATH.')
+        '. Install at least one (Codex, Claude Code, Gemini CLI or Antigravity with its agy CLI) and make sure it is on PATH.')
 }
 
 Push-Location $projectRoot
@@ -94,7 +96,12 @@ try {
             }
         }
         else {
-            $settingsPath = if ($agentName -eq 'claude') { Join-Path $projectRoot '.mcp.json' } else { Join-Path $projectRoot '.gemini\settings.json' }
+            $settingsPath = switch ($agentName) {
+                'claude' { Join-Path $projectRoot '.mcp.json' }
+                'gemini' { Join-Path $projectRoot '.gemini\settings.json' }
+                # Where "agy mcp add" writes: the user's global Antigravity MCP config.
+                default { Join-Path $env:USERPROFILE '.gemini\config\mcp_config.json' }
+            }
             if (Test-Path -LiteralPath $settingsPath) {
                 # Explicit UTF-8: Windows PowerShell 5.1 would read the file as ANSI and mangle accented paths.
                 $existingServer = ([System.IO.File]::ReadAllText($settingsPath, $utf8) | ConvertFrom-Json).mcpServers.cutbridge
@@ -132,5 +139,5 @@ Write-Output ('Server status check: ' + $(if ($status.ExitCode -eq 0) { 'connect
 Write-Output "Python: $pythonPath"
 Write-Output 'Scope: Claude Code and Gemini CLI entries are project-scoped (.mcp.json / .gemini\settings.json in this folder): start the client from'
 Write-Output "  $projectRoot"
-Write-Output '  Codex is registered for your user, so it works from any folder.'
+Write-Output '  Codex and Antigravity (~\.gemini\config\mcp_config.json) are registered for your user, so they work from any folder.'
 Write-Output 'Next: restart the client, then ask it to call cutbridge_status.'

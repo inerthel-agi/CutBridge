@@ -52,12 +52,19 @@ namespace CutBridge.VegasConnector
                 AgentSession first = AgentSessions.Parse(data, path, now);
                 AgentSession second = AgentSessions.Parse(data, path, now);
                 List<AgentSession> grouped = AgentSessions.Group(new List<AgentSession> { first, second });
-                Check(grouped.Count == 1 && grouped[0].Count == 2, "Group equivalent client/model connections");
+                Check(grouped.Count == 1 && grouped[0].Count == 2, "Group connections of one client app");
                 Check(first.Count == 1, "Grouping must not mutate source sessions");
                 second.ActivityUtc = first.ActivityUtc.AddSeconds(5); second.Activity = "newest";
                 Check(AgentSessions.Group(new List<AgentSession> { first, second })[0].Activity == "newest", "Last call is independent of heartbeat ordering");
-                second.Model = "Other model";
-                Check(AgentSessions.Group(new List<AgentSession> { first, second }).Count == 2, "Different models must keep separate rows");
+                second.Model = "Other model"; second.Version = "2";
+                grouped = AgentSessions.Group(new List<AgentSession> { first, second });
+                Check(grouped.Count == 1 && grouped[0].Model == "Other model" && grouped[0].Version == "2" && grouped[0].Count == 2,
+                    "One row per app shows the session with the latest call, model included");
+                Check(AgentSessions.Group(new List<AgentSession> { second, first })[0].Model == "Other model", "Representative does not depend on read order");
+                first.Online = true; second.Online = false;
+                Check(AgentSessions.Group(new List<AgentSession> { second, first })[0].Model == first.Model, "An open session stands before a closed one with a later call");
+                AgentSession codex = AgentSessions.Parse(data, path, now); codex.App = AgentSessions.ClientName("codex-cli", "");
+                Check(AgentSessions.Group(new List<AgentSession> { first, codex }).Count == 2, "Different client apps keep separate rows");
                 Check(SvgIcons.For("Claude Code claude-code") == SvgIcons.Claude && SvgIcons.For("Claude Desktop") == SvgIcons.Claude, "Claude clients get the Claude mark");
                 Check(SvgIcons.For("Codex CLI codex-cli") == SvgIcons.OpenAI && SvgIcons.For("chatgpt") == SvgIcons.OpenAI, "Codex clients get the OpenAI mark");
                 Check(SvgIcons.For("Gemini CLI") == null && SvgIcons.For(null) == null, "Other clients keep the letter avatar");

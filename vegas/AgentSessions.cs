@@ -8,38 +8,31 @@ namespace CutBridge.VegasConnector
 {
     internal sealed class AgentSession
     {
-        internal string Id, Client, RawClient, Version, Model, ModelSource, State, LastTool, Activity, Detail;
+        internal string Id, App, Client, RawClient, Version, Model, ModelSource, State, LastTool, Activity, Detail;
         internal bool Online;
         internal DateTime Updated, ActivityUtc;
         internal int Count = 1;
+        internal AgentSession Copy() { return (AgentSession)MemberwiseClone(); }
     }
 
     internal static class AgentSessions
     {
+        // One row per client application (from the MCP client_name): its open session with the latest call stands for the others.
         internal static List<AgentSession> Group(List<AgentSession> sessions)
         {
             Dictionary<string, AgentSession> groups = new Dictionary<string, AgentSession>(StringComparer.Ordinal);
             foreach (AgentSession item in sessions)
             {
-                string key = item.Client + "\n" + item.Model + "\n" + item.ModelSource + "\n" + item.State + "\n" + item.Version;
+                string key = item.App ?? item.Client;
                 AgentSession group;
+                int count = 1;
                 if (groups.TryGetValue(key, out group))
                 {
-                    group.Count++;
-                    if (item.ActivityUtc > group.ActivityUtc)
-                    {
-                        group.ActivityUtc = item.ActivityUtc; group.Activity = item.Activity;
-                        group.LastTool = item.LastTool; group.Detail = item.Detail;
-                    }
+                    count = group.Count + 1;
+                    if (item.Online == group.Online ? item.ActivityUtc <= group.ActivityUtc : group.Online) { group.Count = count; continue; }
                 }
-                else
-                {
-                    // Read() is newest-first. Keep that representative's activity.
-                    group = new AgentSession { Id = key, Client = item.Client, RawClient = item.RawClient, Version = item.Version,
-                        Model = item.Model, ModelSource = item.ModelSource, State = item.State, LastTool = item.LastTool,
-                        Activity = item.Activity, ActivityUtc = item.ActivityUtc, Detail = item.Detail, Online = item.Online, Updated = item.Updated };
-                    groups.Add(key, group);
-                }
+                group = item.Copy(); group.Id = key; group.Count = count;
+                groups[key] = group;
             }
             List<AgentSession> rows = new List<AgentSession>(groups.Values);
             rows.Sort(delegate(AgentSession a, AgentSession b) {
@@ -108,7 +101,7 @@ namespace CutBridge.VegasConnector
             if (sourceLabel == "Not reported") model = "";
             return new AgentSession
             {
-                Id = id, RawClient = raw, Client = declared.Length > 0 ? declared + " (declared)" : ClientName(raw, title),
+                Id = id, App = ClientName(raw, title), RawClient = raw, Client =declared.Length > 0 ? declared + " (declared)" : ClientName(raw, title),
                 Version = Text(data, "client_version"), Model = model.Length > 0 ? model : "Not reported",
                 ModelSource = model.Length > 0 ? sourceLabel : "Not reported", Updated = updated, Online = online,
                 State = online ? "Session open" : (state == "disconnected" ? "Disconnected" : (fresh ? "Connecting" : "No heartbeat")),

@@ -110,7 +110,7 @@ def tool(name, description, schema):
 
 
 TOOLS = [
-    tool("cutbridge_report_session", "Declare this session's model or client label for the VEGAS window. Only report an identity you actually know; clear with an empty string after an unknown model switch. Declarations are not verification.",
+    tool("cutbridge_report_session", "Declare this session's model or client label for the VEGAS window. Call again after each model switch. Only report an identity you actually know; clear with an empty string after an unknown model switch. Declarations are not verification.",
          obj({"model": {"type": "string", "maxLength": 160},
               "client_label": {"type": "string", "maxLength": 160}}, minProperties=1)),
     tool("cutbridge_status", "Check VEGAS connector (live fields only online).", obj({})),

@@ -19,7 +19,7 @@
 | Render fails at once with a VEGAS dialog "The system is low on memory" | Seen with the XAVC S Long and MAGIX HEVC 1920x1080-23.976p templates, also right after a VEGAS restart: an encoder failure, not memory. | Click OK in VEGAS (the job then fails with nothing written), pick another template: `Internet HD 1080p 59.94 fps (NVENC)` and the FFmpeg recipe in agent-usage.md for 23.976. |
 | "mailbox is not configured" | `CUTBRIDGE_HOME` or `CutBridge.home` is missing. | Run `scripts/Install-Vegas.ps1`. |
 | `ffprobe` or `ffmpeg` not found | FFmpeg is not on PATH. | Install FFmpeg, put both programs on PATH, restart your agent client. Only the media tools need it. |
-| Registration refused: "different server named cutbridge" | An older entry points to another folder. | Remove it first: `codex mcp remove cutbridge`, `claude mcp remove cutbridge -s project`, `gemini mcp remove cutbridge -s project`, then run `Connect-Agents.ps1 -Apply` again. |
+| Registration refused: "different server named cutbridge" | An older entry points to another folder. | Remove it first: `codex mcp remove cutbridge`, `claude mcp remove cutbridge -s project`, `gemini mcp remove cutbridge -s project`, `agy mcp remove cutbridge`, then run `Connect-Agents.ps1 -Apply` again. |
 
 Run `python -m cutbridge --diagnose` for a report with paths replaced by
 placeholders. Paste that into an issue, not `--status` output or mailbox files.

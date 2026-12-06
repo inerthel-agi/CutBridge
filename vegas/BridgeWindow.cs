@@ -888,7 +888,7 @@ namespace CutBridge.VegasConnector
                 if (mark == null || !SvgIcons.Fill(g, mark, new RectangleF(avatar.X + S(7), avatar.Y + S(7), avatar.Width - S(14), avatar.Height - S(14)), glyph))
                     Draw(g, s.Client.Length > 0 ? s.Client.Substring(0, 1).ToUpperInvariant() : "?", FBold, glyph, avatar, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 string model = s.ModelSource == "Not reported" ? "Model not reported" : s.Model + "  ·  " + (s.ModelSource == "Configured" ? "set in config" : "declared by the agent");
-                Draw(g, s.Client + (s.Count > 1 ? "  ×" + s.Count : ""), FBold, Ink, new Rectangle(b.X + S(58), b.Y + S(9), b.Width - S(250), S(20)), TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+                Draw(g, s.Client, FBold, Ink, new Rectangle(b.X + S(58), b.Y + S(9), b.Width - S(250), S(20)), TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
                 Draw(g, model, FSmall, Muted, new Rectangle(b.X + S(58), b.Y + S(29), b.Width - S(250), S(18)), TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
                 Draw(g, s.State, FSmall, s.Online ? Green : Muted, new Rectangle(b.Right - S(180), b.Y + S(11), S(164), S(18)), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
                 Draw(g, s.Activity, FMono, Muted, new Rectangle(b.Right - S(180), b.Y + S(29), S(164), S(18)), TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
@@ -907,7 +907,7 @@ namespace CutBridge.VegasConnector
                 if (row != hover)
                 {
                     hover = row; Invalidate();
-                    if (Hints != null) Hints.SetToolTip(this, row >= 0 ? Items[row].Detail + "\nGrouped MCP sessions: " + Items[row].Count + "\nLast tool: " + Items[row].LastTool : "");
+                    if (Hints != null) Hints.SetToolTip(this, row >= 0 ? Items[row].Detail + "\nSessions of this app: " + Items[row].Count + " (the latest call is shown)\nLast tool: " + Items[row].LastTool : "");
                 }
             }
             protected override void OnMouseLeave(EventArgs e) { hover = -1; Invalidate(); base.OnMouseLeave(e); }
@@ -1464,11 +1464,11 @@ namespace CutBridge.VegasConnector
             int connected = 0; StringBuilder signature = new StringBuilder();
             foreach (AgentSession session in sessions)
             {
-                if (session.Online) connected += session.Count;
+                if (session.Online) connected++;
                 signature.Append(session.Id).Append(session.Count).Append(session.Client).Append(session.Model).Append(session.ModelSource).Append(session.State).Append(session.Activity).Append(session.LastTool);
             }
             openSessions = connected;
-            agentBar.RightText = (connected == 1 ? "1 open session" : connected + " open sessions") + (sessions.Count > 3 ? "  ·  " + (sessions.Count - 3) + " more, scroll" : ""); agentBar.RightColor = connected > 0 ? Green : Muted; agentBar.Invalidate();
+            agentBar.RightText = (connected == 1 ? "1 app connected" : connected + " apps connected") + (sessions.Count > 3 ? "  ·  " + (sessions.Count - 3) + " more, scroll" : ""); agentBar.RightColor = connected > 0 ? Green : Muted; agentBar.Invalidate();
             emptyAgents.Visible = sessions.Count == 0;
             if (layoutRef != null) layoutRef.RowStyles[6].Height = sessions.Count == 0 ? S(76) : Math.Min(3, sessions.Count) * AgentList.RowHeight + S(14);
             if (sessionSignature == signature.ToString()) return;
