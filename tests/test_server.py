@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from cutbridge.bridge import EXPECTED_CONNECTOR, Bridge, default_home, read_json, strict_json, timestamp, utc_now, write_json
 from cutbridge.schemas import TOOL_MAP, ToolError, validate_tool
-from cutbridge.server import MCPServer
+from cutbridge.server import MCPServer, image_block
 
 
 REV = "0123456789abcdef"
@@ -67,6 +67,125 @@ class ServerTests(unittest.TestCase):
         for entry in tools:
             self.assertIs(entry["inputSchema"]["additionalProperties"], False)
         self.assertIn("vegas_probe_media", {tool["name"] for tool in tools})
+
+    def test_direction_documents_record_the_declared_model_and_queue_nothing(self):
+        self.initialize()
+        folder = Path(self.temp.name) / "direction"
+        folder.mkdir()
+
+        def call(name, arguments):
+            return self.server.handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": arguments}})["result"]
+
+        with patch.dict(os.environ):
+            os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+            call("cutbridge_direction", {"action": "init", "workspace": str(folder)})
+            self.assertEqual(read_json(folder / "journal" / "000001.json")["author"], {"agent": "test"})   # no model declared: none recorded
+            call("cutbridge_report_session", {"model": "test-model"})
+            reply = call("cutbridge_direction", {"action": "put", "workspace": str(folder),
+                                                 "document": {"cutbridge_doc": {"type": "brief", "version": 1}, "mode": "guided"}})
+        self.assertFalse(reply["isError"])
+        self.assertEqual([block["type"] for block in reply["content"]], ["text"])
+        stored = json.loads(reply["content"][0]["text"])
+        self.assertEqual(read_json(folder / "documents" / f"{stored['id']}.json")["author"],
+                         {"agent": "test", "model": "test-model", "model_source": "agent_reported"})
+        self.assertEqual(list((self.home / "requests").iterdir()), [])
+
+    def tool(self, name, arguments, request_id=9):
+        return self.server.handle({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})["result"]
+
+    def test_media_transfer_decides_whether_the_image_tools_return_pictures_inline(self):
+        self.initialize()
+        still = Path(self.temp.name) / "still.jpg"
+        still.write_bytes(b"\xff\xd8jpeg")
+        expected = {None: False, "": False, "none": False, "session_model": True, "external_allowed": True, "everything": False}
+        with patch.object(Bridge, "call", return_value={"kind": "image", "path": str(still)}):
+            for setting, inline in expected.items():
+                for name in ("cutbridge_extract_frame", "cutbridge_contact_sheet", "cutbridge_fx_preview"):
+                    with self.subTest(setting=setting, tool=name), patch.dict(os.environ):
+                        os.environ.pop("CUTBRIDGE_MEDIA_TRANSFER", None)
+                        if setting is not None:
+                            os.environ["CUTBRIDGE_MEDIA_TRANSFER"] = setting
+                        content = self.tool(name, {})["content"]
+                        self.assertEqual([block["type"] for block in content], ["text", "image"] if inline else ["text"])
+                        value = json.loads(content[0]["text"])
+                        self.assertEqual(value["path"], str(still))   # the file is always there
+                        self.assertEqual("inline_image" in value, not inline)
+        with patch.dict(os.environ, {"CUTBRIDGE_MEDIA_TRANSFER": "everything"}):
+            status = self.bridge.status()
+        self.assertEqual(status["media_transfer"], "none")
+        self.assertIn("none applies", status["media_transfer_note"])
+        with patch.dict(os.environ, {"CUTBRIDGE_MEDIA_TRANSFER": "session_model"}):
+            self.assertEqual(self.bridge.status()["media_transfer"], "session_model")
+
+    def test_media_transfer_flag_is_set_at_start_only(self):
+        environment = {key: value for key, value in os.environ.items() if key != "CUTBRIDGE_MEDIA_TRANSFER"}
+        root = Path(__file__).resolve().parent.parent
+        for flag, expected in ((None, "none"), ("session_model", "session_model")):
+            command = [sys.executable, "-m", "cutbridge", "--home", str(self.home), "--status", *(["--media-transfer", flag] if flag else [])]
+            result = subprocess.run(command, cwd=root, env=environment, capture_output=True, text=True, timeout=60)
+            self.assertEqual(json.loads(result.stdout)["media_transfer"], expected, result.stderr)
+        refused = subprocess.run([sys.executable, "-m", "cutbridge", "--status", "--media-transfer", "all"], cwd=root, env=environment,
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("invalid choice", refused.stderr)
+        self.assertNotIn("media_transfer", json.dumps(TOOL_MAP["cutbridge_status"]["inputSchema"]))   # no tool argument sets it
+
+    def test_a_documented_journey_through_mcp_queues_no_job_and_returns_no_picture(self):
+        """The method's steps (docs/art-direction.md) with a model declared, VEGAS offline and the default setting."""
+        folder = Path(self.temp.name) / "edit" / "direction"
+        folder.mkdir(parents=True)
+        clip = folder.parent / "clip.mp4"
+        clip.write_bytes(b"synthetic")
+        stat = clip.stat()
+        source = {"path": str(clip), "bytes": stat.st_size, "modified_ns": str(stat.st_mtime_ns)}
+        fake_info = {"kind": "info", "duration": 20.0, "streams": [{"type": "video", "fps": 30.0, "nominal_fps": 30.0, "variable_rate": False}]}
+        self.initialize()
+        self.server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        def direction(**arguments):
+            reply = self.tool("cutbridge_direction", {"workspace": str(folder), **arguments})
+            self.assertFalse(reply["isError"], reply["content"][0]["text"])
+            self.assertEqual([block["type"] for block in reply["content"]], ["text"])
+            return json.loads(reply["content"][0]["text"])
+
+        def doc(doc_type, **fields):
+            return {"cutbridge_doc": {"type": doc_type, "version": 1}, **fields}
+
+        with patch.dict(os.environ), patch("cutbridge.media.info", return_value=fake_info):
+            for key in ("CUTBRIDGE_OUTPUT_ROOT", "CUTBRIDGE_MEDIA_TRANSFER", "CUTBRIDGE_MEMORY"):
+                os.environ.pop(key, None)
+            os.environ["CUTBRIDGE_MEMORY"] = str(Path(self.temp.name) / "memory")
+            self.tool("cutbridge_report_session", {"model": "test-model"})
+            status = json.loads(self.tool("cutbridge_status", {})["content"][0]["text"])
+            self.assertEqual((status["state"], status["media_transfer"]), ("disconnected", "none"))
+            direction(action="init")
+            brief = direction(action="put", document=doc("brief", mode="collaborative", request="A tense one-minute edit.",
+                                                         budget={"directions": 3, "sketches": 2, "iterations": 2, "unsolicited": False}))
+            material = direction(action="put", document=doc("material", items=[
+                {"kind": "moment", "by": "model", "source": source, "frame": 120, "time": 4.0, "text": "The turn."},
+                {"kind": "source_limit", "by": "user", "text": "Compressed recording."}]))
+            intention = direction(action="put", document=doc("intention", stance="Quiet, then fast.", declared_choices=[{"text": "Off-beat cuts in the chase."}],
+                                                             sequences=[{"range": {"start": 0, "end": 900}, "purpose": "Set up."},
+                                                                        {"range": {"start": 900, "end": 1800}, "purpose": "Chase."}]))
+            direction(action="seal", id=intention["id"], timeline={"rate": "30/1", "length": 1800})
+            proposal = direction(action="put", document=doc("proposal", scope="sequence", kind="enrichment", starting_point="The music's break.",
+                                                            targets=[intention["assigned"]["sequences"][1]], status="imagined"))
+            direction(action="put", document=doc("evaluation", level="sequence", evaluator={"blind": True}, compared=[proposal["id"]],
+                                                 findings=[{"register": "coherence", "status": "signal", "range": {"domain": "timeline", "start": 900, "end": 960},
+                                                            "evidence": {"kind": "frame", "ref": "frame 930"}, "text": "Worth a look.",
+                                                            "sequence": intention["assigned"]["sequences"][1]}],
+                                                 appraisals=[{"text": "The chase starts late.", "by": "evaluator", "uncertainty": "One viewing."}]))
+            direction(action="journal", entry={"kind": "decision", "text": "Keep the long take.", "refs": [proposal["id"]]})
+            moments = direction(action="export", ids=material["assigned"]["items"][:1])["moments"]
+            case = json.loads(self.tool("cutbridge_memory", {"action": "add", "case": doc("case", user_words="Plus court.", scope="sequence")})["content"][0]["text"])
+            report = direction(action="verify")
+        self.assertEqual((report["ok"], report["entries"]), (True, 8))   # init, five puts, the seal, the decision
+        self.assertEqual(moments[0], {"v": 1, "id": material["assigned"]["items"][0], "source": source, "frame": 120})
+        stored = read_json(folder / "documents" / f"{brief['id']}.json")
+        self.assertEqual((stored["media_transfer"], stored["author"]),
+                         ("none", {"agent": "test", "model": "test-model", "model_source": "agent_reported"}))
+        self.assertEqual(read_json(Path(self.temp.name) / "memory" / f"{case['id']}.json")["author"]["model"], "test-model")
+        self.assertEqual(list((self.home / "requests").iterdir()), [])
 
     def test_protocol_negotiation(self):
         request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params":
@@ -366,6 +485,52 @@ class ServerTests(unittest.TestCase):
         write_json(self.home / "heartbeat.json", {**beat, "close_media_on_focus_loss": False})
         self.assertNotIn("media_warning", self.bridge.status())
 
+    def test_stale_heartbeat_does_not_copy_live_connector_fields(self):
+        stale = {"connector": "VEGAS", "version": "0.1.0",
+                 "updated_utc": timestamp(utc_now() - timedelta(days=16)),
+                 "busy": True, "state": "ready", "project_token": "a" * 32, "render_percent": 42,
+                 "interrupted_jobs": ["b" * 32], "export_mode": "auto", "encoder_preference": "cpu",
+                 "interpolation": 4, "close_media_on_focus_loss": True,
+                 "approval": {"file_name": "clip.mp4"}}
+        live_keys = ("project_token", "render_percent", "interrupted_jobs", "export_mode",
+                     "encoder_preference", "interpolation", "close_media_on_focus_loss",
+                     "media_warning", "version_mismatch", "approval")
+        write_json(self.home / "heartbeat.json", stale)
+        with patch.object(Bridge, "_connector_holds_lock", return_value=False):
+            status = self.bridge.status()
+        self.assertEqual((status["online"], status["busy"], status["state"]), (False, False, "disconnected"))
+        self.assertIsNone(status["connector"])
+        self.assertGreater(status["heartbeat_age_seconds"], 1_000_000)
+        for key in live_keys:
+            self.assertNotIn(key, status)
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True):
+            uncertain = self.bridge.status()
+        self.assertEqual((uncertain["online"], uncertain["busy"], uncertain["state"]), (False, False, "uncertain"))
+        self.assertIsNone(uncertain["connector"])
+        for key in live_keys:
+            self.assertNotIn(key, uncertain)
+        write_json(self.home / "heartbeat.json", {**stale, "state": "rendering"})
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True):
+            rendering = self.bridge.status()
+        self.assertEqual((rendering["online"], rendering["busy"], rendering["state"]), (False, False, "rendering"))
+        self.assertIsNone(rendering["connector"])
+        self.assertIn("not evidence of failure", rendering["detail"])
+        for key in live_keys:
+            self.assertNotIn(key, rendering)
+
+    def test_interpolation_choice_ignores_stale_heartbeat(self):
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR,
+                   "updated_utc": timestamp(utc_now() - timedelta(minutes=10)), "busy": False, "interpolation": 4})
+        self.assertIsNone(self.bridge.interpolation_choice())
+        with patch.object(Bridge, "status", return_value={"online": False, "interpolation": 4}):
+            self.assertIsNone(self.bridge.interpolation_choice())
+        source = Path(self.temp.name) / "clip.mp4"
+        source.write_bytes(b"x")
+        output = Path(self.temp.name) / "out.mp4"
+        with self.assertRaisesRegex(ToolError, "cannot be read"):
+            self.bridge.call("cutbridge_interpolate", {"path": str(source), "output": str(output)})
+        self.assertFalse(output.exists())
+
     def test_cancel_render_only_for_a_running_render(self):
         import cutbridge.bridge as module
         write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": module.EXPECTED_CONNECTOR,
@@ -490,12 +655,107 @@ class ServerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 strict_json(value)
 
+    def test_a_preview_clip_is_returned_as_a_path_not_an_image_block(self):
+        clip, still = Path(self.temp.name) / "preview.mp4", Path(self.temp.name) / "strip.jpg"
+        clip.write_bytes(b"not an image")
+        still.write_bytes(b"\xff\xd8 small jpeg")
+        self.assertIsNone(image_block({"kind": "video", "path": str(clip)}))
+        self.assertEqual(image_block({"kind": "image", "path": str(still)})["mimeType"], "image/jpeg")
+
     def test_absolute_script_invocation_from_other_cwd(self):
         script = Path(__file__).resolve().parents[1] / "cutbridge" / "__main__.py"
         result = subprocess.run([sys.executable, str(script), "--home", str(self.home), "--status"],
                                 cwd=self.temp.name, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 2, result.stderr)  # no heartbeat: not ready
         self.assertEqual(json.loads(result.stdout)["home"], str(self.home))
+
+    def test_status_surfaces_modal_dialogs_online_and_on_uncertain(self):
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+            "busy": False, "state": "ready", "process_id": 123, "modal_dialogs": ["Missing Media"],
+        })
+        status = self.bridge.status()
+        self.assertEqual(status.get("modal_dialogs"), ["Missing Media"])
+        self.assertIn("Missing Media", status.get("detail", ""))
+
+        # Stale heartbeat while VEGAS holds lock (uncertain): probe process windows for #32770 dialogs.
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now() - timedelta(seconds=60)),
+            "busy": True, "state": "busy", "process_id": 456,
+        })
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True), \
+                patch.object(Bridge, "_process_modal_dialogs", return_value=["The system is low on memory"]):
+            status = self.bridge.status()
+            self.assertEqual(status["state"], "uncertain")
+            self.assertEqual(status.get("modal_dialogs"), ["The system is low on memory"])
+            self.assertIn("The system is low on memory", status["detail"])
+
+        # Stale heartbeat during a render while VEGAS holds lock: still reports any open modal dialog.
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now() - timedelta(seconds=60)),
+            "busy": True, "state": "rendering", "process_id": 456,
+        })
+        with patch.object(Bridge, "_connector_holds_lock", return_value=True), \
+                patch.object(Bridge, "_process_modal_dialogs", return_value=["The system is low on memory"]):
+            status = self.bridge.status()
+            self.assertEqual(status["state"], "rendering")
+            self.assertEqual(status.get("modal_dialogs"), ["The system is low on memory"])
+            self.assertIn("The system is low on memory", status["detail"])
+
+    def test_external_title_and_peak_building_surfaced_in_status_and_submit(self):
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+            "busy": True, "state": "busy", "action": "vegas_operation",
+            "external_title": "42% - Building peaks - VEGAS Pro 23.0", "process_id": 123,
+        })
+        status = self.bridge.status()
+        self.assertEqual(status.get("external_title"), "42% - Building peaks - VEGAS Pro 23.0")
+        self.assertIn("busy with its own render or operation; queued requests wait.", status["detail"])
+        self.assertIn("42% - Building peaks", status["detail"])
+        with self.assertRaises(ToolError) as refused:
+            self.bridge.call("vegas_get_project", {})
+        self.assertIn("its own render or operation", str(refused.exception))
+        self.assertIn("42% - Building peaks", str(refused.exception))
+
+        # Without external_title, refusal still mentions building peaks as an example.
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+            "busy": True, "state": "busy", "action": "vegas_operation", "process_id": 123,
+        })
+        with self.assertRaises(ToolError) as refused_plain:
+            self.bridge.call("vegas_get_project", {})
+        self.assertIn("its own render or operation", str(refused_plain.exception))
+        self.assertIn("peaks", str(refused_plain.exception).lower())
+
+    def test_failed_reply_preserves_partial_added_events_and_started_proxies(self):
+        clips_job = uuid.uuid4().hex
+        write_json(self.home / "responses" / f"{clips_job}.json", {
+            "id": clips_job, "state": "failed",
+            "result": {
+                "action": "add_clips", "project_token": "a" * 32,
+                "revision_before": "0" * 16, "revision_after": "1" * 16, "timeline_changed": True,
+                "added_events": [{"track_index": 0, "event_index": 0, "event_id": "77", "type": "video"}],
+            },
+            "error": "boom. 1 event was already added before this failure (see added_events).",
+        })
+        clips_status = self.bridge.job_status(clips_job)
+        self.assertEqual(clips_status["state"], "failed")
+        self.assertEqual(clips_status["result"]["added_events"],
+                         [{"track_index": 0, "event_index": 0, "event_id": "77", "type": "video"}])
+
+        proxy_job = uuid.uuid4().hex
+        write_json(self.home / "responses" / f"{proxy_job}.json", {
+            "id": proxy_job, "state": "failed",
+            "result": {
+                "action": "generate_proxies", "project_token": "a" * 32, "revision_before": None,
+                "started": [{"path": "C:\\media\\a.mp4", "proxy": "C:\\media\\a.mp4.sfvp0", "exists": False}],
+            },
+            "error": "boom. 1 proxy was already started before this failure (see started).",
+        })
+        proxy_status = self.bridge.job_status(proxy_job)
+        self.assertEqual(proxy_status["state"], "failed")
+        self.assertEqual(proxy_status["result"]["started"],
+                         [{"path": "C:\\media\\a.mp4", "proxy": "C:\\media\\a.mp4.sfvp0", "exists": False}])
 
 
 if __name__ == "__main__":

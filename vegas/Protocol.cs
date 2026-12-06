@@ -16,11 +16,21 @@ namespace CutBridge.VegasConnector
         internal static readonly Regex IdPattern = new Regex("^[0-9a-f]{32}$", RegexOptions.CultureInvariant);
 
         // VEGAS shows "<N>% - <project> - VEGAS Pro 23.0" in its main window title while it renders, and
-        // "0% (2 of 108) - Opening project" while it loads a project. Only the VEGAS main window may be read
-        // or have a Cancel pressed, never a dialog (Preferences, File Open, Render As, #32770).
+        // "0% (2 of 108) - Opening project" or "<N>% - Building peaks..." while it loads or builds peaks.
+        // Only the VEGAS main window may be read or have a Cancel pressed, never a dialog (Preferences, File Open, Render As, #32770).
         internal static readonly Regex ProgressTitlePattern = new Regex(@"^(\d{1,3})\s?%(\s*\([^)]*\))?\s-\s", RegexOptions.CultureInvariant);
 
-        // className is the window class (VEGAS main window: "Vegas.Class..."); loading is true for the "(n of m)" form.
+        private static readonly string[] ExternalOperationPrefixes = { "Building peak", "Opening project", "Loading project", "Saving project", "Conforming media" };
+
+        private static bool IsExternalOperationTitle(string rest)
+        {
+            string trimmed = (rest ?? "").TrimStart();
+            foreach (string prefix in ExternalOperationPrefixes)
+                if (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        // className is the window class (VEGAS main window: "Vegas.Class..."); loading is true for "(n of m)" or known operation prefixes.
         internal static bool IsMainWindowProgress(string className, string title, out double percent, out bool loading)
         {
             percent = -1; loading = false;
@@ -29,7 +39,7 @@ namespace CutBridge.VegasConnector
             Match match = ProgressTitlePattern.Match(title);
             if (!match.Success) return false;
             percent = Double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
-            loading = match.Groups[2].Success;
+            loading = match.Groups[2].Success || IsExternalOperationTitle(title.Substring(match.Length));
             return true;
         }
 
@@ -53,6 +63,27 @@ namespace CutBridge.VegasConnector
         internal static bool HomeFromSidecar()
         {
             return System.String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CUTBRIDGE_HOME"));
+        }
+
+        // A sidecar that names a missing folder, or a leftover ...\work\bridge whose repo moved away
+        // (missing sibling cutbridge\), must not be connected to silently.
+        internal static string SidecarHomeProblem(string home, Predicate<string> directoryExists)
+        {
+            if (!directoryExists(home))
+                return "Mailbox folder not found: " + home + ". Run scripts/Install-Vegas.ps1 from the current CutBridge folder.";
+            string full = Path.GetFullPath(home).TrimEnd('\\', '/');
+            if (System.String.Equals(Path.GetFileName(full), "bridge", StringComparison.OrdinalIgnoreCase))
+            {
+                string parent = Path.GetDirectoryName(full);
+                if (!System.String.IsNullOrEmpty(parent) && System.String.Equals(Path.GetFileName(parent), "work", StringComparison.OrdinalIgnoreCase))
+                {
+                    string repo = Path.GetDirectoryName(parent);
+                    if (!System.String.IsNullOrEmpty(repo) && !directoryExists(Path.Combine(repo, "cutbridge")))
+                        return "Mailbox folder " + home + " has no CutBridge checkout next to it (missing " + Path.Combine(repo, "cutbridge")
+                            + "). The repository appears to have moved; run scripts/Install-Vegas.ps1 from the current CutBridge folder.";
+                }
+            }
+            return null;
         }
 
         // The path stored in CutBridge.home, or null when it is missing or unreadable.
@@ -107,6 +138,8 @@ namespace CutBridge.VegasConnector
         internal static void WriteAdvisory(string path, object value) { WriteFile(path, Encode(value), false, 0); }
 
         internal static void WriteAtomic(string path, object value) { WriteFile(path, Encode(value), true, 40); }
+
+        internal static void WriteAtomicBytes(string path, byte[] bytes) { WriteFile(path, bytes, true, 40); }
 
         private static void WriteFile(string path, byte[] bytes, bool durable, int retries)
         {

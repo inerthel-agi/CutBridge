@@ -27,20 +27,20 @@ namespace CutBridge.VegasConnector
             try { Start(vegas); }
             catch (Exception error)
             {
-                try { Exception cause = error.InnerException ?? error; window = null; MessageBox.Show(vegas.MainWindow, "CutBridge could not open: " + cause.Message, "CutBridge", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                try { Exception cause = error.InnerException ?? error; MessageBox.Show(vegas.MainWindow, "CutBridge could not open: " + cause.Message, "CutBridge", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
                 catch (Exception) { }
             }
         }
 
         public static void Start(Vegas vegas)
         {
-            if (window == null || window.IsDisposed)
-            {
-                window = new BridgeWindow(vegas);
-                window.Show(vegas.MainWindow);
-                window.StartBridge();
-            }
-            else { window.Show(); window.Activate(); }
+            OutputRules.OpenPanel(
+                ref window,
+                delegate(BridgeWindow w) { return w.IsDisposed; },
+                delegate { return new BridgeWindow(vegas); },
+                delegate(BridgeWindow w) { w.Show(vegas.MainWindow); w.StartBridge(); },
+                delegate(BridgeWindow w) { w.Show(); w.Activate(); },
+                delegate(BridgeWindow w) { w.Dispose(); });
         }
     }
 

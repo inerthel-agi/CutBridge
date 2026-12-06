@@ -119,7 +119,7 @@ Rules, each for a measured reason (FFmpeg 8.1, 2026-11-09):
 
 ## Preview
 
-`cutbridge_fx_preview {source, start, chain, frames?=15, step?=1, columns?=5, tile_width?=384}`
+`cutbridge_fx_preview {source, start, chain, frames?=15, step?=1, columns?=5, tile_width?=384, output?=strip, beside?, audio?, roi?}`
 renders `frames` frames, every `step`-th from `start`, with the chain applied,
 and returns one strip (a JPEG in the media cache) plus the resolved values.
 `chain` is 1 to 8 items `{effect, level?, anchor_frame?=0, params?}` applied in
@@ -127,7 +127,31 @@ order. `start` snaps to a source frame; the reply gives `start_frame`. Without
 arguments the tool lists the effects with their parameters and levels; a folder
 whose files are wrong is listed with its error.
 
+- `output: clip` writes an H.264 clip of every frame instead (`kind: video`,
+  up to 600 frames, at most 960 pixels wide, the source's nominal rate and
+  colour tags, in the media cache), to judge the effect in motion. A strip
+  holds at most 36 frames; `step`, `columns` and `tile_width` belong to strips.
+  The reply gives the clip's `path`, `frames`, `duration` and `encoder`; it is
+  not sent as an image. The clip's frame count is checked after encoding.
+- `audio: true` (clip only) carries the source's first audio stream, trimmed
+  to the picture and in its place against it: a sound that starts after the
+  range's first frame keeps that delay. A source without sound gives a silent
+  clip and a warning.
+- `beside: {path, start}` shows another range next to the result, in each
+  strip tile or in the clip: the source's own path and `start` show the
+  untouched picture, a reference shows the look to match. Its frames are
+  counted at its own nominal rate and placed at the same elapsed time as the
+  source's, so a 30 fps reference beside a 60 fps recording stays in time.
+- `roi` lists up to 4 regions (fractions of the frame, at least 0.01 wide and
+  high) whose readability is measured: a crosshair, a kill feed, a subject.
+
 - The source is only read. It needs a constant frame rate.
+- Frames are counted from the source's first video frame. FFmpeg counts a seek
+  from the file's earliest stream, so only the picture's lead over that start
+  is added; before 2026-11-12 the whole start time was added, and a file whose
+  streams all start after 0 (a Matroska file starting at 0.5 s) showed frames
+  later than `start_frame` (15 later at 30 fps). Previews made since are cached
+  under a new key.
 - A shader that does not compile fails the call with the line in `shader.hook`.
   FFmpeg itself exits 0 in that case and renders the picture without the effect,
   so CutBridge reads its log; no strip is published.
@@ -138,8 +162,29 @@ whose files are wrong is listed with its error.
   where the chain adds the most near-white pixels (luma 240 or more), with its
   mean luma both ways. More than 20 points added gives a `warnings` entry: lower
   `intensity` or `flash`, or raise `threshold`. It reports, it changes nothing.
-- A strip is a sample to look at. An effect is accepted by the user, against a
-  reference, not by the tool.
+- `checks` are technical criteria, measured on grey 320x180 copies of the same
+  frames with and without the chain. Each reports and refuses nothing; a failed
+  one also adds a `warnings` sentence.
+  - `edges`: a band of 2 % along each edge gaining more than 10 points of
+    black pixels (luma 16 or less) over the source, by frame and side. It
+    catches a move that lets the border in; an effect meant to darken its
+    edges (a vignette, bars) shows there too.
+  - `outside_window`: frames outside every effect's declared `window`
+    (`anchor_frame - pre_frames` to `anchor_frame + post_frames`) whose PSNR
+    against the source is under 40 dB. `window` is information, so an effect
+    without one declares no frame (`no_window` names it), and a curve that
+    keeps its last value (the whip levels of `transform_blur`) changes frames
+    past the window by design when the range runs past the cut.
+- `observations` are measures without a verdict: `flicker` (direction reversals
+  of the mean luma between frames, counting changes of 2 levels or more, and the
+  largest change, with and without the chain) and, with `roi`, each region's
+  lowest and mean SSIM against the source at 160x90.
+- A strip or a clip is a sample to look at. An effect is accepted by the user,
+  against a reference, not by the tool.
+- A preview runs in the calling MCP session and does not take the graphics-card
+  slot that bakes and interpolations share: a 600-frame 1440p clip during a bake
+  uses the card twice. Clips are refused when the cache folder lacks about twice
+  their measured size in free space.
 
 ## Writing or tuning an effect
 
@@ -148,9 +193,10 @@ whose files are wrong is listed with its error.
 2. Write `effect.json` and `shader.hook` in the user's folder (`work/effects`).
 3. Preview on a matching moment of the user's own footage. Find the frame of
    the event first with a plain `identity` strip.
-4. Before looking for beauty, check the basics on the strip: no black at the
-   edges, frames outside the effect's span unchanged, the effect on the frames
-   intended.
+4. Before looking for beauty, check the basics: `checks` (no black at the
+   edges, frames outside the effect's window unchanged) and the effect on the
+   frames intended. Then look at a clip in motion beside the source or the
+   reference.
 5. Change one thing, preview again, and note what changed.
 6. Stop after six previews of one effect in a session, or as soon as the user
    accepts. At six, show the best strips next to the reference and ask. The
@@ -177,10 +223,29 @@ one clip per range (1 to 32 ranges, 1 to 3600 frames each) into `output_dir`:
 The 12 hex digits come from a key of the source file (path, size, date), the
 range, the shader text with its values, and the FFmpeg version. The same request
 therefore names the same clip: when it exists with its receipt, nothing is
-rendered and the reply says `cache_hit: true`. Editing the shader, a value, the
+rendered and the reply says `cache_hit: true`. Its `warnings` are the receipt's,
+followed by any warning about the source that this version gives and the receipt
+lacks (a receipt written before the HDR and alpha warnings); the receipt and the
+clip are not rewritten. Editing the shader, a value, the
 range or the source gives another clip; the old one stays until someone deletes
 it. CutBridge never deletes a baked clip, so `output_dir` must not be the media
 cache (refused), whose files are removed when it grows.
+
+A bake made before 2026-11-12 from a file whose start is not 0 (every stream
+starting after 0, as some Matroska and camera files do) shows frames later than
+its receipt's `start_frame`: such a request now gets a new key, so it renders a
+new clip next to the old one, which is kept. Bake those ranges again. Bakes of
+files that start at 0 keep their names.
+
+What a baked clip does not keep from its source:
+
+| Source | Baked clip |
+|---|---|
+| 10-bit or 12-bit | 8-bit |
+| 4:2:2 or 4:4:4 chroma | 4:2:0 |
+| An alpha channel | None; the receipt warns |
+| Sound | None: video only |
+| HDR (PQ `smpte2084`, HLG `arib-std-b67`) | The same colour tags, copied, but the pixels go through an 8-bit path with no tone mapping, so nothing checks that they still mean what the tags say; the receipt warns |
 
 Rules:
 
@@ -214,5 +279,9 @@ On an RTX 5070 Ti with FFmpeg 8.1 and the `identity` effect (pass-through):
 
 The picture goes to RGB and back to 4:2:0, so colour planes are resampled: on a
 test pattern with one-pixel colour edges the loss is larger (41 and 37 dB at
-1080p). These numbers are FFmpeg against FFmpeg; how a processed clip compares
-inside VEGAS is not measured.
+1080p; 34.5 and 32.0 dB on a 320x180 `testsrc2`, with luma 54.0 dB and SSIM
+0.989, 2026-11-12, kept as a test's floor). These numbers are FFmpeg against
+FFmpeg; how a processed clip compares inside VEGAS is not measured. A source
+tagged PQ or HLG is measured the same way, which says nothing of HDR fidelity:
+no HDR picture has been checked by eye or in VEGAS. No other finishing format
+(10-bit, alpha) is offered until a delivery needs one.

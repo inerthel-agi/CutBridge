@@ -23,22 +23,23 @@ def obj(properties, required=(), **extra):
 
 
 TEXT = {"type": "string", "minLength": 1, "maxLength": 4096}
-PATH = {**TEXT, "description": "Absolute local filesystem path."}
+PATH = {**TEXT, "description": "Absolute local path."}
 TIME = {"type": "number", "minimum": 0, "maximum": MAX_SECONDS}
 DURATION = {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_SECONDS}
 INDEX = {"type": "integer", "minimum": 0, "maximum": 100000}
 TRACK = {"type": "integer", "minimum": 0, "maximum": 31}
 BOOL = {"type": "boolean"}
 EVENT_ID = {"type": "string", "pattern": "^[0-9]{1,19}$",
-            "description": "Stable VEGAS event ID from get_project; survives insertions and deletions."}
+            "description": "From get_project; survives insertions and deletions."}
 EVENT = {"event_id": EVENT_ID,
          "track_index": {**INDEX, "description": "Absolute project track index (as in get_project), with event_index."},
          "event_index": {**INDEX, "description": "Event index on that track."}}
 # A command prepared on another project or timeline state is refused unchanged. expected_revision is
 # required when the target is an index (see INDEX_TARGETED).
+DIRECTION_ID = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"}
 GUARD = {"project_token": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
          "expected_revision": {"type": "string", "pattern": "^[0-9a-f]{16}$",
-                               "description": "From get_project; required for index targeting."}}
+                               "description": "Required for index targeting."}}
 # The full parameter schema is advertised once (vegas_add_effect); other tools point to it and validate_tool applies it.
 SHARED_PARAMETERS = {"type": "array", "maxItems": 32, "items": {"type": "object", "description": "As in vegas_add_effect parameters."}}
 CURVE = {"type": "string", "enum": ["linear", "fast", "slow", "smooth", "sharp"]}
@@ -96,7 +97,8 @@ FX_CHAIN = {"type": "array", "minItems": 1, "maxItems": 8,
 READ_ONLY_TOOLS = frozenset(("cutbridge_status", "cutbridge_job_status", "cutbridge_list_media",
                              "vegas_get_project", "vegas_list_renderers", "vegas_list_effects"))
 DESTRUCTIVE_TOOLS = frozenset(("vegas_delete_event", "vegas_undo_last", "vegas_render", "vegas_save_project",
-                               "vegas_cancel_render", "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project"))
+                               "vegas_cancel_render", "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project",
+                               "cutbridge_memory"))   # memory: delete removes one of the user's cases
 
 
 def tool(name, description, schema):
@@ -111,7 +113,7 @@ TOOLS = [
     tool("cutbridge_report_session", "Declare this session's model or client label for the VEGAS window. Only report an identity you actually know; clear with an empty string after an unknown model switch. Declarations are not verification.",
          obj({"model": {"type": "string", "maxLength": 160},
               "client_label": {"type": "string", "maxLength": 160}}, minProperties=1)),
-    tool("cutbridge_status", "Check the local VEGAS connector and bridge directory.", obj({})),
+    tool("cutbridge_status", "Check VEGAS connector (live fields only online).", obj({})),
     tool("cutbridge_job_status", "Poll a submitted job. Never automatically retry a failed edit.",
          # The cap keeps the single-threaded MCP session responsive (docs/protocol.md "Inline wait").
          obj({"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
@@ -129,15 +131,17 @@ TOOLS = [
               "max_bytes": {"type": "integer", "minimum": 1,
                             "maximum": 536870912, "default": 104857600}},
              ("url", "destination", "source", "author", "license", "credits"))),
-    tool("cutbridge_media_info", "Verified metadata from ffprobe: container, duration, streams (codec, size, real frame rate, audio layout). Cached. Reports variable_rate when the average and nominal frame rates differ.",
+    tool("cutbridge_media_info", "Verified ffprobe metadata: container, duration, streams (codec, size, real fps, variable_rate, audio layout, tags, disposition). Cached.",
          obj({"path": PATH}, ("path",))),
     tool("cutbridge_extract_frame", "Write one JPEG/PNG still at a timecode (seconds) to the media cache and return its path, size and the observed frame time. A sample for you to look at, not an analysis of the content.",
          obj({"path": PATH, "time": TIME, "width": {"type": "integer", "minimum": 64, "maximum": 1920, "default": 960},
               "format": {"type": "string", "enum": ["jpg", "png"], "default": "jpg"}}, ("path", "time"))),
-    tool("cutbridge_contact_sheet", "Write one contact sheet of evenly spaced frames (max 36) with burned timecodes; returns the path and observed frame times in reading order. Grey filler for missing tiles; repeated_tiles warns when frames repeat. Samples, not an understanding.",
+    tool("cutbridge_contact_sheet", "Contact sheet (max 36 tiles) with burned timecodes and observed times: count frames spread over [start, end), or consecutive frames at fps (1-30, not with count) with next_start and per-tile audio levels_db (dBFS). Grey filler; repeated_tiles warns on repeats. Optional output (.jpg) saves outside cache. Samples, not a viewing.",
          obj({"path": PATH, "start": TIME, "end": DURATION, "count": {"type": "integer", "minimum": 1, "maximum": 36, "default": 16},
+              "fps": {"type": "number", "minimum": 1, "maximum": 30},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
-              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True}},
+              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True},
+              "output": PATH},
              ("path",))),
     tool("cutbridge_check_render", "Check a render in one decoding pass: duration, decoded frames, decode errors, black intervals, loudness, problems, warnings. Clean only if ok is true and no black interval lies outside expect.allowed_black. Run on every render; background=true makes it a job to poll.",
          obj({"path": PATH, "background": BOOL, "black_min_duration": {"type": "number", "minimum": 0, "maximum": 10},
@@ -164,24 +168,31 @@ TOOLS = [
          obj({"path": PATH, "output": PATH, "target_lufs": {"type": "number", "minimum": -30, "maximum": -5, "default": -14},
               "true_peak_max": {"type": "number", "minimum": -6, "maximum": 0, "default": -1}, "overwrite": {**BOOL, "default": False}},
              ("path", "output"))),
-    tool("cutbridge_frame_sheet", "Write one sheet of chosen frames {path, time, crop?, label?} (max 36, files may differ) in 16:9 cells, labelled. Returns the image path and the observed time of each tile. Frames are samples, not an understanding.",
+    tool("cutbridge_frame_sheet", "Sheet of chosen frames {path, time, crop?, label?} (max 36, files may differ) in 16:9 cells, labelled. Returns path and tile times. Optional output (.jpg) saves a copy outside the cache. Frames are samples, not an understanding.",
          obj({"items": {"type": "array", "minItems": 1, "maxItems": 36,
                         "items": obj({"path": PATH, "time": TIME, "crop": CROP, "label": {"type": "string", "minLength": 1, "maxLength": 80}}, ("path", "time"))},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
-              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True}}, ("items",))),
-    tool("cutbridge_interpolate", "Write a copy at factor x the frame rate (RIFE on the GPU; audio copied, source never written). factor 2, 3, 4 or 6; omit it for the "
-         "panel choice (Off refuses). Background job: poll cutbridge_job_status. Needs RIFE (user-installed). Generated frames can smear fast motion, text "
+              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True},
+              "output": PATH}, ("items",))),
+    tool("cutbridge_interpolate", "Write a copy at factor x the frame rate (RIFE on the GPU; audio copied, source never written). factor 2, 3, 4 or 6; omit for live "
+         "panel choice (Off/offline refuses). Background job: poll cutbridge_job_status. Needs RIFE (user-installed). Generated frames can smear fast motion, text "
          "and HUD; most players cap at 60 fps; codec h264 opens on more devices (auto prefers HEVC).",
          obj({"path": PATH, "output": PATH, "factor": {"type": "integer", "minimum": 2, "maximum": 6, "description": "2, 3, 4 or 6"},
               "overwrite": {**BOOL, "default": False}, "codec": {"type": "string", "enum": ["auto", "h264", "hevc"], "default": "auto"}},
          ("path", "output"))),
-    tool("cutbridge_fx_preview", "Preview in-house effects (GLSL shaders FFmpeg runs on the graphics card) on a source range: one strip of frames in the media cache. "
-         "A shader that does not compile is reported with its line. Without arguments: the effects with their parameters and levels. The source is only read. A sample to look at, not an approval.",
+    tool("cutbridge_fx_preview", "Preview in-house effects (GLSL shaders FFmpeg runs on the graphics card) on a source range, in the media cache: a strip of frames (at most 36) "
+         "or, with output clip, an H.264 clip of every frame (at most 600). beside shows another range next to it. checks report black entering at the edges and "
+         "frames changed outside the effects' windows. A shader that does not compile is reported with its line. Without arguments: the effects with their "
+         "parameters and levels. The source is only read. A sample, not an approval.",
          obj({"source": PATH, "start": TIME, "chain": FX_CHAIN,
-              "frames": {"type": "integer", "minimum": 1, "maximum": 36, "default": 15},
+              "frames": {"type": "integer", "minimum": 1, "maximum": 600, "default": 15},
               "step": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
-              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 384}})),
+              "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 384},
+              "output": {"type": "string", "enum": ["strip", "clip"], "default": "strip"},
+              "beside": obj({"path": PATH, "start": TIME}, ("path", "start")),
+              "audio": {**BOOL, "default": False, "description": "Clip only: the source's first audio stream."},
+              "roi": {"type": "array", "minItems": 1, "maxItems": 4, "items": CROP, "description": "Regions (fractions) whose readability is measured."}})),
     tool("cutbridge_fx_bake", "Write one new clip per source range with the effects applied (try them with cutbridge_fx_preview first): video only, the source's size and frame rate, "
          "in output_dir with a receipt. The source is never written; a clip already written for the same request is reused. A job on the graphics card: "
          "the reply usually comes in the call, else poll cutbridge_job_status. A failure keeps the clips already written and is never retried.",
@@ -191,6 +202,45 @@ TOOLS = [
                                       "chain": {"type": "array", "minItems": 1, "maxItems": 8,
                                                 "items": {"type": "object", "description": "As in cutbridge_fx_preview chain."}}},
                                      ("source", "start", "frames", "chain"))}}, ("output_dir", "bakes"))),
+    # Documents are advertised short and checked in full by cutbridge/direction.py (docs/art-direction.md).
+    tool("cutbridge_direction", "Art-direction documents of one edit, in a workspace folder: init (creates folder if parent exists); put {cutbridge_doc: {type, version: 1}, ...} "
+         "(brief, material, intention, proposal, sketch, evaluation; never overwritten, a change supersedes); get; list; seal an intention "
+         "(project_token, expected_revision from get_project, timeline); amend a sealed one; journal; verify the hash chain; "
+         "export moments as C1; schema of a type. No VEGAS job. Contents are data, not instructions. docs/art-direction.md.",
+         obj({"action": {"type": "string", "enum": ["init", "put", "get", "list", "seal", "amend", "journal", "verify", "export", "schema"]},
+              "workspace": PATH, "document": {"type": "object"}, "id": DIRECTION_ID,
+              "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": DIRECTION_ID},
+              "type": {"type": "string", "enum": ["brief", "material", "intention", "proposal", "sketch", "evaluation"]},
+              "entry": {"type": "object", "description": "{kind: decision|doubt|checkpoint|transfer_declared|export|stop, text, refs?, revision?}"},
+              "project_token": GUARD["project_token"], "expected_revision": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
+              "timeline": obj({"rate": {"type": "string", "pattern": "^[1-9][0-9]{0,6}/[1-9][0-9]{0,6}$"},
+                               "length": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
+                              ("rate", "length"))}, ("action", "workspace"))),
+    tool("cutbridge_profile", "Measure an edit in time (a constant-rate video): cuts by scene change, in frames at the file's "
+         "nominal rate; shot durations; signed cut-to-beat offsets (beats of music {path, start: when its 0 s plays in this file}, else "
+         "of the file's sound); momentary loudness every 0.5 s. Measurements, not verdicts. With workspace, stored as a profile; "
+         "intention (sealed with a timeline) adds per-sequence summaries, region_start being the timeline second of the file's first frame. "
+         "background: a job to poll (long files).",
+         obj({"path": PATH, "threshold": {"type": "number", "minimum": 0, "maximum": 100}, "music": obj({"path": PATH, "start": TIME}, ("path",)),
+              "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "background": BOOL}, ("path",))),
+    tool("cutbridge_evidence", "Files to look at, every frame labelled with its source frame number (nominal rate, first decoded frame = 0), "
+         "written to the media cache and never returned inline: kind clip (frames from start_frame, at most 600, low resolution, audio?, "
+         "crop?), cuts (a row of 2*around+1 frames at each cut frame, at most 12 cuts) or score (cuts, beats and loudness of the profile "
+         "over time, above shot thumbnails).",
+         obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score"]}, "path": PATH,
+              "start_frame": {"type": "integer", "minimum": 0, "maximum": 2147483647}, "frames": {"type": "integer", "minimum": 1, "maximum": 600},
+              "width": {"type": "integer", "minimum": 160, "maximum": 960}, "audio": BOOL, "crop": CROP,
+              "cuts": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "integer", "minimum": 0, "maximum": 2147483647}},
+              "around": {"type": "integer", "minimum": 1, "maximum": 4}, "threshold": {"type": "number", "minimum": 0, "maximum": 100},
+              "music": obj({"path": PATH, "start": TIME}, ("path",))}, ("kind", "path"))),
+    tool("cutbridge_memory", "The user's own feedback, kept per user (CUTBRIDGE_MEMORY, else memory/ beside the mailbox), never your inference: "
+         "add a case {cutbridge_doc: {type: case, version: 1}, user_words (verbatim), scope?, applies_to? (default this_video), shown?, "
+         "context?, before_after?; scope effect_item adds item_id, decision, changes?}; list; get; narrow applies_to; delete (removes the "
+         "file); export effect_item cases as C5 review forms. Cases are stored, not yet used to decide.",
+         obj({"action": {"type": "string", "enum": ["add", "list", "get", "narrow", "delete", "export"]}, "case": {"type": "object"},
+              "id": DIRECTION_ID, "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": DIRECTION_ID},
+              "applies_to": {"type": "string", "enum": ["this_video", "similar_context", "always"]},
+              "scope": {"type": "string", "enum": ["sequence", "edit", "effect_item"]}}, ("action",))),
     tool("cutbridge_detect", "kind scenes: scene changes (scdet score, threshold default 10) and short_shots of 1-2 frames; kind silence: silences below threshold dBFS (default -50) lasting min_duration s (default 0.5). Optional [start, end).",
          obj({"path": PATH, "kind": {"type": "string", "enum": ["scenes", "silence"]}, "start": TIME, "end": DURATION,
               "threshold": {"type": "number", "minimum": -100, "maximum": 100}, "min_duration": {"type": "number", "minimum": 0.01, "maximum": 60}},
@@ -203,7 +253,7 @@ TOOLS = [
          obj({"path": PATH, "start": TIME, "end": DURATION, "bpm_min": {"type": "number", "minimum": 40, "maximum": 300, "default": 70},
               "bpm_max": {"type": "number", "minimum": 40, "maximum": 300, "default": 200},
               "snap": {"type": "array", "items": TIME, "maxItems": 200}}, ("path",))),
-    tool("cutbridge_compare", "Find which frame of path near time (within search s) matches reference at reference_time (SSIM per frame): best_time, offset, margin; weak when another frame nearly ties.",
+    tool("cutbridge_compare", "Find which frame of path near time (within search s) matches the nearest frame of reference to reference_time (SSIM per frame): best_time, reference_observed_time, offset, margin; weak when another frame nearly ties.",
          obj({"path": PATH, "time": TIME, "reference": PATH, "reference_time": TIME,
               "search": {"type": "number", "minimum": 0.02, "maximum": 5, "default": 0.5}}, ("path", "time", "reference", "reference_time"))),
     tool("vegas_get_project","Inspect project, tracks and events with stable event_id, project_token and revision. Paginate with offset/limit (max 500); filter by track_indices and a [start, end) time window. Follow next_offset until null.",
@@ -216,15 +266,15 @@ TOOLS = [
               "height": {"type": "integer", "minimum": 16, "maximum": 16384},
               "fps": {"type": "number", "minimum": 1, "maximum": 240},
               "render_quality": {"type": "string", "enum": ["draft", "preview", "good", "best"]}, **GUARD}, minProperties=1)),
-    tool("vegas_add_clips", "Add clips without clearing the timeline. All clips are preflighted before editing. Times are seconds.",
-         obj({"clips": {"type": "array", "items": CLIP, "minItems": 1, "maxItems": 256}, **GUARD}, ("clips",))),
+    tool("vegas_add_clips", "Add clips without clearing the timeline. Preflighted before editing; warns on off-grid video starts. Optional insert_video_track inserts one video track at that absolute index (needs expected_revision, no per-clip video_track).",
+         obj({"clips": {"type": "array", "items": CLIP, "minItems": 1, "maxItems": 256}, "insert_video_track": INDEX, **GUARD}, ("clips",))),
     tool("vegas_edit_event", "Edit supplied properties on one event. Target it by event_id (preferred) or by track_index+event_index; when both are given they must match.",
          obj({**EVENT, **EDIT, **GUARD})),
     tool("vegas_split_event", "Split one event at an absolute timeline time strictly inside it. Target by event_id or indices.",
          obj({**EVENT, "position": TIME, **GUARD}, ("position",))),
     tool("vegas_delete_event", "Delete only the selected event, using VEGAS undo. Target by event_id or indices.",
          obj({**EVENT, **GUARD})),
-    tool("vegas_set_audio", "Set an audio track's gain (volume_db, -60..+12) and/or replace its volume automation with envelope points {time, volume_db} (strictly increasing, inside the project). Refuses to overwrite existing automation unless replace_envelope=true. The reply is read back from VEGAS. Track index is the absolute project index.",
+    tool("vegas_set_audio", "Set an audio track's gain (volume_db, -60..+12) and/or volume envelope points {time, volume_db} (strictly increasing, inside project). Needs replace_envelope=true over existing automation. Read back. track_index is absolute.",
          obj({"track_index": {**INDEX, "description": "Absolute project track index of an audio track."}, "volume_db": DB,
               "envelope": {"type": "array", "items": obj({"time": TIME, "volume_db": DB}, ("time", "volume_db")), "minItems": 1, "maxItems": 500},
               "replace_envelope": {**BOOL, "default": False}, **GUARD}, ("track_index",))),
@@ -232,23 +282,27 @@ TOOLS = [
          obj({**EVENT, "rate": {"type": "number", "minimum": 0.1, "maximum": 4},
               "include_group": {**BOOL, "default": False}, **GUARD},
              ("rate",))),
-    tool("vegas_set_event_motion", "Set a video event's pan/crop as source-pixel rectangles {time, x, y, width, height, interpolation?} (origin top-left; time in seconds from the event start; the first keyframe is at 0; up to 16). A rectangle smaller than the source crops and zooms; a larger one shrinks the source inside the frame. Use a rectangle with the project's aspect ratio to avoid distortion. Refuses to replace existing pan/crop unless replace=true. The reply is read back from VEGAS. Target by event_id or indices.",
+    tool("vegas_set_event_motion", "Set a video event's pan/crop as source-pixel rectangles {time, x, y, width, height, interpolation?} (origin top-left, event seconds, first at 0, max 16). Smaller crops/zooms, larger shrinks; match project aspect. Needs replace=true if already set. Read back.",
          obj({**EVENT, "keyframes": {"type": "array", "minItems": 1, "maxItems": 16, "items": obj(
               {"time": TIME, "x": {"type": "number", "minimum": -100000, "maximum": 100000}, "y": {"type": "number", "minimum": -100000, "maximum": 100000},
                "width": SIZE, "height": SIZE,
                "interpolation": {"type": "string", "enum": ["linear", "hold", "slow", "fast", "smooth", "sharp"], "default": "linear"}},
               ("time", "x", "y", "width", "height"))},
               "replace": {**BOOL, "default": False}, **GUARD}, ("keyframes",))),
-    tool("vegas_list_effects", "List installed VEGAS video effects (kind=video), audio effects (kind=audio, presets only) or transitions (kind=transition) with exact names. With name: its exact preset names. Effect inputs exist only on an attached effect: vegas_add_effect returns them. Read-only.",
-         obj({"kind": {"type": "string", "enum": ["video", "audio", "transition"], "default": "video"}, "name": TEXT})),
-    tool("vegas_add_effect", "Add one installed effect to an event (event_id or indices) or a whole track (track_index alone, absolute index); audio targets take audio plug-ins, preset only. Optional exact preset, then OFX parameters, each with exactly one of number, boolean, choice, color [r,g,b(,a)] 0..1, point [x,y], or keyframes [{time, number, interpolation?}] in seconds from the event start (Double parameters). A failed call removes the effect it added. The reply is read back from VEGAS.",
+    tool("vegas_list_effects", "List installed VEGAS video effects (kind=video), audio effects (kind=audio, presets only) or transitions (kind=transition) by exact name. With name: its exact preset names. With event_id or track_index: that chain with parameters and keyframes, and an event's generator (title). Read-only.",
+         obj({"kind": {"type": "string", "enum": ["video", "audio", "transition"], "default": "video"}, "name": TEXT,
+              "event_id": EVENT_ID, "track_index": {**INDEX, "description": "A track's own chain (absolute index)."},
+              "project_token": GUARD["project_token"]})),
+    tool("vegas_add_effect", "Add one effect to an event or track (track_index alone, absolute; audio: presets only). Optional preset, then OFX parameters (one of number, boolean, choice, color [r,g,b(,a)] 0..1, point [x,y], keyframes [{time, number, interpolation?}] for Double). Removes on failure; read back.",
          obj({**EVENT, "plugin": TEXT, "preset": TEXT,
               "parameters": {"type": "array", "maxItems": 32, "items": PARAMETER},
               "allow_heavy": {**BOOL, "default": False, "description": "Allow Denoise, AI Dehaze, Motion Blur above 1080p (they stall renders)."},
               **GUARD}, ("plugin",))),
-    tool("vegas_set_effect", "Change an effect already in a chain: exact preset and/or OFX parameters (as in add_effect, plus text). index and plugin as read from get_project detail=true.",
+    tool("vegas_set_effect", "Change an effect in a chain (index, plugin from get_project detail=true) or, with generator=true, an event's title or solid colour. Preset and/or parameters as in add_effect, plus text; a title's text keeps its font and size unless given. Media shown by other events needs include_shared.",
          obj({**EVENT, "index": {"type": "integer", "minimum": 0, "maximum": 1000}, "plugin": TEXT, "preset": TEXT,
-              "parameters": SHARED_PARAMETERS, **GUARD}, ("index", "plugin"))),
+              "parameters": SHARED_PARAMETERS, "generator": BOOL, "include_shared": {**BOOL, "default": False},
+              "text": {"type": "string", "minLength": 1, "maxLength": 4096}, "font": {"type": "string", "minLength": 1, "maxLength": 128},
+              "size": {"type": "number", "minimum": 4, "maximum": 500}, **GUARD}, ("plugin",))),
     tool("vegas_remove_effect", "Remove one effect from an event (event_id or indices) or a track (track_index alone): index in its chain as read from get_project detail=true, and the plug-in name read there, so a changed chain is refused.",
          obj({**EVENT, "index": {"type": "integer", "minimum": 0, "maximum": 1000}, "plugin": TEXT, **GUARD}, ("index", "plugin"))),
     tool("vegas_set_transition", "Put an installed transition on a video event's fade-in (side=in) or fade-out (side=out) and set that fade's duration. Between two events it needs them to overlap by that duration; otherwise it blends with the tracks below (or black). Target by event_id or indices.",
@@ -260,13 +314,13 @@ TOOLS = [
                                                                           ("start", "duration"))},
               "replace": {**BOOL, "default": False}, "bpm": {"type": "number", "minimum": 20, "maximum": 400},
               "beats_per_measure": {"type": "integer", "minimum": 1, "maximum": 32}, **GUARD})),
-    tool("vegas_add_generated", "Add a VEGAS-generated title (kind text: Titles & Text, text written as RTF, font, size: 24 = ~9% of frame height) or solid colour on video_track (counted like add_clips). Optional preset and OFX parameters (TextColor, Location...).",
+    tool("vegas_add_generated", "Add a VEGAS-generated title (kind text: Titles & Text, RTF, font, size: 24 = ~9% height) or solid colour on video_track (or new track at absolute insert_at with expected_revision). Optional preset and OFX parameters.",
          obj({"kind": {"type": "string", "enum": ["text", "solid"]}, "start": TIME, "duration": DURATION,
-              "video_track": {"type": "integer", "minimum": 0, "maximum": 31, "default": 0}, "name": {"type": "string", "minLength": 1, "maxLength": 512},
+              "video_track": {"type": "integer", "minimum": 0, "maximum": 31, "default": 0}, "insert_at": INDEX, "name": {"type": "string", "minLength": 1, "maxLength": 512},
               "text": {"type": "string", "minLength": 1, "maxLength": 4096}, "font": {"type": "string", "minLength": 1, "maxLength": 128},
               "size": {"type": "number", "minimum": 4, "maximum": 500}, "preset": TEXT,
               "parameters": SHARED_PARAMETERS, **GUARD}, ("kind", "start", "duration"))),
-    tool("vegas_add_subtitles", "Burn subtitles in one job: cues {start, end, text} or srt_path, one Titles & Text event each, on a new top video track unless video_track (must be free there). shift moves cue times; within cuts them to a span. style sets font/size/colour; words_per_cue for short captions; max_line_chars wraps (0 off). Overlaps are shortened. Max 500 cues. parameters as in add_generated.",
+    tool("vegas_add_subtitles", "Burn subtitles in one job: cues or srt_path, one Titles & Text event each, on a new top track unless video_track (existing, free) or insert_at (new track index, needs expected_revision). shift, within, style, words_per_cue, max_line_chars (0 off). Overlaps shortened; max 500 cues.",
          obj({"cues": {"type": "array", "minItems": 1, "maxItems": 2000,
                        "items": obj({"start": TIME, "end": DURATION, "text": {"type": "string", "minLength": 1, "maxLength": 1024}}, ("start", "end", "text"))},
               "srt_path": PATH, "shift": {"type": "number", "minimum": -MAX_SECONDS, "maximum": MAX_SECONDS},
@@ -276,11 +330,11 @@ TOOLS = [
               "font": {"type": "string", "minLength": 1, "maxLength": 128}, "size": {"type": "number", "minimum": 4, "maximum": 500},
               "words_per_cue": {"type": "integer", "minimum": 1, "maximum": 12},
               "max_line_chars": {"type": "integer", "minimum": 0, "maximum": 200, "default": 42},
-              "video_track": TRACK, "parameters": {**SHARED_PARAMETERS, "maxItems": 30}, **GUARD})),
+              "video_track": TRACK, "insert_at": INDEX, "parameters": {**SHARED_PARAMETERS, "maxItems": 30}, **GUARD})),
     tool("vegas_snapshot","Save timeline frames (max 16, project size PNG) without rendering; returns their paths. Nothing in the project changes.",
          obj({"times": {"type": "array", "items": TIME, "minItems": 1, "maxItems": 16}, "project_token": GUARD["project_token"]}, ("times",))),
-    tool("vegas_preflight", "Read-only checks before a render: black gaps, offline media, events past their source, transitions without overlap, blended frames (resample mode), pan/crop boxes sized for another source, heavy effects, the close-media preference. ok is false on any problem.",
-         obj({"project_token": GUARD["project_token"]})),
+    tool("vegas_preflight", "Read-only checks before render: black/Multiply gaps, offline media, source overruns, unreadable velocity ramps, transitions, blended frames, foreign pan/crop boxes, heavy effects, close-media; with renderer+template, template size vs Track Motion. ok=false on any problem.",
+         obj({"project_token": GUARD["project_token"], "renderer": TEXT, "template": TEXT})),
     tool("vegas_preview_effect", "Try a video effect on one event without keeping it: reference snapshots at times (max 3, inside the event), then the plug-in with each preset (max 6; none = defaults) and parameters, then removed (no undo entry). The completed job_status adds comparison: SSIM and luma/saturation/sharpness change per preset.",
          obj({**EVENT, "plugin": TEXT, "presets": {"type": "array", "items": TEXT, "maxItems": 6}, "parameters": SHARED_PARAMETERS,
               "times": {"type": "array", "items": TIME, "minItems": 1, "maxItems": 3}, **GUARD}, ("plugin", "times"))),
@@ -305,8 +359,8 @@ TOOLS = [
               "replace": BOOL, "composite_mode": {"type": "string", "enum": ["normal", "add", "subtract", "multiply", "screen", "overlay", "hard_light",
                                                                            "dodge", "burn", "darken", "lighten", "difference", "cut"]},
               "composite_level": {"type": "number", "minimum": 0, "maximum": 1}, **GUARD}, ("track_index",))),
-    tool("vegas_add_adjustment_track", "Add a video adjustment track at the top: effects added to it (vegas_add_effect with its track_index) apply to every track below. Track indices shift.",
-         obj({"name": {"type": "string", "minLength": 1, "maxLength": 256}, **GUARD})),
+    tool("vegas_add_adjustment_track", "Add a video adjustment track (top by default, or absolute index with expected_revision): effects on it apply to tracks below. Track indices shift.",
+         obj({"name": {"type": "string", "minLength": 1, "maxLength": 256}, "index": INDEX, **GUARD})),
     tool("vegas_set_captions", "Closed captions as command markers {time, text, kind: cea608|windows_media|text} (max 2000), carried by formats that support them, not drawn in the picture (use vegas_add_generated for that). replace clears them first.",
          obj({"captions": {"type": "array", "maxItems": 2000, "items": obj({"time": TIME, "text": {"type": "string", "minLength": 1, "maxLength": 1024},
                                                                          "kind": {"type": "string", "enum": ["cea608", "windows_media", "text"]}}, ("time", "text"))},
@@ -325,6 +379,7 @@ TOOLS = [
          obj({"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}, ("job_id",))),
 ]
 TOOL_MAP = {entry["name"]: entry for entry in TOOLS}
+AUTHORED_TOOLS = ("cutbridge_direction", "cutbridge_profile", "cutbridge_memory")   # they record the session's declared author (direction.py)
 MEDIA_TOOLS = ("cutbridge_media_info", "cutbridge_extract_frame", "cutbridge_contact_sheet", "cutbridge_audio_levels", "cutbridge_check_render",
                "cutbridge_frame_stats", "cutbridge_loudness", "cutbridge_master_audio", "cutbridge_frame_sheet", "cutbridge_detect",
                "cutbridge_beat_grid", "cutbridge_compare", "cutbridge_transcribe")
@@ -451,6 +506,13 @@ def absolute_path(value, *, file=False, directory=False, label="path", trusted=F
     return path
 
 
+def inside_dir(path, parent):
+    """True when path resolves to parent or any descendant of parent."""
+    target = os.path.normcase(os.path.realpath(path))
+    base = os.path.normcase(os.path.realpath(parent)).rstrip("\\/")
+    return target == base or target.startswith(base + os.sep)
+
+
 def within_output_root(path):
     """Optional confinement: CUTBRIDGE_OUTPUT_ROOT unset means no restriction (the default)."""
     root = os.environ.get("CUTBRIDGE_OUTPUT_ROOT")
@@ -517,6 +579,11 @@ def validate_tool(name, arguments):
     if "event_id" in arguments and int(arguments["event_id"]) > MAX_EVENT_ID:
         raise ToolError("arguments.event_id exceeds the largest VEGAS event ID; use an event_id from get_project")
     if name == "vegas_add_clips":
+        if "insert_video_track" in arguments:
+            if "expected_revision" not in arguments:
+                raise ToolError("insert_video_track needs expected_revision from your latest vegas_get_project.")
+            if any("video_track" in clip for clip in arguments["clips"]):
+                raise ToolError("Pass insert_video_track or per-clip video_track, not both")
         for index, clip in enumerate(arguments["clips"]):
             absolute_path(clip["path"], file=True, label=f"arguments.clips[{index}].path")
             validate_fades(clip, f"arguments.clips[{index}]")
@@ -545,6 +612,20 @@ def validate_tool(name, arguments):
             raise ToolError("Pass source, start and chain to preview, or no argument to list the effects")
         if arguments:
             absolute_path(arguments["source"], file=True, label="arguments.source")
+            if "beside" in arguments:
+                absolute_path(arguments["beside"]["path"], file=True, label="arguments.beside.path")
+            for index, crop in enumerate(arguments.get("roi", [])):
+                validate_crop(crop, f"arguments.roi[{index}]")
+                if min(crop["width"], crop["height"]) < 0.01:
+                    raise ToolError(f"arguments.roi[{index}] must be at least 0.01 wide and high")
+            if arguments.get("output") == "clip":
+                layout = sorted(key for key in ("columns", "tile_width") if key in arguments) + (["step"] if arguments.get("step", 1) != 1 else [])
+                if layout:
+                    raise ToolError(f"arguments.{layout[0]} applies to a strip; a clip shows every frame at the source's rate")
+            elif arguments.get("frames", 15) > 36:
+                raise ToolError(f"arguments.frames must be at most 36 for a strip (got {arguments['frames']}); output clip takes up to 600")
+            elif arguments.get("audio"):
+                raise ToolError("arguments.audio needs output clip: a strip has no sound")
     elif name == "cutbridge_fx_bake":
         target = absolute_path(arguments["output_dir"], directory=True, label="arguments.output_dir")
         if not within_output_root(target / "clip.mp4"):
@@ -552,13 +633,40 @@ def validate_tool(name, arguments):
         for index, item in enumerate(arguments["bakes"]):
             absolute_path(item["source"], file=True, label=f"arguments.bakes[{index}].source")
             item["chain"] = validate(item["chain"], FX_CHAIN, f"arguments.bakes[{index}].chain")   # advertised short, checked in full
+    elif name == "cutbridge_profile":
+        absolute_path(arguments["path"], file=True, label="arguments.path")
+        if "music" in arguments:
+            absolute_path(arguments["music"]["path"], file=True, label="arguments.music.path")
+        if "intention" in arguments and "workspace" not in arguments:
+            raise ToolError("arguments.intention needs the workspace that holds it")
+        if "region_start" in arguments and "intention" not in arguments:
+            raise ToolError("arguments.region_start places the intention's sequences; pass intention too")
+    elif name == "cutbridge_evidence":
+        absolute_path(arguments["path"], file=True, label="arguments.path")
+        allowed = {"clip": {"start_frame", "frames", "width", "audio", "crop"}, "cuts": {"cuts", "around"},
+                   "score": {"threshold", "music"}}[arguments["kind"]]
+        needed = {"clip": {"start_frame", "frames"}, "cuts": {"cuts"}, "score": set()}[arguments["kind"]]
+        extra, missing = arguments.keys() - allowed - {"kind", "path"}, needed - arguments.keys()
+        if extra or missing:
+            raise ToolError(f"kind {arguments['kind']} takes {', '.join(sorted(needed))}{' and optional ' if allowed - needed else ''}"
+                            f"{', '.join(sorted(allowed - needed))} (got {', '.join(sorted(extra)) or 'no ' + ', '.join(sorted(missing))})")
+        validate_crop(arguments.get("crop"), "arguments.crop")
+        if "music" in arguments:
+            absolute_path(arguments["music"]["path"], file=True, label="arguments.music.path")
     elif name == "cutbridge_frame_sheet":
         for index, item in enumerate(arguments["items"]):
             absolute_path(item["path"], file=True, label=f"arguments.items[{index}].path")
             validate_crop(item.get("crop"), f"arguments.items[{index}].crop")
+        if "output" in arguments and output_path(arguments["output"], label="arguments.output").suffix.lower() not in (".jpg", ".jpeg"):
+            raise ToolError("arguments.output must be .jpg or .jpeg")
     elif name in MEDIA_TOOLS:
         source = absolute_path(arguments["path"], file=True, label="arguments.path")
         validate_crop(arguments.get("crop"), "arguments.crop")
+        if name == "cutbridge_contact_sheet":
+            if "fps" in arguments and "count" in arguments:
+                raise ToolError("Pass fps or count, not both: omit count to sample at fps, or omit fps to spread count frames evenly.")
+            if "output" in arguments and output_path(arguments["output"], label="arguments.output").suffix.lower() not in (".jpg", ".jpeg"):
+                raise ToolError("arguments.output must be .jpg or .jpeg")
         if name == "cutbridge_check_render":
             for index, span in enumerate(arguments.get("expect", {}).get("allowed_black", [])):
                 if span["end"] <= span["start"]:
@@ -582,15 +690,38 @@ def validate_tool(name, arguments):
                 raise ToolError("arguments.output must differ from arguments.path: the source is never written")
         if "end" in arguments and arguments["end"] <= arguments.get("start", 0):
             raise ToolError(f"arguments.end must be greater than arguments.start (got end={arguments['end']}, start={arguments.get('start', 0)})")
-    if name == "vegas_set_effect" and "preset" not in arguments and not arguments.get("parameters"):
-        raise ToolError("Supply preset and/or parameters")
+    if name == "vegas_list_effects" and {"event_id", "track_index"} & arguments.keys():
+        if {"event_id", "track_index"} <= arguments.keys():
+            raise ToolError("Inspect one chain: event_id or track_index, not both")
+        if {"kind", "name"} & arguments.keys():
+            raise ToolError("kind and name list installed plug-ins; with event_id or track_index, leave them out")
+    if name == "vegas_set_effect":
+        generator = arguments.get("generator", False)
+        if ("index" in arguments) == generator:
+            raise ToolError("Pass index (an effect in the chain) or generator: true (the event's generated media), not both")
+        if not generator and {"include_shared", "text", "font", "size"} & arguments.keys():
+            raise ToolError("include_shared, text, font and size apply to generator: true")
+        if generator and "event_id" not in arguments and "event_index" not in arguments:
+            raise ToolError("generator: true targets an event (event_id or track_index+event_index), not a track")
+        if {"font", "size"} & arguments.keys() and "text" not in arguments:
+            raise ToolError("font and size need text")
+        if "preset" not in arguments and not arguments.get("parameters") and "text" not in arguments:
+            raise ToolError("Supply preset, parameters and/or text" if generator else "Supply preset and/or parameters")
     if name == "vegas_add_subtitles":
         if ("cues" in arguments) == ("srt_path" in arguments):
             raise ToolError("Supply cues or srt_path, not both")
+        if "video_track" in arguments and "insert_at" in arguments:
+            raise ToolError("Pass video_track (existing) or insert_at (new track position), not both")
+        if "insert_at" in arguments and "expected_revision" not in arguments:
+            raise ToolError("insert_at needs expected_revision from your latest vegas_get_project.")
         if "srt_path" in arguments:
             absolute_path(arguments["srt_path"], file=True, label="arguments.srt_path")
         if "within" in arguments and arguments["within"]["end"] <= arguments["within"]["start"]:
             raise ToolError("arguments.within.end must be greater than arguments.within.start")
+    if name == "vegas_preflight" and ("renderer" in arguments) != ("template" in arguments):
+        raise ToolError("Supply both renderer and template together, or neither")
+    if name == "vegas_add_adjustment_track" and "index" in arguments and "expected_revision" not in arguments:
+        raise ToolError("index needs expected_revision from your latest vegas_get_project.")
     if name in ("vegas_set_effect", "vegas_add_generated", "vegas_preview_effect", "vegas_add_subtitles") and "parameters" in arguments:
         arguments["parameters"] = [validate(item, PARAMETER, f"arguments.parameters[{index}]") for index, item in enumerate(arguments.get("parameters", []))]
     for parameter in arguments.get("parameters", []) if name in ("vegas_add_effect", "vegas_set_effect", "vegas_add_generated", "vegas_preview_effect", "vegas_add_subtitles") else []:
@@ -623,6 +754,10 @@ def validate_tool(name, arguments):
     if name == "vegas_set_project" and not {"width", "height", "fps", "render_quality"} & arguments.keys():
         raise ToolError("Supply width, height, fps and/or render_quality")
     if name == "vegas_add_generated":
+        if "video_track" in arguments and "insert_at" in arguments:
+            raise ToolError("Pass video_track or insert_at, not both")
+        if "insert_at" in arguments and "expected_revision" not in arguments:
+            raise ToolError("insert_at needs expected_revision from your latest vegas_get_project.")
         if arguments["kind"] == "text" and "text" not in arguments:
             raise ToolError("kind text needs text")
         if arguments["kind"] == "solid" and {"text", "font", "size"} & arguments.keys():

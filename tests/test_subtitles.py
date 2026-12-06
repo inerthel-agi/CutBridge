@@ -43,8 +43,20 @@ class SubtitleTests(unittest.TestCase):
         self.assertIn("shortened", warnings[0])
         self.assertEqual((params["font"], params["size"]), ("Arial Black", 24))
         self.assertEqual(params["parameters"][1], {"name": "Location", "point": [0.5, 0.85]})
+        self.assertEqual(params["parameters"][2:], [{"name": "OutlineWidth", "number": 8}, {"name": "OutlineColor", "color": [0, 0, 0, 1]}])
         self.assertEqual(params["expected_revision"], "0123456789abcdef")
         self.assertNotIn("video_track", params)
+
+    def test_every_style_has_a_black_outline_the_caller_can_override(self):
+        cue = [{"start": 0, "end": 1, "text": "hello"}]
+        for style in ("clean", "bold", "minimal"):
+            with self.subTest(style=style):
+                params, _ = connector_params(validate_tool("vegas_add_subtitles", {"cues": cue, "style": style}))
+                self.assertIn({"name": "OutlineWidth", "number": 8}, params["parameters"])
+                self.assertIn({"name": "OutlineColor", "color": [0, 0, 0, 1]}, params["parameters"])
+        # The connector sets parameters in order, so the caller's own outline, given last, is the one drawn.
+        params, _ = connector_params(validate_tool("vegas_add_subtitles", {"cues": cue, "parameters": [{"name": "OutlineWidth", "number": 0}]}))
+        self.assertEqual(params["parameters"][-1], {"name": "OutlineWidth", "number": 0})
 
     def test_within_cuts_cues_to_the_event(self):
         cues = [{"start": 0, "end": 2, "text": "avant"}, {"start": 3, "end": 6, "text": "pendant"}, {"start": 9, "end": 12, "text": "après"}]
@@ -65,6 +77,8 @@ class SubtitleTests(unittest.TestCase):
             validate_tool("vegas_add_subtitles", {"cues": cue, "parameters": [{"name": "TextColor"}]})
         with self.assertRaisesRegex(ToolError, "500"):
             connector_params(validate_tool("vegas_add_subtitles", {"cues": [{"start": k, "end": k + 1, "text": "x"} for k in range(501)]}))
+        params, _ = connector_params(validate_tool("vegas_add_subtitles", {"cues": cue, "insert_at": 1, "expected_revision": "0123456789abcdef"}))
+        self.assertEqual(params["insert_at"], 1)
 
     def test_transcribe_runs_the_whisper_filter_and_adds_the_start_back(self):
         with tempfile.TemporaryDirectory() as folder:

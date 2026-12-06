@@ -219,40 +219,267 @@ namespace CutBridge.VegasConnector
                 + (audioTracks.Count == 0 ? "this project has no audio track." : "the audio tracks are " + String.Join(", ", audioTracks.ConvertAll(i => i.ToString(CultureInfo.InvariantCulture)).ToArray()) + ".");
         }
 
-        // A render can report Complete and still leave an unreadable mp4/mov: measured 2026-10-23, the "Default Template" of AVC (H.264) wrote a file
-        // without its moov atom (ffprobe: "moov atom not found") after 2 s. Returns what is wrong with the container, or null when it is
-        // fine, is not an mp4/mov, or cannot be read (the other checks then decide).
-        internal static string Mp4Problem(string file, string extension)
+        // A render can report Complete and still leave an unreadable file: measured 2026-10-23, the "Default Template" of AVC (H.264) wrote an mp4
+        // without its moov atom (ffprobe: "moov atom not found") after 2 s. Checks ISO BMFF (.mp4/.m4v/.mov), RIFF AVI (.avi), Matroska/WebM
+        // (.mkv/.webm) and MXF (.mxf). Retries briefly when a scanner holds the file; returns what is wrong, or null when valid, unchecked
+        // or still held: a lock is not a broken file, and the caller deletes what this refuses.
+        internal static string Mp4Problem(string file, string extension) { return ContainerProblem(file, extension); }
+
+        internal static string ContainerProblem(string file, string extension, int attempts = 40)
         {
             string ext = (extension ?? "").ToLowerInvariant();
-            if (ext != ".mp4" && ext != ".m4v" && ext != ".mov") return null;
-            try
+            bool mp4 = ext == ".mp4" || ext == ".m4v" || ext == ".mov";
+            bool avi = ext == ".avi";
+            bool mkv = ext == ".mkv" || ext == ".webm";
+            bool mxf = ext == ".mxf";
+            if (!mp4 && !avi && !mkv && !mxf) return null;
+            int tries = Math.Max(1, attempts);
+            for (int attempt = 0; attempt < tries; attempt++)
             {
-                using (FileStream stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                try
                 {
-                    long length = stream.Length, position = 0;
-                    byte[] head = new byte[16];
-                    while (position + 8 <= length)
+                    using (FileStream stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                     {
-                        stream.Position = position;
-                        if (stream.Read(head, 0, 8) < 8) break;
-                        long size = ((long)head[0] << 24) | ((long)head[1] << 16) | ((long)head[2] << 8) | head[3];
-                        string type = Encoding.ASCII.GetString(head, 4, 4);
-                        if (size == 1)
-                        {
-                            if (stream.Read(head, 8, 8) < 8) break;
-                            size = 0;
-                            for (int i = 8; i < 16; i++) size = (size << 8) | head[i];
-                        }
-                        else if (size == 0) size = length - position;
-                        if (size < 8) return "an atom of " + size + " bytes at offset " + position;
-                        if (type == "moov") return null;
-                        position += size;
+                        if (mp4) return CheckMp4(stream);
+                        if (avi) return CheckAvi(stream);
+                        if (mkv) return CheckMatroska(stream);
+                        return CheckMxf(stream);
                     }
-                    return "no 'moov' atom (the file cannot be opened)";
                 }
+                catch (FileNotFoundException error) { return "file could not be read (" + error.Message + ")"; }
+                catch (DirectoryNotFoundException error) { return "file could not be read (" + error.Message + ")"; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                if (attempt + 1 < tries) System.Threading.Thread.Sleep(25);
             }
-            catch (IOException) { return null; }
+            return null;
+        }
+
+        private static bool ReadExact(Stream stream, byte[] buffer, int offset, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int read = stream.Read(buffer, offset + total, count - total);
+                if (read <= 0) return false;
+                total += read;
+            }
+            return true;
+        }
+
+        private static long ReadLe32(byte[] buffer, int offset)
+        {
+            return (long)buffer[offset] | ((long)buffer[offset + 1] << 8) | ((long)buffer[offset + 2] << 16) | ((long)buffer[offset + 3] << 24);
+        }
+
+        private static string CheckMp4(FileStream stream)
+        {
+            long length = stream.Length, position = 0;
+            byte[] head = new byte[16];
+            bool hasMoov = false;
+            while (position + 8 <= length)
+            {
+                stream.Position = position;
+                if (!ReadExact(stream, head, 0, 8)) break;
+                long size = ((long)head[0] << 24) | ((long)head[1] << 16) | ((long)head[2] << 8) | head[3];
+                string type = Encoding.ASCII.GetString(head, 4, 4);
+                long minSize = 8;
+                if (size == 1)
+                {
+                    if (!ReadExact(stream, head, 8, 8)) return "a truncated 64-bit '" + type + "' atom at offset " + position;
+                    ulong wide = 0;
+                    for (int i = 8; i < 16; i++) wide = (wide << 8) | head[i];
+                    if (wide < 16 || wide > (ulong)(length - position)) return "an atom of " + wide + " bytes at offset " + position;
+                    size = (long)wide;
+                    minSize = 16;
+                }
+                else if (size == 0) size = length - position;
+                if (size < minSize) return "an atom of " + size + " bytes at offset " + position;
+                if (size > length - position) return "a truncated '" + type + "' atom at offset " + position;
+                if (type == "moov") hasMoov = true;
+                position += size;
+            }
+            return hasMoov ? null : "no 'moov' atom (the file cannot be opened)";
+        }
+
+        private static string CheckAvi(FileStream stream)
+        {
+            long length = stream.Length;
+            if (length < 12) return "too short for an AVI header";
+            byte[] head = new byte[12];
+            if (!ReadExact(stream, head, 0, 12)) return "too short for an AVI header";
+            if (Encoding.ASCII.GetString(head, 0, 4) != "RIFF" || Encoding.ASCII.GetString(head, 8, 4) != "AVI ")
+                return "missing RIFF/AVI header (the file cannot be opened)";
+            long riffSize = ReadLe32(head, 4);
+            if (riffSize < 4) return "invalid AVI RIFF size (" + riffSize + " bytes)";
+            long riffEnd = 8L + riffSize;
+            if (riffEnd > length) return "truncated AVI RIFF container (declared " + riffEnd + " bytes, file has " + length + ")";
+            long position = 12;
+            bool hasHdrl = false, hasMovi = false;
+            byte[] chunk = new byte[8], listType = new byte[4];
+            while (position + 8 <= riffEnd)
+            {
+                stream.Position = position;
+                if (!ReadExact(stream, chunk, 0, 8)) return "truncated AVI chunk header at offset " + position;
+                string fourCC = Encoding.ASCII.GetString(chunk, 0, 4);
+                long chunkSize = ReadLe32(chunk, 4);
+                if (chunkSize > riffEnd - (position + 8)) return "truncated '" + fourCC + "' chunk in AVI at offset " + position;
+                if (fourCC == "LIST")
+                {
+                    if (chunkSize < 4 || !ReadExact(stream, listType, 0, 4)) return "malformed LIST chunk in AVI at offset " + position;
+                    string kind = Encoding.ASCII.GetString(listType, 0, 4);
+                    if (kind == "hdrl") hasHdrl = true;
+                    else if (kind == "movi") hasMovi = true;
+                }
+                position += 8L + chunkSize + (chunkSize & 1L);
+            }
+            if (!hasHdrl) return "no 'hdrl' header list in AVI (the file cannot be opened)";
+            if (!hasMovi) return "no 'movi' data list in AVI (the file cannot be opened)";
+            return null;
+        }
+
+        private static bool ReadEbmlVint(Stream stream, bool maskMarker, out ulong value, out bool unknown)
+        {
+            value = 0; unknown = false;
+            int first = stream.ReadByte();
+            if (first <= 0) return false;
+            int zeros = 0;
+            while (zeros < 8 && (first & (0x80 >> zeros)) == 0) zeros++;
+            if (zeros >= 8) return false;
+            int count = zeros + 1;
+            value = maskMarker ? (ulong)(first & ((1 << (7 - zeros)) - 1)) : (ulong)first;
+            for (int i = 0; i < zeros; i++)
+            {
+                int next = stream.ReadByte();
+                if (next < 0) return false;
+                value = (value << 8) | (uint)next;
+            }
+            if (maskMarker)
+            {
+                ulong allOnes = count == 8 ? 0x00FFFFFFFFFFFFFFUL : ((1UL << (7 * count)) - 1UL);
+                unknown = value == allOnes;
+            }
+            return true;
+        }
+
+        private static string CheckMatroska(FileStream stream)
+        {
+            long length = stream.Length;
+            if (length < 12) return "too short for a Matroska/WebM header";
+            byte[] magic = new byte[4];
+            if (!ReadExact(stream, magic, 0, 4) || magic[0] != 0x1A || magic[1] != 0x45 || magic[2] != 0xDF || magic[3] != 0xA3)
+                return "missing EBML header (not a valid Matroska/WebM file)";
+            ulong headerSize; bool headerUnknown;
+            if (!ReadEbmlVint(stream, true, out headerSize, out headerUnknown) || headerUnknown || headerSize > (ulong)(length - stream.Position))
+                return "malformed or truncated EBML header";
+            stream.Position += (long)headerSize;
+            for (int i = 0; i < 16 && stream.Position < length; i++)
+            {
+                ulong id, size; bool idUnknown, sizeUnknown;
+                if (!ReadEbmlVint(stream, false, out id, out idUnknown)) return "malformed Matroska element at offset " + stream.Position;
+                if (!ReadEbmlVint(stream, true, out size, out sizeUnknown)) return "malformed Matroska element size at offset " + stream.Position;
+                if (id == 0x18538067UL)
+                {
+                    long remaining = length - stream.Position;
+                    if (remaining <= 0) return "empty Matroska Segment";
+                    if (!sizeUnknown && (size == 0 || size > (ulong)remaining))
+                        return "truncated Matroska Segment (declared " + size + " bytes, " + remaining + " available)";
+                    ulong childId, childSize; bool childIdUnknown, childSizeUnknown;
+                    if (!ReadEbmlVint(stream, false, out childId, out childIdUnknown) || !ReadEbmlVint(stream, true, out childSize, out childSizeUnknown))
+                        return "malformed element inside Matroska Segment";
+                    if (!childSizeUnknown && childSize > (ulong)(length - stream.Position))
+                        return "truncated element inside Matroska Segment";
+                    return null;
+                }
+                if (id == 0xECUL)
+                {
+                    if (sizeUnknown || size > (ulong)(length - stream.Position)) return "malformed Void element before Matroska Segment";
+                    stream.Position += (long)size;
+                    continue;
+                }
+                return "unexpected top-level element before Matroska Segment";
+            }
+            return "no Matroska Segment element (the file cannot be opened)";
+        }
+
+        private static readonly byte[] MxfHeaderPartitionPrefix =
+            { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02 };
+        private static readonly byte[] MxfFooterPartitionPrefix =
+            { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x04 };
+
+        private static ulong ReadBe64(byte[] buffer, int offset)
+        {
+            ulong value = 0;
+            for (int i = 0; i < 8; i++) value = (value << 8) | buffer[offset + i];
+            return value;
+        }
+
+        private static bool ReadBerLength(Stream stream, out ulong value)
+        {
+            value = 0;
+            int first = stream.ReadByte();
+            if (first < 0) return false;
+            if ((first & 0x80) == 0) { value = (ulong)first; return true; }
+            int count = first & 0x7F;
+            if (count == 0 || count > 8) return false;
+            for (int i = 0; i < count; i++)
+            {
+                int next = stream.ReadByte();
+                if (next < 0) return false;
+                value = (value << 8) | (uint)next;
+            }
+            return true;
+        }
+
+        private static bool MatchPrefix(byte[] buffer, int offset, byte[] prefix)
+        {
+            for (int i = 0; i < prefix.Length; i++) if (buffer[offset + i] != prefix[i]) return false;
+            return true;
+        }
+
+        private static string CheckMxf(FileStream stream)
+        {
+            long length = stream.Length;
+            if (length < 105) return "too short for an MXF Header Partition Pack";
+            int scanLimit = (int)Math.Min(length, 65536 + 16);
+            byte[] buffer = new byte[scanLimit];
+            if (!ReadExact(stream, buffer, 0, scanLimit)) return "could not read MXF header";
+            int found = -1;
+            for (int i = 0; i <= scanLimit - 16; i++)
+            {
+                if (buffer[i] != 0x06 || buffer[i + 1] != 0x0E) continue;
+                if (MatchPrefix(buffer, i, MxfHeaderPartitionPrefix) && buffer[i + 14] >= 0x01 && buffer[i + 14] <= 0x04 && buffer[i + 15] == 0x00)
+                { found = i; break; }
+            }
+            if (found < 0) return "no MXF Header Partition Pack (not a valid MXF container)";
+            stream.Position = found + 16;
+            ulong berLength;
+            if (!ReadBerLength(stream, out berLength)) return "invalid MXF Header Partition Pack length";
+            if (berLength < 88) return "MXF Header Partition Pack is too short (" + berLength + " bytes)";
+            long valueStart = stream.Position;
+            if (berLength > (ulong)(length - valueStart)) return "truncated MXF Header Partition Pack";
+            byte[] body = new byte[88];
+            if (!ReadExact(stream, body, 0, 88)) return "truncated MXF Header Partition Pack";
+            long afterPack = valueStart + (long)berLength;
+            ulong footerPartition = ReadBe64(body, 24);
+            ulong headerByteCount = ReadBe64(body, 32);
+            ulong indexByteCount = ReadBe64(body, 40);
+            if (headerByteCount > (ulong)(length - afterPack)) return "truncated MXF header metadata";
+            if (indexByteCount > (ulong)(length - afterPack)) return "truncated MXF index table";
+            if (footerPartition > 0)
+            {
+                if (footerPartition > (ulong)(length - found) || found + (long)footerPartition + 16 > length)
+                    return "truncated MXF (missing Footer Partition Pack)";
+                stream.Position = found + (long)footerPartition;
+                byte[] footerKey = new byte[16];
+                if (!ReadExact(stream, footerKey, 0, 16) || !MatchPrefix(footerKey, 0, MxfFooterPartitionPrefix)
+                    || footerKey[14] < 0x01 || footerKey[14] > 0x04 || footerKey[15] != 0x00)
+                    return "invalid MXF Footer Partition Pack";
+                ulong footerLength;
+                if (!ReadBerLength(stream, out footerLength) || footerLength < 88 || footerLength > (ulong)(length - stream.Position))
+                    return "truncated MXF Footer Partition Pack";
+            }
+            return null;
         }
 
         internal static string SourceRangeMessage(string stream, double offset, double duration, double rate, double sourceLength, string path)
@@ -379,8 +606,12 @@ namespace CutBridge.VegasConnector
         {
             const double slack = 1e-6;
             for (int i = 1; i < cues.Count; i++)
+            {
+                if (cues[i][0] < cues[i - 1][0] - slack)
+                    return "Cue " + i + " is out of order: it starts at " + N(cues[i][0]) + " s, before cue " + (i - 1) + " starts at " + N(cues[i - 1][0]) + " s. Sort cues by start time.";
                 if (cues[i][0] < cues[i - 1][1] - slack)
-                    return "Cue " + i + " starts at " + N(cues[i][0]) + " s, before cue " + (i - 1) + " ends at " + N(cues[i - 1][1]) + " s.";
+                    return "Cue " + i + " overlaps cue " + (i - 1) + ": it starts at " + N(cues[i][0]) + " s, before cue " + (i - 1) + " ends at " + N(cues[i - 1][1]) + " s.";
+            }
             foreach (double[] cue in cues)
                 foreach (double[] ev in occupied)
                     if (cue[0] < ev[1] - slack && ev[0] < cue[1] - slack)
@@ -391,6 +622,36 @@ namespace CutBridge.VegasConnector
         // The Text parameter of VEGAS's Titles & Text generator is RTF: plain text was stored but rendered nothing (probe
         // 2026-10-21; the RTF title rendered). Backslash and braces are escaped, characters beyond ASCII become \uN? (RTF's
         // signed 16-bit form, with ? as the fallback), line breaks become \par. Size is in points (RTF \fs counts half-points).
+        // Breaks each line further, at spaces, until none measures more than maxWidth: a portrait frame holds fewer characters
+        // than the server's max_line_chars at the same size (measured in VEGAS 23: a 39-character line ran past both edges of a
+        // 1080x1920 frame). Lines that fit and the breaks already there are kept; a single word wider than maxWidth stays whole.
+        internal static string FitLines(string text, Func<string, double> width, double maxWidth)
+        {
+            List<string> lines = new List<string>();
+            foreach (string line in (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+            {
+                if (width(line) <= maxWidth) { lines.Add(line); continue; }
+                string current = "";
+                foreach (string word in line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string longer = current.Length == 0 ? word : current + " " + word;
+                    if (current.Length > 0 && width(longer) > maxWidth) { lines.Add(current); current = word; }
+                    else current = longer;
+                }
+                lines.Add(current);
+            }
+            return String.Join("\n", lines.ToArray());
+        }
+
+        // A block centred at y (a frame fraction, counted from the bottom like Location) whose half height is `half`, moved just
+        // enough to stay `margin` inside the frame; centred when it is taller than the frame (measured in VEGAS 23: a 7-line
+        // portrait subtitle centred at 0.15 ran past the bottom edge).
+        internal static double KeepInside(double y, double half, double margin)
+        {
+            if (2 * (half + margin) >= 1) return 0.5;
+            return Math.Max(half + margin, Math.Min(1 - half - margin, y));
+        }
+
         internal static string TitleRtf(string text, string font, double sizePoints)
         {
             StringBuilder body = new StringBuilder();
@@ -406,6 +667,18 @@ namespace CutBridge.VegasConnector
             int half = (int)Math.Round(Math.Max(1, Math.Min(1000, sizePoints)) * 2);
             return "{\\rtf1\\ansi\\ansicpg1252\\deff0{\\fonttbl{\\f0\\fnil\\fcharset0 " + face + ";}}\\viewkind4\\uc1\\pard\\qc\\lang1033\\f0\\fs"
                 + half.ToString(CultureInfo.InvariantCulture) + " " + body + "\\par}";
+        }
+
+        private static readonly Regex TitleHead = new Regex(@"^\{\\rtf1\\ansi\\ansicpg1252\\deff0\{\\fonttbl\{\\f0\\fnil\\fcharset0 ([^;{}\\]+);\}\}"
+            + @"\\viewkind4\\uc1\\pard\\qc\\lang1033\\f0\\fs([0-9]{1,4}) [\s\S]*\\par\}$");
+
+        // The font and size of a title text TitleRtf wrote; false (font null) for any other RTF, which may hold several fonts or sizes.
+        internal static bool TitleStyle(string rtf, out string font, out double sizePoints)
+        {
+            Match match = rtf == null ? Match.Empty : TitleHead.Match(rtf);
+            font = match.Success ? match.Groups[1].Value : null;
+            sizePoints = match.Success ? Int32.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture) / 2.0 : 0;
+            return match.Success;
         }
 
         // ---- Media and effects ---------------------------------------------------------------------------------
@@ -623,6 +896,402 @@ namespace CutBridge.VegasConnector
             double relative = Math.Abs(sourceFps - renderFps) / renderFps;
             return relative >= 0.0005 && relative <= 0.002 ? 1 : 0;
         }
+
+        // True when a snapshot should be retaken after UpdateUI: either a flat image (luma spread < 1),
+        // or a non-flat frame whose 32x18 grid matches a frame from the previous snapshot batch when either
+        // the timeline revision changed or the timestamp differs (same unchanged revision + same time is expected).
+        internal static bool ShouldRetakeSnapshot(double? lumaSpread, string gridHash,
+            IDictionary<string, double> previousBatch, string previousRevision, string currentRevision, double time)
+        {
+            if (lumaSpread != null && lumaSpread.Value < 1.0) return true;
+            if (String.IsNullOrEmpty(gridHash) || previousBatch == null || previousBatch.Count == 0) return false;
+            double previousTime;
+            if (!previousBatch.TryGetValue(gridHash, out previousTime)) return false;
+            return !String.Equals(previousRevision, currentRevision, StringComparison.Ordinal) || Math.Abs(previousTime - time) > 0.001;
+        }
+
+        // Stop and window close stay blocked only while an active VEGAS command runs, not while a render waits for approval.
+        internal static bool CanStopConnector(bool running, bool busy, bool awaitingApproval)
+        {
+            return !running || !busy || awaitingApproval;
+        }
+
+        internal static bool CanClosePanel(bool busy, bool awaitingApproval)
+        {
+            return !busy || awaitingApproval;
+        }
+
+        // S1: approval card attention transition (1 = flash panel + VEGAS and chime, -1 = stop flashing, 0 = no change).
+        internal static int ApprovalAttentionChange(bool hadApproval, bool hasApproval, bool preview)
+        {
+            if (preview) return 0;
+            if (!hadApproval && hasApproval) return 1;
+            if (hadApproval && !hasApproval) return -1;
+            return 0;
+        }
+
+        // S2: refresh the Keep media open chip whenever either VEGAS's close-media preference or the saved toggle changed.
+        internal static bool ShouldRefreshMediaChip(bool? closeMedia, bool? shownCloseMedia, bool keepMedia, bool? shownKeepMedia)
+        {
+            return closeMedia != shownCloseMedia || shownKeepMedia == null || keepMedia != shownKeepMedia.Value;
+        }
+
+        // ---- Validation and rollback rules (Batch 6) ------------------------------------------------------
+
+        internal sealed class EffectParameterInfo
+        {
+            internal string Type;
+            internal bool CanAnimate;
+            internal string[] Choices;
+        }
+
+        internal sealed class EffectParameterRequest
+        {
+            internal string Name, Field;
+            internal double Number;
+            internal string Choice;
+            internal double[] Color;
+            internal double[] KeyframeTimes;
+        }
+
+        // Parameter keyframe times (seconds from the event start): strictly increasing and inside the target duration.
+        internal static string ParameterKeyframeTimeProblem(double time, double previous, double duration)
+        {
+            if (time <= previous) return "Parameter keyframe times must be strictly increasing.";
+            if (time > duration + 0.000001) return "Parameter keyframe time " + N(time) + " s is beyond the target duration (" + N(duration) + " s).";
+            return null;
+        }
+
+        // Validates every parameter in a batch against the effect's OFX descriptors before any preset or parameter is written.
+        internal static string ValidateEffectParameters(string plugInName, bool isOfx,
+            IDictionary<string, EffectParameterInfo> available, string availableText,
+            IList<EffectParameterRequest> requests, double duration)
+        {
+            if (requests == null || requests.Count == 0) return null;
+            if (!isOfx) return "Plug-in '" + plugInName + "' has no OFX parameters; use a preset.";
+            foreach (EffectParameterRequest req in requests)
+            {
+                EffectParameterInfo info;
+                if (available == null || !available.TryGetValue(req.Name, out info) || info == null)
+                    return "Plug-in '" + plugInName + "' has no parameter '" + req.Name + "'." + (String.IsNullOrEmpty(availableText) ? "" : " " + availableText);
+                string wrong = "Parameter '" + req.Name + "' is " + info.Type + "; supply a matching value field.";
+                if (req.Field == "keyframes")
+                {
+                    if (info.Type != "Double" || !info.CanAnimate)
+                        return "Only animatable Double parameters take keyframes. " + wrong;
+                    double previous = -1;
+                    if (req.KeyframeTimes != null)
+                        foreach (double time in req.KeyframeTimes)
+                        {
+                            string problem = ParameterKeyframeTimeProblem(time, previous, duration);
+                            if (problem != null) return problem;
+                            previous = time;
+                        }
+                }
+                else if (req.Field == "number")
+                {
+                    if (info.Type != "Double" && !(info.Type == "Integer" && req.Number == Math.Floor(req.Number) && req.Number >= Int32.MinValue && req.Number <= Int32.MaxValue))
+                        return wrong;
+                }
+                else if (req.Field == "boolean")
+                {
+                    if (info.Type != "Boolean") return wrong;
+                }
+                else if (req.Field == "choice")
+                {
+                    if (info.Type != "Choice") return wrong;
+                    bool found = false;
+                    if (info.Choices != null)
+                        foreach (string candidate in info.Choices)
+                            if (candidate == req.Choice) { found = true; break; }
+                    if (!found) return "Parameter '" + req.Name + "' has no choice '" + req.Choice + "'.";
+                }
+                else if (req.Field == "color")
+                {
+                    if (req.Color == null || req.Color.Length < 3 || req.Color.Length > 4) return "color needs 3 or 4 numbers.";
+                    foreach (double channel in req.Color)
+                        if (channel < 0 || channel > 1) return "color channels are 0..1.";
+                    if (info.Type != "RGBA" && info.Type != "RGB") return wrong;
+                }
+                else if (req.Field == "text")
+                {
+                    if (info.Type != "String") return wrong;
+                }
+                else if (req.Field == "point")
+                {
+                    if (info.Type != "Double2D") return wrong;
+                }
+                else return wrong;
+            }
+            return null;
+        }
+
+        // Matches every requested pan/crop keyframe time to a distinct stored VEGAS keyframe within tolerance (seconds)
+        // before any keyframe bounds are written.
+        internal static string MatchKeyframeTimes(IList<double> requested, IList<double> stored, double tolerance, out int[] matchedIndices)
+        {
+            matchedIndices = new int[requested.Count];
+            bool[] used = new bool[stored.Count];
+            for (int i = 0; i < requested.Count; i++)
+            {
+                int best = -1; double bestDiff = tolerance;
+                for (int j = 0; j < stored.Count; j++)
+                {
+                    if (used[j]) continue;
+                    double diff = Math.Abs(stored[j] - requested[i]);
+                    if (diff < bestDiff) { best = j; bestDiff = diff; }
+                }
+                if (best < 0) return "VEGAS did not keep the keyframe at " + N(requested[i]) + " s.";
+                used[best] = true;
+                matchedIndices[i] = best;
+            }
+            return null;
+        }
+
+        // Combines a primary action error with any rollback failures so partial cleanup errors are never swallowed.
+        internal static string RollbackFailureMessage(string primaryError, IList<string> rollbackErrors)
+        {
+            if (rollbackErrors == null || rollbackErrors.Count == 0) return primaryError;
+            string[] parts = new string[rollbackErrors.Count];
+            for (int i = 0; i < rollbackErrors.Count; i++) parts[i] = rollbackErrors[i];
+            return primaryError + " Rollback also failed: " + String.Join("; ", parts) + ".";
+        }
+
+        // Appends a short note when a mid-loop failure leaves earlier items in place (add_clips) or running (generate_proxies).
+        internal static string PartialProgressMessage(string primaryError, int count, string singular, string plural, string field)
+        {
+            if (count <= 0) return primaryError;
+            string noun = count == 1 ? singular : plural;
+            return primaryError + " " + count.ToString(CultureInfo.InvariantCulture) + " " + noun + " before this failure (see " + field + ").";
+        }
+
+        // Exact timecode comparison (nanoseconds): any drift on PlaybackRate change is restored so sub-0.5 ms error never accumulates.
+        internal static bool ShouldRestoreTime(long currentNanos, long expectedNanos)
+        {
+            return currentNanos != expectedNanos;
+        }
+
+        // Candidate keys for removing a generated Media from VEGAS's MediaPool: try KeyString first, then FilePath if distinct.
+        internal static List<string> GeneratedMediaKeys(string keyString, string filePath)
+        {
+            List<string> keys = new List<string>();
+            if (!String.IsNullOrEmpty(keyString)) keys.Add(keyString);
+            if (!String.IsNullOrEmpty(filePath) && !keys.Contains(filePath)) keys.Add(filePath);
+            return keys;
+        }
+
+        // Guard before MediaPool.Remove(key): only remove when the pool entry resolved for `key` has the exact MediaID we created.
+        internal static bool CanRemovePooledMedia(bool valid, string key, uint? foundMediaId, uint createdMediaId)
+        {
+            return valid && !String.IsNullOrEmpty(key) && foundMediaId != null && foundMediaId.Value == createdMediaId;
+        }
+
+        // Indices of extra takes added after `countBefore`, ordered back-to-front (VEGAS invalidates later Take indices on removal).
+        internal static List<int> ExtraTakeIndices(int countBefore, int countAfter)
+        {
+            List<int> indices = new List<int>();
+            if (countBefore < 0 || countAfter <= countBefore) return indices;
+            for (int i = countAfter - 1; i >= countBefore; i--) indices.Add(i);
+            return indices;
+        }
+
+        // ---- Placement and preflight rules (Batch 7) ------------------------------------------------------
+
+        // Off-grid video clip start warning (A1 / F7): VEGAS shows frame 1 first when an event starts between two project frames.
+        // Returns null when start is within 0.01 frames of the project frame grid (matching FrameRegion), else an invariant-culture warning.
+        internal static string OffGridStartWarning(double start, double fps, int clipIndex, string label)
+        {
+            if (fps <= 0) return null;
+            double exact = start * fps;
+            long nearest = (long)Math.Round(exact, MidpointRounding.AwayFromZero);
+            if (Math.Abs(exact - nearest) <= 0.01) return null;
+            double frameTime = nearest / fps;
+            string who = String.IsNullOrEmpty(label)
+                ? "Clip " + clipIndex.ToString(CultureInfo.InvariantCulture)
+                : "Clip " + clipIndex.ToString(CultureInfo.InvariantCulture) + " ('" + label + "')";
+            return who + " starts at " + N(start) + " s, off the " + N(fps) + " fps project frame grid (nearest frame "
+                + nearest.ToString(CultureInfo.InvariantCulture) + " at " + N(frameTime)
+                + " s): VEGAS may skip frame 0 and show frame 1 first.";
+        }
+
+        // Millisecond-rounded frame times warn for two clips in three at 59.94 fps: the receipt lists the first few clips
+        // and counts the rest, so 256 clips cannot put 49 KB of warnings in one reply.
+        internal const int OffGridWarningsListed = 5;
+
+        internal static string MoreOffGridWarning(int offGrid)
+        {
+            int more = offGrid - OffGridWarningsListed;
+            if (more <= 0) return null;
+            return more.ToString(CultureInfo.InvariantCulture) + " more video " + (more == 1 ? "clip starts" : "clips start")
+                + " off the frame grid (not listed). Compute start as frame / fps and keep 6 decimals.";
+        }
+
+        // True when a video track has non-default Track Motion (PiP, offset, scaling, rotation, or multiple keyframes).
+        // Each keyframe entry is { x, y, width, height, rotationZ }.
+        internal static bool HasCustomTrackMotion(bool hasMotionData, IList<double[]> keyframes, int projectWidth, int projectHeight)
+        {
+            if (hasMotionData) return true;
+            if (keyframes == null || keyframes.Count == 0) return false;
+            if (keyframes.Count > 1) return true;
+            double[] k = keyframes[0];
+            if (k == null || k.Length < 5) return false;
+            return Math.Abs(k[0]) > 0.5 || Math.Abs(k[1]) > 0.5
+                || (projectWidth > 0 && Math.Abs(k[2] - projectWidth) > 0.5)
+                || (projectHeight > 0 && Math.Abs(k[3] - projectHeight) > 0.5)
+                || Math.Abs(k[4]) > 0.0001;
+        }
+
+        // Compares project and render template dimensions (B1 / G10): a size mismatch with Track Motion is a problem because
+        // VEGAS switches Track Motion to output units; without Track Motion it stays a warning (9:16-on-UHD workflow).
+        internal static string TemplateSizeFinding(int projectWidth, int projectHeight, int templateWidth, int templateHeight,
+            bool hasTrackMotion, out string code, out string severity)
+        {
+            code = null; severity = null;
+            if (projectWidth <= 0 || projectHeight <= 0 || templateWidth <= 0 || templateHeight <= 0) return null;
+            if (templateWidth == projectWidth && templateHeight == projectHeight) return null;
+            string tpl = templateWidth.ToString(CultureInfo.InvariantCulture) + "x" + templateHeight.ToString(CultureInfo.InvariantCulture);
+            string proj = projectWidth.ToString(CultureInfo.InvariantCulture) + "x" + projectHeight.ToString(CultureInfo.InvariantCulture);
+            if (hasTrackMotion)
+            {
+                code = "track_motion_template_size";
+                severity = "problem";
+                return "Track has Track Motion (Picture-in-Picture), and render template size " + tpl + " differs from project size "
+                    + proj + ": VEGAS evaluates Track Motion in output units when the template size differs, shifting and rescaling the track. "
+                    + "Match the project and template sizes or remove Track Motion.";
+            }
+            code = "template_size_mismatch";
+            severity = "warning";
+            return "Render template size " + tpl + " differs from project size " + proj + ". Match the project size unless scaling or cropping afterwards.";
+        }
+
+        internal static string UnreadableTrackMotionWarning(int projectWidth, int projectHeight, int templateWidth, int templateHeight, string error)
+        {
+            string tpl = templateWidth.ToString(CultureInfo.InvariantCulture) + "x" + templateHeight.ToString(CultureInfo.InvariantCulture);
+            string proj = projectWidth.ToString(CultureInfo.InvariantCulture) + "x" + projectHeight.ToString(CultureInfo.InvariantCulture);
+            return "Could not read Track Motion while checking render template size " + tpl + " against project size " + proj
+                + (String.IsNullOrEmpty(error) ? "" : " (" + error + ")") + ": inspect this track in VEGAS.";
+        }
+
+        // Only normal source-alpha tracks cover a black backdrop on their own (B2); Multiply and other blend/mask modes do not hide gaps beneath them.
+        internal static bool CoversBackdrop(string compositeMode)
+        {
+            return String.Equals(compositeMode, "SrcAlpha", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(compositeMode, "SrcAlpha3D", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Stretches inside [0, end) covered by lower video tracks where a visible Multiply track above has no event (longer than minimum):
+        // VEGAS renders black there (docs/vegas-api-notes.md). Intersecting with lowerCovered avoids double-reporting plain footage gaps.
+        internal static List<double[]> MultiplyGaps(IList<double[]> multiplyEvents, IList<double[]> lowerCovered, double end, double minimum)
+        {
+            List<double[]> result = new List<double[]>();
+            if (lowerCovered == null || lowerCovered.Count == 0 || end <= 0) return result;
+            List<double[]> sortedLower = new List<double[]>();
+            foreach (double[] span in lowerCovered)
+            {
+                double lo = Math.Max(0, span[0]), hi = Math.Min(end, span[1]);
+                if (hi > lo) sortedLower.Add(new double[] { lo, hi });
+            }
+            if (sortedLower.Count == 0) return result;
+            sortedLower.Sort(delegate (double[] a, double[] b) { return a[0].CompareTo(b[0]); });
+            List<double[]> merged = new List<double[]>();
+            double curStart = sortedLower[0][0], curEnd = sortedLower[0][1];
+            for (int i = 1; i < sortedLower.Count; i++)
+            {
+                if (sortedLower[i][0] <= curEnd) curEnd = Math.Max(curEnd, sortedLower[i][1]);
+                else { merged.Add(new double[] { curStart, curEnd }); curStart = sortedLower[i][0]; curEnd = sortedLower[i][1]; }
+            }
+            merged.Add(new double[] { curStart, curEnd });
+            foreach (double[] gap in Gaps(multiplyEvents ?? new List<double[]>(), end, minimum))
+                foreach (double[] cover in merged)
+                {
+                    double lo = Math.Max(gap[0], cover[0]), hi = Math.Min(gap[1], cover[1]);
+                    if (hi - lo > minimum) result.Add(new double[] { lo, hi });
+                }
+            return result;
+        }
+
+        // B3: emitted when Velocity(video) or RampReach throws so preflight never silently skips source-overrun checks.
+        internal static string UnreadableVelocityWarning(string error)
+        {
+            return "Velocity envelope could not be read" + (String.IsNullOrEmpty(error) ? "" : " (" + error + ")")
+                + ": source overrun was not checked for this event. Inspect the ramp in VEGAS.";
+        }
+
+        // B4: validates an absolute project track insertion index (0 = top, trackCount = bottom).
+        internal static string TrackInsertProblem(int index, int trackCount)
+        {
+            if (index < 0 || index > trackCount)
+                return "Track insertion index " + index.ToString(CultureInfo.InvariantCulture) + " is out of range (0.."
+                    + trackCount.ToString(CultureInfo.InvariantCulture) + "). Inspect get_project again. Nothing was changed.";
+            return null;
+        }
+
+        // B9: honest summary shape when Preflight throws inside RenderSummary (null counts instead of missing/zero).
+        internal static Dictionary<string, object> PreflightSummaryError(string message)
+        {
+            return new Dictionary<string, object>
+            {
+                { "problems", null }, { "warnings", null }, { "first_problem", null },
+                { "error", String.IsNullOrEmpty(message) ? "unknown error" : message }
+            };
+        }
+
+        // B9: approval-card preflight line (shown in orange), surfacing both preflight errors and problem counts.
+        internal static string PreflightCardNote(IDictionary<string, object> preflight)
+        {
+            if (preflight == null) return null;
+            object errorValue;
+            if (preflight.TryGetValue("error", out errorValue) && errorValue != null)
+            {
+                string text = Convert.ToString(errorValue, CultureInfo.InvariantCulture);
+                if (!String.IsNullOrEmpty(text))
+                    return "Preflight failed: " + text + ". Check the timeline in VEGAS before exporting.";
+            }
+            object countValue, firstValue;
+            if (preflight.TryGetValue("problems", out countValue) && countValue != null)
+            {
+                int problems = Convert.ToInt32(countValue, CultureInfo.InvariantCulture);
+                if (problems > 0)
+                {
+                    string first = preflight.TryGetValue("first_problem", out firstValue) && firstValue != null
+                        ? Convert.ToString(firstValue, CultureInfo.InvariantCulture) : "";
+                    return "Preflight: " + problems.ToString(CultureInfo.InvariantCulture) + (problems == 1 ? " problem. " : " problems. ") + first;
+                }
+            }
+            return null;
+        }
+
+        // ---- Revision and panel lifecycle rules (Batch 9) -------------------------------------------------
+
+        // R1: track header for the revision fingerprint, covering index, kind, event count, mute and solo state.
+        internal static string TrackHeader(int index, bool isVideo, int eventCount, bool mute, bool solo)
+        {
+            return "T" + index.ToString(CultureInfo.InvariantCulture) + (isVideo ? "v" : "a")
+                + eventCount.ToString(CultureInfo.InvariantCulture) + "," + (mute ? "1" : "0") + "," + (solo ? "1" : "0") + "|";
+        }
+
+        // W1: create and open a panel without leaking it on failure or dropping a live panel when Activate fails.
+        internal static void OpenPanel<T>(ref T slot, Func<T, bool> isDisposed, Func<T> create, Action<T> open, Action<T> activate, Action<T> dispose) where T : class
+        {
+            if (slot == null || isDisposed(slot))
+            {
+                T created = create();
+                try
+                {
+                    open(created);
+                }
+                catch (Exception)
+                {
+                    if (created != null) { try { dispose(created); } catch (Exception) { } }
+                    throw;
+                }
+                slot = created;
+            }
+            else
+            {
+                activate(slot);
+            }
+        }
     }
 
     // The window palette (0xRRGGBB): Apple's dark system colours over graphite. It lives here, without drawing types,
@@ -636,6 +1305,8 @@ namespace CutBridge.VegasConnector
         internal static readonly int[] Surfaces = { Base, Chrome, ChromeLow, CardTop, Card, Hover, Well };
         internal static readonly int[] Texts = { Ink, Muted, BlueText, Green, Orange, RedText };
         internal static readonly int[] Marks = { Blue, Green, Orange, Red, Faint };
+        // Text drawn on a filled background, {text, fill}: the primary button at rest and hovered, a checked chip.
+        internal static readonly int[][] FilledPairs = { new[] { Base, Blue }, new[] { Base, BlueText }, new[] { Base, Ink } };
 
         // WCAG 2 contrast ratio of two sRGB colours.
         internal static double Contrast(int a, int b)

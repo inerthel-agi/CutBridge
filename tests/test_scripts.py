@@ -6,7 +6,10 @@ with a PATH that only holds the fake shims, Python and the Windows system folder
 These are simulated script tests, not tests performed in VEGAS.
 """
 
+import contextlib
 import ctypes
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+from cutbridge.bridge import EXPECTED_CONNECTOR
+from cutbridge.schemas import ToolError
 
 ROOT = Path(__file__).resolve().parent.parent
 POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
@@ -278,12 +285,125 @@ class ScriptHarness(unittest.TestCase):
     def test_uninstall_refuses_an_extension_that_belongs_to_another_clone(self):
         self.prepare_build()
         self.assertEqual(self.install().returncode, 0)
-        (self.documents / "CutBridge.home").write_text(str(self.temp / "other" / "work" / "bridge"), encoding="utf-8")
+        other_home = self.temp / "other" / "work" / "bridge"
+        other_home.mkdir(parents=True)
+        (self.documents / "CutBridge.home").write_text(str(other_home), encoding="utf-8")
         done = self.install("-Uninstall")
         self.assertNotEqual(done.returncode, 0)
+        self.assertIn("-Force", done.text)
         self.assertTrue((self.documents / "CutBridge.Vegas.dll").exists())
+        forced = self.install("-Uninstall", "-Force")
+        self.assertEqual(forced.returncode, 0, forced.text)
+        self.assertFalse((self.documents / "CutBridge.Vegas.dll").exists())
+        self.assertFalse((self.documents / "CutBridge.home").exists())
 
-    # --- Test-Vegas.ps1 (TEST-01) ---
+    def test_uninstall_removes_extension_when_previous_clone_no_longer_exists(self):
+        self.prepare_build()
+        self.assertEqual(self.install().returncode, 0)
+        (self.documents / "CutBridge.home").write_text(str(self.temp / "renamed-away" / "work" / "bridge"), encoding="utf-8")
+        done = self.install("-Uninstall")
+        self.assertEqual(done.returncode, 0, done.text)
+        self.assertIn("no longer exists", done.text)
+        self.assertFalse((self.documents / "CutBridge.Vegas.dll").exists())
+        self.assertFalse((self.documents / "CutBridge.home").exists())
+
+    def test_install_refuses_another_existing_clone_unless_forced_and_updates_a_missing_one(self):
+        self.prepare_build()
+        self.assertEqual(self.install().returncode, 0)
+        other_home = self.temp / "other-clone" / "work" / "bridge"
+        other_home.mkdir(parents=True)
+        (self.documents / "CutBridge.home").write_text(str(other_home), encoding="utf-8")
+        self.prepare_build(b"connector-2", "digest-2")
+        refused = self.install()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("-Force", refused.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-1")
+        self.assertEqual((self.documents / "CutBridge.home").read_text(encoding="utf-8"), str(other_home))
+        self.assertEqual(self.backups(), [])
+        forced = self.install("-Force")
+        self.assertEqual(forced.returncode, 0, forced.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-2")
+        written = (self.documents / "CutBridge.home").read_text(encoding="utf-8")
+        self.assertEqual(os.path.normcase(os.path.realpath(written)), os.path.normcase(os.path.realpath(str(self.project / "work" / "bridge"))))
+        # A moved/renamed previous folder that no longer exists updates cleanly without -Force.
+        (self.documents / "CutBridge.home").write_text(str(self.temp / "gone-clone" / "work" / "bridge"), encoding="utf-8")
+        self.prepare_build(b"connector-3", "digest-3")
+        updated = self.install()
+        self.assertEqual(updated.returncode, 0, updated.text)
+        self.assertIn("no longer exists", updated.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-3")
+        written = (self.documents / "CutBridge.home").read_text(encoding="utf-8")
+        self.assertEqual(os.path.normcase(os.path.realpath(written)), os.path.normcase(os.path.realpath(str(self.project / "work" / "bridge"))))
+
+    def test_install_replaces_corrupted_dll_and_recreates_missing_mailbox(self):
+        # S11: the "Already installed" early return must verify the installed DLL hash and ensure work\bridge exists,
+        # while still treating an unchanged sources digest with a fresh non-deterministic build as already installed.
+        self.prepare_build(b"connector-1", "digest-1")
+        self.assertEqual(self.install().returncode, 0)
+        mailbox = self.project / "work" / "bridge"
+        self.assertTrue(mailbox.is_dir())
+
+        # Non-deterministic rebuild (same sources digest, new bin DLL bytes) while installed DLL is intact stays idempotent.
+        self.prepare_build(b"connector-1-rebuilt", "digest-1")
+        shutil.rmtree(mailbox)
+        self.assertFalse(mailbox.exists())
+        already = self.install()
+        self.assertEqual(already.returncode, 0, already.text)
+        self.assertIn("Already installed", already.text)
+        self.assertTrue(mailbox.is_dir(), "Already installed early return must recreate a missing mailbox folder")
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-1")
+        self.assertEqual(self.backups(), [])
+
+        # Corrupted or hand-replaced installed DLL with untouched digest and sidecar must be replaced.
+        (self.documents / "CutBridge.Vegas.dll").write_bytes(b"corrupted-dll")
+        repaired = self.install()
+        self.assertEqual(repaired.returncode, 0, repaired.text)
+        self.assertNotIn("Already installed", repaired.text)
+        self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-1-rebuilt")
+        self.assertEqual(len(self.backups()), 1)
+        self.assertEqual(self.backups()[0].read_bytes(), b"corrupted-dll")
+
+    # --- Start-Vegas.ps1 (S6) ---
+
+    @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
+    def test_start_vegas_exits_nonzero_when_vegas_process_never_appears(self):
+        running = self.ps_command("if (Get-Process -Name 'vegas230' -ErrorAction SilentlyContinue) { 'yes' }")
+        if running.stdout.decode().strip() == "yes":
+            self.skipTest("VEGAS is currently running on this machine")
+        fake_vegas = self.temp / "fake-vegas"
+        fake_vegas.mkdir()
+        (fake_vegas / "ScriptPortal.Vegas.dll").write_bytes(b"stub")
+        noop_cs = self.temp / "noop.cs"
+        noop_cs.write_text("class P { static void Main() {} }\n", encoding="ascii")
+        csc = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+        built = subprocess.run([str(csc), "/nologo", "/target:winexe", f"/out:{fake_vegas / 'launch_vegas230.exe'}", str(noop_cs)],
+                               capture_output=True, timeout=60)
+        self.assertEqual(built.returncode, 0, built.stdout.decode("utf-8", "replace"))
+        done = self.ps("Start-Vegas.ps1", "-VegasAppPath", str(fake_vegas), "-WaitSeconds", "1")
+        self.assertNotEqual(done.returncode, 0, done.text)
+        self.assertIn("No vegas230 process seen", done.text)
+
+    # --- Test-Vegas.ps1 (TEST-01, S7) ---
+
+    def _find_vegas_app_dir(self):
+        helper = self.project / "scripts" / "VegasPath.ps1"
+        done = self.ps_command(f". '{helper}'; Resolve-VegasAppPath -Optional")
+        path = done.stdout.decode("utf-8", "replace").strip()
+        return path if done.returncode == 0 and path and (Path(path) / "ScriptPortal.Vegas.dll").is_file() else None
+
+    def _make_windowsapps_python_alias(self):
+        alias_dir = self.temp / "Microsoft" / "WindowsApps"
+        alias_dir.mkdir(parents=True, exist_ok=True)
+        stub_cs = self.temp / "store_python.cs"
+        stub_cs.write_text(
+            'class P { static int Main() { System.Console.Error.WriteLine("Python was not found"); return 9009; } }\n',
+            encoding="ascii")
+        csc = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+        alias_exe = alias_dir / "python.exe"
+        built = subprocess.run([str(csc), "/nologo", "/target:exe", f"/out:{alias_exe}", str(stub_cs)],
+                               capture_output=True, timeout=60)
+        self.assertEqual(built.returncode, 0, built.stdout.decode("utf-8", "replace"))
+        return alias_dir
 
     @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
     def test_offline_only_runs_protocol_and_session_and_skips_mailbox(self):
@@ -291,6 +411,30 @@ class ScriptHarness(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.text)
         self.assertIn("SKIPPED: mailbox checks", done.text)
         self.assertRegex(done.text, r"RESULT: Protocol PASS, Session PASS, Rules PASS, Mailbox SKIPPED")
+
+    @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
+    def test_test_vegas_skips_windowsapps_python_alias_and_fails_without_usable_python(self):
+        # S7: skip the Store alias when a real Python follows on PATH; fail (not Mailbox PASS) when no usable Python exists.
+        vegas_dir = self._find_vegas_app_dir()
+        if not vegas_dir:
+            self.skipTest("ScriptPortal.Vegas.dll not installed")
+        alias_dir = self._make_windowsapps_python_alias()
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        base_sys = [system, system / "WindowsPowerShell" / "v1.0"]
+
+        # Case 1: WindowsApps alias precedes real Python -> alias skipped, fixture generated, Mailbox PASS.
+        with_real = self.env(path_parts=[alias_dir, Path(sys.executable).parent, *base_sys])
+        passed = self.ps("Test-Vegas.ps1", "-VegasAppPath", vegas_dir, env=with_real, timeout=600)
+        self.assertEqual(passed.returncode, 0, passed.text)
+        self.assertNotIn("Python fixture not generated", passed.text)
+        self.assertIn("Mailbox PASS", passed.text)
+
+        # Case 2: Only WindowsApps alias (no usable Python) -> must not report Mailbox PASS and must exit non-zero.
+        only_alias = self.env(path_parts=[alias_dir, *base_sys])
+        failed = self.ps("Test-Vegas.ps1", "-VegasAppPath", vegas_dir, env=only_alias, timeout=600)
+        self.assertNotEqual(failed.returncode, 0, failed.text)
+        self.assertNotIn("Mailbox PASS", failed.text)
+        self.assertIn("Mailbox INCOMPLETE", failed.text)
 
 
 class ScriptFiles(unittest.TestCase):
@@ -313,6 +457,199 @@ class ScriptFiles(unittest.TestCase):
                    "::ParseFile($_.FullName,[ref]$null,[ref]$e); if ($e) { $_.Name; $e } }")
         done = subprocess.run([str(POWERSHELL), "-NoProfile", "-Command", command], capture_output=True, cwd=str(ROOT), timeout=120)
         self.assertEqual(done.stdout.decode().strip(), "", done.stdout.decode())
+
+    def test_agents_md_requires_full_vegas_test_suite(self):
+        # T1: AGENTS.md must require running scripts/Test-Vegas.ps1 (without -OfflineOnly) so mailbox tests are not skipped.
+        text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"scripts/Test-Vegas\.ps1(?!\s+-OfflineOnly)")
+
+
+def _load_script(name):
+    path = ROOT / "scripts" / name
+    spec = importlib.util.spec_from_file_location(f"cutbridge_script_{path.stem.replace('-', '_')}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class LiveScriptApprovalTests(unittest.TestCase):
+    """L1: live-check scripts must surface export_mode and awaiting_approval instead of silently timing out."""
+
+    def test_verify_scripts_announce_and_wait_for_render_approval(self):
+        for name in ("verify-render.py", "verify-targets.py", "verify-creative.py"):
+            with self.subTest(script=name):
+                mod = _load_script(name)
+                now = [0.0]
+
+                class FakeBridge:
+                    def __init__(self, replies):
+                        self._replies = list(replies)
+                        self.polls = 0
+
+                    def call(self, tool, params):
+                        return {"job_id": "a" * 32, "state": "pending"}
+
+                    def job_status(self, job_id):
+                        idx = min(self.polls, len(self._replies) - 1)
+                        self.polls += 1
+                        return dict(self._replies[idx])
+
+                # 1) Awaiting approval for 20 s (> timeout=10), then approved, then completed.
+                holding = {"state": "running", "result": {"awaiting_approval": True,
+                           "render": {"file_name": "out.mp4", "template": "Internet HD 1080p 29.97 fps"}}}
+                replies = [holding, holding, holding, holding,
+                           {"state": "running", "result": {"approved_utc": "2026-12-06T00:00:00Z"}},
+                           {"state": "completed", "result": {"ok": True}}]
+                fake = FakeBridge(replies)
+                out = io.StringIO()
+
+                def advance(_seconds):
+                    now[0] += 5.0
+
+                with mock.patch.object(mod, "bridge", fake), \
+                     mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                     mock.patch.object(mod.time, "sleep", side_effect=advance), \
+                     contextlib.redirect_stdout(out):
+                    reply = mod.run("vegas_render", {}, timeout=10)
+                self.assertEqual(reply["state"], "completed")
+                text = out.getvalue()
+                self.assertIn("out.mp4", text)
+                self.assertIn("Export", text)
+                self.assertEqual(text.count("out.mp4"), 1, f"approval prompt repeated unexpectedly: {text!r}")
+
+                # 2) Never approved -> timeout message explicitly states it is awaiting approval.
+                now[0] = 0.0
+                stuck = FakeBridge([holding])
+
+                def advance_big(_seconds):
+                    now[0] += 500.0
+
+                with mock.patch.object(mod, "bridge", stuck), \
+                     mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                     mock.patch.object(mod.time, "sleep", side_effect=advance_big), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ToolError) as caught:
+                        mod.run("vegas_render", {}, timeout=10)
+                self.assertIn("approval", str(caught.exception).lower())
+
+                # 3) Interrupted connector fails immediately instead of hanging until timeout.
+                now[0] = 0.0
+                dead = FakeBridge([{"state": "running", "connector_state": "interrupted", "detail": "connector stopped"}])
+                with mock.patch.object(mod, "bridge", dead), \
+                     mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                     mock.patch.object(mod.time, "sleep", side_effect=advance), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ToolError) as caught:
+                        mod.run("vegas_render", {}, timeout=10)
+                self.assertIn("interrupted", str(caught.exception).lower())
+                self.assertEqual(dead.polls, 1)
+
+    def test_verify_scripts_announce_export_mode_at_startup(self):
+        for name in ("verify-render.py", "verify-targets.py", "verify-creative.py"):
+            with self.subTest(script=name):
+                mod = _load_script(name)
+
+                class StartupBridge:
+                    def status(self):
+                        return {"online": True, "state": "ready", "export_mode": "approval",
+                                "connector": {"version": EXPECTED_CONNECTOR}, "server": {"restart_needed": False}}
+
+                    def call(self, tool, params):
+                        return {"job_id": "b" * 32, "state": "pending"}
+
+                    def job_status(self, job_id):
+                        return {"state": "completed", "result": {"path": "existing.veg", "tracks": [], "event_count": 1}}
+
+                out = io.StringIO()
+                with mock.patch.object(mod, "bridge", StartupBridge()), \
+                     mock.patch.object(mod.shutil, "which", return_value="ffmpeg"), \
+                     mock.patch.object(sys, "argv", [name]), \
+                     contextlib.redirect_stdout(out):
+                    with self.assertRaises((SystemExit, ToolError)):
+                        mod.main()
+                text = out.getvalue()
+                self.assertIn("approval", text.lower(), f"{name} did not announce export_mode=approval at startup: {text!r}")
+                self.assertIn("Export", text)
+
+    def test_smoke_vegas_save_announces_and_waits_for_render_approval(self):
+        mod = _load_script("smoke-vegas.py")
+        tag = "testl1" + "0" * 26
+        scratch = ROOT / "work" / f"smoke-{tag}"
+        self.addCleanup(shutil.rmtree, scratch, True)
+        now = [0.0]
+
+        class SmokeBridge:
+            def __init__(self, _home=None):
+                self.jobs = {}
+                self.seq = 0
+                self.project_state = "empty"
+                self.mute = False
+
+            def status(self):
+                return {"online": True, "state": "ready", "home": str(scratch), "export_mode": "approval"}
+
+            def call(self, tool, params):
+                self.seq += 1
+                jid = f"{self.seq:032x}"
+                self.jobs[jid] = [tool, params, 0]
+                return {"job_id": jid, "state": "pending"}
+
+            def job_status(self, job_id):
+                tool, params, polls = self.jobs[job_id]
+                self.jobs[job_id][2] = polls + 1
+                if tool == "vegas_get_project":
+                    if self.project_state == "empty":
+                        return {"state": "completed", "result": {"path": None, "tracks": [], "truncated": False, "project_token": "t" * 32}}
+                    if self.project_state == "one":
+                        return {"state": "completed", "result": {"tracks": [{"events": [{"event_id": "1", "duration": 1.5, "offset": 0.25, "mute": self.mute}]}]}}
+                    return {"state": "completed", "result": {"tracks": [{"events": [{"event_id": "1", "duration": 0.75}, {"event_id": "2", "duration": 0.75}]}]}}
+                if tool == "vegas_probe_media":
+                    return {"state": "completed", "result": {"media": [{"has_audio": True}]}}
+                if tool == "vegas_set_project":
+                    return {"state": "completed", "result": {"width": 1920, "height": 1080, "fps": 30}}
+                if tool == "vegas_add_clips":
+                    self.project_state = "one"
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_edit_event":
+                    self.mute = params["mute"]
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_split_event":
+                    self.project_state = "two"
+                    return {"state": "completed", "result": {"right_event_id": "2"}}
+                if tool == "vegas_delete_event":
+                    self.project_state = "one"
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_save_project":
+                    Path(params["path"]).write_bytes(b"veg-stub")
+                    return {"state": "completed", "result": {}}
+                if tool == "vegas_list_renderers":
+                    return {"state": "completed", "result": {"renderers": [{"name": "Wave", "extensions": ".wav", "templates": ["16-bit PCM"]}]}}
+                if tool == "vegas_render":
+                    if polls < 4:  # 80 s (> 60 s default timeout) awaiting approval
+                        return {"state": "running", "result": {"awaiting_approval": True,
+                                "render": {"file_name": "render.wav", "template": "16-bit PCM"}}}
+                    if polls == 4:
+                        return {"state": "running", "result": {"approved_utc": "2026-12-06T00:00:00Z"}}
+                    Path(params["path"]).write_bytes(b"RIFF" + b"\0" * 60)
+                    return {"state": "completed", "result": {"path": params["path"]}}
+                raise AssertionError(f"unexpected tool {tool}")
+
+        def advance(_seconds):
+            now[0] += 20.0
+
+        fake_uuid = mock.Mock(hex=tag)
+        out = io.StringIO()
+        with mock.patch.object(mod, "Bridge", SmokeBridge), \
+             mock.patch.object(mod.uuid, "uuid4", return_value=fake_uuid), \
+             mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+             mock.patch.object(mod.time, "sleep", side_effect=advance), \
+             mock.patch.object(sys, "argv", ["smoke-vegas.py", "--edit-empty-project", "--save"]), \
+             contextlib.redirect_stdout(out):
+            mod.main()
+        text = out.getvalue()
+        self.assertIn("approval", text.lower())
+        self.assertIn("render.wav", text)
+        self.assertIn("Export", text)
 
 
 if __name__ == "__main__":

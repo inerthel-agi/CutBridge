@@ -11,6 +11,7 @@ namespace CutBridge.VegasConnector
     internal static class MailboxTests
     {
         private static int checks;
+        private sealed class ExplodingResult { public string Boom { get { throw new NotSupportedException("getter failed"); } } }
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool CreateHardLink(string name, string existing, IntPtr security);
         private static void Assert(bool value, string label)
@@ -68,16 +69,30 @@ namespace CutBridge.VegasConnector
                 File.WriteAllText(Path.Combine(home, "requests", "probe.txt"), "diagnostic marker");
                 File.WriteAllText(Path.Combine(home, "requests", "invalid.json"), "not a request");
                 File.WriteAllText(Path.Combine(home, "requests", "0123456789abcdef0123456789abcdef.json.tmp"), "not published");
+                Directory.CreateDirectory(Path.Combine(home, "requests", "stray-dir"));
                 first.Tick();
                 // Force a fresh heartbeat without waiting for the normal two-second interval.
                 first.Stop(); first.Start(); first.Tick();
                 Dictionary<string, object> diagnostics = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
                 Assert(first.IsRunning, "non-request files excluded without failure");
-                Assert(Protocol.Integer(diagnostics, "request_count", 0, Int32.MaxValue, -1) == 0
-                    && Protocol.Integer(diagnostics, "all_files", 0, Int32.MaxValue, -1) >= 3, "diagnostics distinguish files from valid requests");
-                Assert(Protocol.Boolean(diagnostics, "request_probe_exists", false), "diagnostic marker visible by direct file lookup");
+                Assert(Protocol.Integer(diagnostics, "request_count", 0, Int32.MaxValue, -1) == 0, "non-request files do not count as pending requests");
+                Assert(!diagnostics.ContainsKey("all_files") && !diagnostics.ContainsKey("all_entries")
+                    && !diagnostics.ContainsKey("requests_directory_exists") && !diagnostics.ContainsKey("request_probe_exists"),
+                    "D1: removed diagnostic scan fields are omitted from heartbeat.json");
+                Assert(File.Exists(Path.Combine(home, "requests", "probe.txt")), "non-json file untouched");
                 Assert(File.Exists(Path.Combine(home, "requests", "invalid.json")), "invalid filename untouched");
                 Assert(File.Exists(Path.Combine(home, "requests", "0123456789abcdef0123456789abcdef.json.tmp")), "unpublished temporary sibling untouched");
+                // Uppercase .JSON request filename is still discovered by the single *.json scan.
+                string upperExpired = "2123456789abcdef0123456789abcdef";
+                Protocol.WriteAtomic(Path.Combine(home, "requests", upperExpired + ".JSON"), new Dictionary<string, object>
+                {
+                    { "id", upperExpired }, { "created_utc", DateTime.UtcNow.AddMinutes(-2).ToString("o") },
+                    { "expires_utc", DateTime.UtcNow.AddMinutes(-1).ToString("o") }, { "action", "get_project" },
+                    { "params", new Dictionary<string, object>() }
+                });
+                first.Tick();
+                Assert(Protocol.String(Protocol.ReadObject(Path.Combine(home, "responses", upperExpired + ".json")), "state") == "failed",
+                    "D1: uppercase .JSON request still claimed by single *.json scan");
 
                 string expired = "0123456789abcdef0123456789abcdef";
                 Protocol.WriteAtomic(Path.Combine(home, "requests", expired + ".json"), new Dictionary<string, object>
@@ -383,11 +398,17 @@ namespace CutBridge.VegasConnector
                 beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
                 Assert(Protocol.String(beat, "state") == "busy" && Protocol.String(beat, "action") == "vegas_operation" && beat["render_percent"] == null && executed == 0,
                     "project load: heartbeat busy, vegas_operation, nothing claimed");
+                Assert(Protocol.String(beat, "external_title") == uiTitle, "external_title published while VEGAS runs its own operation");
+                uiTitle = "42% - Building peaks - VEGAS Pro 23.0";
+                bridge.Tick();
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert(Protocol.String(beat, "state") == "busy" && Protocol.String(beat, "action") == "vegas_operation" && Protocol.String(beat, "external_title") == uiTitle && executed == 0,
+                    "building peaks: classified as vegas_operation with external_title");
                 uiTitle = "lot3-test.veg - VEGAS Pro 23.0";
                 bridge.Tick();
                 beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
-                Assert(executed == 1 && Count(home, "requests") == 0 && Protocol.String(Response(home, waiting), "state") == "completed" && Protocol.String(beat, "state") == "ready" && !Protocol.Boolean(beat, "busy", true),
-                    "queued request claimed once VEGAS is idle again; heartbeat ready");
+                Assert(executed == 1 && Count(home, "requests") == 0 && Protocol.String(Response(home, waiting), "state") == "completed" && Protocol.String(beat, "state") == "ready" && !Protocol.Boolean(beat, "busy", true) && beat["external_title"] == null,
+                    "queued request claimed once VEGAS is idle again; heartbeat ready and external_title cleared");
                 // A request that expired while VEGAS was busy is still refused when it is finally claimed.
                 uiTitle = "50% - x - VEGAS Pro 23.0";
                 string lapsing = Submit(home, "get_project", none, 0, 1);
@@ -397,10 +418,10 @@ namespace CutBridge.VegasConnector
                 Assert(Protocol.String(Response(home, lapsing), "state") == "failed" && Protocol.String(Response(home, lapsing), "error").Contains("expired") && executed == 0, "queued request expiry still applies after an external busy period");
                 bridge.MainWindowTitle = null;
 
-                // REL-05: a 2 MiB result becomes a small failed reply; the connector keeps running.
+                // REL-05 & N1: a 2 MiB result becomes a small failed reply keeping revision and revision_before; the connector keeps running.
                 bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
                 {
-                    return new Dictionary<string, object> { { "action", action }, { "revision_before", "aa" }, { "blob", new string('x', 2 * Protocol.MaxJsonBytes) } };
+                    return new Dictionary<string, object> { { "action", action }, { "revision_before", "aa" }, { "revision", "bb" }, { "blob", new string('x', 2 * Protocol.MaxJsonBytes) } };
                 };
                 bridge.RevisionReader = delegate { return "aa"; };
                 string big = Submit(home, "get_project", none, 0, 120);
@@ -412,13 +433,118 @@ namespace CutBridge.VegasConnector
                 string bigEdit = Submit(home, "delete_event", none, 0, 120);
                 bridge.Tick();
                 reply = Response(home, bigEdit);
-                Assert(Protocol.String(reply, "error").Contains("WAS applied") && Protocol.String(Protocol.Object(reply["result"], "result"), "revision_before") == "aa", "oversize edit receipt says the edit was applied and keeps revision_before");
+                Dictionary<string, object> bigEditResult = Protocol.Object(reply["result"], "result");
+                Assert(Protocol.String(reply, "error").Contains("WAS applied") && Protocol.String(reply, "error").Contains("compare revision_before with revision")
+                    && !Protocol.String(reply, "error").Contains("revision_after")
+                    && Protocol.String(bigEditResult, "revision_before") == "aa" && Protocol.String(bigEditResult, "revision") == "bb",
+                    "N1: oversize edit receipt says the edit was applied and keeps both revision_before and revision");
+
+                // C3: an unexpected non-I/O serializer exception must still write a terminal failed reply and clear processing.
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline) { return new ExplodingResult(); };
+                string unserializable = Submit(home, "get_project", none, 0, 120);
+                bridge.Tick();
+                reply = Response(home, unserializable);
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(reply, "error").Contains("serialized") && !bridge.IsBusy && Count(home, "processing") == 0 && bridge.IsRunning,
+                    "C3: unexpected serialization error produces a terminal failed reply and clears processing");
+                Assert(Protocol.String(Protocol.ReadObject(Path.Combine(home, "heartbeat.json")), "state") == "ready",
+                    "C3: heartbeat returns to ready after unexpected serialization error");
+                string unserializableEdit = Submit(home, "delete_event", none, 0, 120);
+                bridge.Tick();
+                reply = Response(home, unserializableEdit);
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(reply, "error").Contains("WAS applied") && Count(home, "processing") == 0,
+                    "C3: unexpected serialization error on an edit states that the command WAS applied");
+
+                // C8: an existing processing/<id>.json must not starve subsequent requests in the queue (with or without terminal reply).
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline) { return new Dictionary<string, object> { { "ok", true } }; };
+                string orphanId = "00000000000000000000000000000001";
+                string terminalOrphanId = "00000000000000000000000000000002";
+                string afterOrphanId = "fffffffffffffffffffffffffffffffe";
+                File.WriteAllText(Path.Combine(home, "processing", orphanId + ".json"), "orphan");
+                File.WriteAllText(Path.Combine(home, "processing", terminalOrphanId + ".json"), "orphan-terminal");
+                Protocol.WriteAtomic(Path.Combine(home, "responses", terminalOrphanId + ".json"), Protocol.Reply(terminalOrphanId, "completed", new Dictionary<string, object> { { "kept", true } }, null));
+                foreach (string dupId in new string[] { orphanId, terminalOrphanId, afterOrphanId })
+                    Protocol.WriteAtomic(Path.Combine(home, "requests", dupId + ".json"), new Dictionary<string, object>
+                    {
+                        { "id", dupId }, { "created_utc", DateTime.UtcNow.ToString("o") }, { "expires_utc", DateTime.UtcNow.AddMinutes(2).ToString("o") },
+                        { "action", "get_project" }, { "params", none }
+                    });
+                bridge.Tick();
+                Assert(Protocol.String(Response(home, orphanId), "state") == "failed" && Protocol.String(Response(home, orphanId), "error").Contains("not replayed"),
+                    "C8: duplicate request colliding with orphan processing file is failed without replay");
+                Assert(Protocol.String(Response(home, terminalOrphanId), "state") == "completed" && Protocol.Boolean(Protocol.Object(Response(home, terminalOrphanId)["result"], "result"), "kept", false),
+                    "C8: duplicate request with orphan processing file and terminal reply preserves original reply");
+                Assert(Protocol.String(Response(home, afterOrphanId), "state") == "completed" && Count(home, "processing") == 0,
+                    "C8: subsequent request behind orphan processing files is not starved");
+
+                // C9: a pending terminal reply that stays locked across Stop/Start is delivered on restart instead of reported interrupted.
+                string spooled = Submit(home, "get_project", none, 0, 120);
+                FileStream spoolHold = null;
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
+                {
+                    spoolHold = new FileStream(Path.Combine(home, "responses", spooled + ".json"), FileMode.Open, FileAccess.Read, FileShare.None);
+                    return new Dictionary<string, object> { { "saved", "yes" } };
+                };
+                bridge.Tick();
+                Assert(Protocol.String(Protocol.ReadObject(Path.Combine(home, "heartbeat.json")), "reply_pending") == spooled, "C9: reply is pending while response file is held");
+                bridge.Stop();
+                spoolHold.Dispose();
+                bridge.Start();
+                reply = Response(home, spooled);
+                Assert(Protocol.String(reply, "state") == "completed" && Protocol.String(Protocol.Object(reply["result"], "result"), "saved") == "yes",
+                    "C9: pending completed reply delivered after restart instead of reported interrupted");
+                object[] afterSpoolInterrupted = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"))["interrupted_jobs"] as object[];
+                Assert(afterSpoolInterrupted != null && afterSpoolInterrupted.Length == 0 && Count(home, "processing") == 0,
+                    "C9: delivered pending reply is not listed as interrupted and cleans up processing");
 
                 // REL-06: a throwing executor fails the job only; so does a revision reader that throws.
                 bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline) { throw new InvalidOperationException("boom"); };
                 string thrown = Submit(home, "get_project", none, 0, 120);
                 bridge.Tick();
                 Assert(Protocol.String(Response(home, thrown), "state") == "failed" && Protocol.String(Response(home, thrown), "error").Contains("boom") && bridge.IsRunning, "throwing executor fails the job, not the connector");
+
+                // A6 / B5: partial failure details carried by ActionFailureException appear in the failed reply result without overwriting core diagnostics.
+                int revCalls = 0;
+                bridge.RevisionReader = delegate { return (++revCalls == 1) ? "rev0" : "rev1"; };
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
+                {
+                    List<object> partialAdded = new List<object>
+                    {
+                        new Dictionary<string, object> { { "track_index", 0 }, { "event_index", 0 }, { "event_id", "77" }, { "type", "video" } }
+                    };
+                    throw new ActionFailureException("clip 2 failed. 1 event was already added before this failure (see added_events).",
+                        new Dictionary<string, object> { { "added_events", partialAdded }, { "action", "spoofed" } },
+                        new InvalidOperationException("clip 2 failed."));
+                };
+                string partialClips = Submit(home, "add_clips", none, 0, 120);
+                bridge.Tick();
+                reply = Response(home, partialClips);
+                Dictionary<string, object> partialClipResult = Protocol.Object(reply["result"], "result");
+                object[] addedEvents = partialClipResult.ContainsKey("added_events") ? partialClipResult["added_events"] as object[] : null;
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(partialClipResult, "action") == "add_clips"
+                    && Protocol.String(partialClipResult, "revision_before") == "rev0" && Protocol.String(partialClipResult, "revision_after") == "rev1"
+                    && Protocol.Boolean(partialClipResult, "timeline_changed", false)
+                    && addedEvents != null && addedEvents.Length == 1
+                    && Protocol.String(Protocol.Object(addedEvents[0], "event"), "event_id") == "77",
+                    "A6: failed add_clips reply preserves added_events alongside revision diagnostics without overwriting action");
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
+                {
+                    List<object> partialProxies = new List<object>
+                    {
+                        new Dictionary<string, object> { { "path", "C:\\media\\a.mp4" }, { "proxy", "C:\\media\\a.mp4.sfvp0" }, { "exists", false } }
+                    };
+                    throw new ActionFailureException("proxy 2 failed. 1 proxy was already started before this failure (see started).",
+                        new Dictionary<string, object> { { "started", partialProxies } },
+                        new InvalidOperationException("proxy 2 failed."));
+                };
+                string partialProxyJob = Submit(home, "generate_proxies", none, 0, 120);
+                bridge.Tick();
+                reply = Response(home, partialProxyJob);
+                Dictionary<string, object> partialProxyResult = Protocol.Object(reply["result"], "result");
+                object[] startedProxies = partialProxyResult.ContainsKey("started") ? partialProxyResult["started"] as object[] : null;
+                Assert(Protocol.String(reply, "state") == "failed" && Protocol.String(partialProxyResult, "action") == "generate_proxies"
+                    && startedProxies != null && startedProxies.Length == 1
+                    && Protocol.String(Protocol.Object(startedProxies[0], "proxy"), "path") == "C:\\media\\a.mp4",
+                    "B5: failed generate_proxies reply preserves started proxies");
                 executed = 0;
                 bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline) { executed++; return new Dictionary<string, object>(); };
                 bridge.RevisionReader = delegate { throw new NullReferenceException("no project"); };
@@ -534,9 +660,88 @@ namespace CutBridge.VegasConnector
                 fromSidecar.Start();
                 Assert(fromSidecar.HomeMismatch == null && Protocol.String(Protocol.ReadObject(Path.Combine(home, "heartbeat.json")), "home_source") == "sidecar", "matching sidecar: no mismatch, source reported");
                 File.WriteAllText(Path.Combine(ext, "CutBridge.home"), Path.Combine(root, "other"));
-                fromSidecar.Stop(); fromSidecar.Start();
-                Assert(fromSidecar.HomeMismatch != null && fromSidecar.HomeMismatch.Contains("other"), "sidecar naming another folder is exposed");
+                fromSidecar.Tick();
+                Assert(fromSidecar.HomeMismatch != null && fromSidecar.HomeMismatch.Contains("other"), "C2: live sidecar change detected on Tick without restart");
+                Assert(Protocol.String(Protocol.ReadObject(Path.Combine(home, "heartbeat.json")), "sidecar_home").Contains("other"), "C2: updated sidecar_home published in heartbeat on Tick");
                 fromSidecar.Stop();
+
+                // C7: a sidecar home ending in work\bridge without a sibling cutbridge folder is refused on Start.
+                string orphanBridge = Path.Combine(root, "moved-repo", "work", "bridge");
+                Directory.CreateDirectory(orphanBridge);
+                Bridge orphan = new Bridge(null, delegate { }, orphanBridge, true, docs);
+                bool orphanRefused = false;
+                try { orphan.Start(); } catch (DirectoryNotFoundException error) { orphanRefused = error.Message.Contains("Install-Vegas.ps1") && error.Message.Contains("cutbridge"); }
+                Assert(orphanRefused && !orphan.IsRunning, "C7: sidecar work\\bridge without sibling cutbridge folder is refused");
+                orphan.Stop();
+
+                // C12: open VEGAS #32770 modal dialogs are surfaced in heartbeat.json on Tick and cleared when closed.
+                bridge.Start();
+                string[] openDialogs = new string[] { "Missing Media" };
+                bridge.ModalDialogReader = delegate { return openDialogs; };
+                bridge.Tick();
+                object[] beatDialogs = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"))["modal_dialogs"] as object[];
+                Assert(beatDialogs != null && beatDialogs.Length == 1 && (string)beatDialogs[0] == "Missing Media",
+                    "C12: visible modal dialogs published in heartbeat.json");
+                openDialogs = new string[0];
+                bridge.Tick();
+                beatDialogs = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"))["modal_dialogs"] as object[];
+                Assert(beatDialogs != null && beatDialogs.Length == 0, "C12: closed modal dialogs cleared in heartbeat.json");
+                bridge.ModalDialogReader = null;
+
+                // C10: concurrent handler-thread and UI-thread heartbeats never collide or overwrite final ready state.
+                bridge.AutoExport = true;
+                Exception workerError = null;
+                bool keepHammering = true;
+                System.Threading.Thread worker = new System.Threading.Thread(delegate()
+                {
+                    try
+                    {
+                        while (keepHammering)
+                        {
+                            bridge.ServiceRenderHeartbeatForTest();
+                            System.Threading.Thread.Sleep(2);
+                        }
+                    }
+                    catch (Exception error) { workerError = error; }
+                });
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
+                {
+                    worker.Start();
+                    System.Threading.Thread.Sleep(80);
+                    return new Dictionary<string, object> { { "rendered", true } };
+                };
+                string renderJob = Submit(home, "render", none, 0, 120);
+                bridge.Tick();
+                // Keep hammering briefly after Finish() cleared IsBusy while toggling panel settings on the UI thread.
+                for (int i = 0; i < 10; i++)
+                {
+                    bridge.EncoderPreference = (i % 2 == 0) ? "cpu" : "gpu";
+                    System.Threading.Thread.Sleep(5);
+                }
+                keepHammering = false;
+                Assert(worker.Join(10000) && workerError == null, "C10: concurrent handler-thread heartbeats completed with no exception");
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert(Protocol.String(Response(home, renderJob), "state") == "completed"
+                    && Protocol.String(beat, "state") == "ready" && !Protocol.Boolean(beat, "busy", true),
+                    "C10: handler thread never overwrites ready heartbeat after render completes");
+
+                // C1: process-exit cleanup removes heartbeat.json without VEGAS calls, and a fresh connector starts with approval mode.
+                Assert(File.Exists(Path.Combine(home, "heartbeat.json")), "C1: heartbeat exists before exit cleanup");
+                bridge.CleanupOnProcessExit();
+                Assert(!File.Exists(Path.Combine(home, "heartbeat.json")), "C1: process-exit cleanup removes heartbeat.json");
+                bridge.Stop();
+                Protocol.WriteAtomic(Path.Combine(home, "settings.json"), new Dictionary<string, object> { { "keep_media_open", true } });
+                Bridge freshBridge = new Bridge(null, delegate { }, home, false, docs);
+                Assert(!freshBridge.KeepMediaAlwaysOpen && freshBridge.CloseMediaOnFocusLoss == null,
+                    "S2: before Start, KeepMediaAlwaysOpen is false and CloseMediaOnFocusLoss is null");
+                freshBridge.Start();
+                Assert(freshBridge.KeepMediaAlwaysOpen && freshBridge.CloseMediaOnFocusLoss == null,
+                    "S2: Start loads keep_media_open=true even while CloseMediaOnFocusLoss stays null (unreadable/no VEGAS)");
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                Assert(!freshBridge.AutoExport && Protocol.String(beat, "export_mode") == "approval",
+                    "C1: fresh connector always starts with export_mode approval");
+                freshBridge.Stop();
+
                 Assert(lines.Count > 0, "bridge logged its activity");
                 Approval();
             }

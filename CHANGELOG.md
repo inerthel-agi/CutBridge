@@ -1,5 +1,155 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: effects previews, `beside` ranges, bakes and interpolation blocks of a
+  file whose start is not 0 (every stream starting after 0, as in some Matroska
+  files) showed frames later than their `start_frame` (15 frames at 30 fps for
+  a 0.5 s start): the seek added the file's absolute start time, while FFmpeg
+  counts a seek from the file's start. All seeks now use one formula
+  (`profiles.seek`). **Bakes made before this fix from such files show the
+  wrong frames: bake them again.** They get a new name; the old clips are not
+  deleted. Bakes of files that start at 0 keep their names.
+- Fixed, for a picture that starts after its sound: interpolation counted cuts
+  from the file's start instead of the first frame (a cut at frame 60 was held
+  at frame 75) and moved the sound against the picture by the picture's lead
+  (0.5 s in the test); the sound
+  of an evidence clip or an effects preview clip from frame 0 started before
+  the picture.
+- Fixed: a file whose container holds no frame count (Matroska, WebM) was
+  counted as its duration times the rate, and the duration can be the sound's
+  (a 2 s picture with 6 s of sound gave 180 frames instead of 60). Profiles,
+  evidence packs and interpolation now read the container's count or let
+  ffprobe decode and count the frames, never an estimate and never the packets
+  (a VP8 WebM with hidden frames has 126 packets for 120 frames). A profile
+  gives `frames_source` (`container` or `decoded`); `measures.shot_durations`
+  is version 3. Decoding takes about one scene-detection pass, once per file.
+- Fixed: the sound of an evidence clip or an effects preview clip lost its
+  delay when it started after the range's first frame (a sound 0.8 s after the
+  picture played at 0 s). It now keeps its place against the picture; a sound
+  in step with the picture is unchanged.
+- Fixed: a profile's loudness series was empty when the sound started after
+  0.5 s, and a sound starting late began with -70 LUFS values that were windows
+  not yet full of sound, not silences. The series now starts at the first full
+  window, wherever the sound starts (`first_end_seconds` says when);
+  `measures.loudness` is version 2, with `absent` when no window is full.
+  **Changed on purpose:** a sound 0.2 s late now starts its series at 1.0 s,
+  not 0.5 s.
+- Fixed: a background profile could write its document after its job had been
+  reported failed (past its deadline). The document and the completed reply are
+  now recorded together, and nothing is written once a failure was served. The
+  job's deadline adds up the passes it runs (up to 6060 s when the frames must
+  be decoded to be counted).
+- `cutbridge_direction action=verify` adds `coherence`: token names a recipe
+  uses that no intention declares, whether each applied bake or VEGAS change is
+  confirmed by its receipt or job reply, whether two compared sketches share
+  their region and picture shape, and the directions and sketches recorded
+  against the brief's budget. It reports and refuses nothing.
+- Fixed: an effects bake reused from an earlier receipt lacked the HDR, alpha
+  and pixel-format warnings its source now gets; the reply adds them without
+  rewriting the receipt or the clip.
+- Fixed: a music under 10 s made the whole profile fail; it now leaves the rest
+  of the profile and says why in `measures.cut_to_beat.absent`, and a music
+  over 30 min is analysed over its first 30 min. `measures.cut_to_beat`
+  (version 2) gives `covered`, the seconds the beat grid spans. The evidence
+  score drew beats past the music and repeated the last loudness value to the
+  end; it now has one time axis (the picture's frames) and draws beats and
+  loudness only where they were measured, with a lighter band where beats were.
+- Fixed: a source with non-square pixels (160x90 shown 32:9) filled the 16:9
+  cells of `cutbridge_frame_sheet` and the evidence score's thumbnails, and
+  extracted frames, contact sheets, evidence rows and effects strips kept its
+  stored shape. They now follow the display shape, with square pixels and even
+  sizes; square-pixel sources keep the sizes they had. `cutbridge_media_info`
+  gives each video stream's `sar` and `dar`.
+- Fixed: subtitles vanished over a light picture (white text, no outline or
+  shadow, measured in VEGAS 23). Every style now draws a black outline
+  (`OutlineWidth` 8: about 3 px around Arial 16 at 1080p); a caller's own
+  `parameters` still win. Server only.
+- Fixed (connector): long subtitles on a portrait frame ran past both edges
+  (measured in VEGAS 23 at 1080x1920): a title's size follows the frame's
+  height. Subtitle sizes now count against the frame's short side, so a
+  portrait frame draws them at the pixel size of a landscape frame that wide
+  (receipt `size_drawn`; landscape unchanged), and a line wider than 90 % of
+  the frame is broken further at spaces (receipt `refitted`); a block that
+  would still run past the top or bottom edge moves just enough to stay
+  inside (receipt `moved`). **Rebuild, reinstall the connector and restart
+  VEGAS.** Checked in VEGAS on 2026-11-13.
+- Fixed (connector): the panel's chips (export mode, encoder, frame rate, log
+  filters) told screen readers their name and role but never that they were
+  selected (measured through MSAA in VEGAS). They now expose `Checked` and
+  announce a change. **Rebuild, reinstall the connector and restart VEGAS**.
+  Checked through MSAA in VEGAS on 2026-11-13; not listened to with Narrator.
+- Fixed (connector): the primary button's white text on blue was 3.65:1; it is
+  now the panel's base colour (4.67:1, 6.02:1 hovered), and the contrast test
+  covers every text drawn on a filled background.
+- `vegas_list_effects` with `event_id` or `track_index` reads one chain:
+  effects with their parameters, keyframes of animated parameters, and an
+  event's generator (a title's text and style) with the events that share it.
+  `get_project detail` marks events on generated media with `generator`.
+  Read-only. `cutbridge_direction` gains `action: schema` (a type's schema,
+  version and server fields, without opening the workspace).
+- `vegas_set_effect` with `generator: true` changes an event's title or solid
+  colour in place: `text` (keeping the font and size CutBridge wrote unless
+  given), a preset or parameters. A media shown by several events is refused
+  unless `include_shared: true`. **Connector change: rebuild, reinstall the
+  connector and restart VEGAS** for this and the chain reading above. Checked
+  in VEGAS 23 on 2026-11-12 (`docs/verification.md`); not checked there: a
+  title typed in VEGAS, a preset on a generator, keyframed title parameters and
+  a render of an edited title.
+- Effects bake receipts warn when the source is HDR (PQ or HLG: the tags are
+  copied, the pixels are 8-bit without tone mapping) or has an alpha channel;
+  `docs/effects.md` lists what a bake does not keep.
+- Documentation: `intention.fx` is stored and read by nothing yet; the
+  background profile then score path for long files; conventions for recipes
+  (`intention.fx.tokens`, `proposal.experimental.binding`) and for comparing
+  variants (`docs/art-direction.md`).
+- Effects preview in motion (Python server only, no connector change):
+  `cutbridge_fx_preview` takes `output: clip` (an H.264 clip of every frame,
+  up to 600, returned as a path), `audio` (the source's sound in the clip),
+  `beside` (another range next to the result, matched by elapsed time: the
+  source itself or a reference) and `roi` (regions whose readability is
+  measured). Every reply now has `checks` (black entering at the edges, frames
+  changed outside the effects' declared windows) and `observations` (flicker,
+  region SSIM); they report and refuse nothing. A strip asked without the new
+  arguments is the same picture as in 0.8.0 (17 reference strips compared by
+  decoded pixels). The media cache now also keeps `.mp4` clips. Checked with
+  the real FFmpeg on synthetic files and on one OBS game recording (every frame
+  of clips with `beside` matched to the source); not checked in VEGAS. The
+  built-in effects' review in motion awaits the user's verdict.
+- **Changed on purpose: pictures are no longer attached to replies by default.**
+  `cutbridge_extract_frame`, `cutbridge_contact_sheet` and
+  `cutbridge_fx_preview` still write their file and return its path, with
+  `inline_image` saying why. Start the server with `--media-transfer
+  session_model` (or `CUTBRIDGE_MEDIA_TRANSFER=session_model`) to attach them
+  as in 0.8.0. `none` is the default so that no image reaches a model without
+  the user's choice; `cutbridge_status` reports the setting. It does not cover
+  what an agent does with its own file or network tools
+  (`docs/safety-model.md`).
+- Art-direction tools (Python server only, no connector change; 60 tools), see
+  `docs/art-direction.md`:
+  - `cutbridge_profile` measures an edit in time: cuts by scene change in
+    frames at the file's nominal rate, shot durations, signed cut-to-beat
+    offsets in milliseconds and frames (beats of a music file or of the file's
+    sound), momentary loudness every 0.5 s, whole and per-sequence summaries.
+    Measurements, no verdict. `background: true` runs it as a job to poll.
+  - `cutbridge_evidence` writes files to the media cache, every frame
+    labelled with its source frame number: a low-resolution clip (sound
+    optional), rows of frames around cuts, and a score image of the profile
+    above shot thumbnails. Never returned inline.
+  - `cutbridge_memory` keeps the user's feedback in their own words, per user
+    (`CUTBRIDGE_MEMORY`): add, list, get, narrow, delete, and export of
+    effect-item cases as the effects engine's C5 review form. Not used to
+    decide yet.
+- Art-direction documents: new tool `cutbridge_direction`. In a workspace folder next to the edit it
+  validates and stores briefs, material, intentions, proposals, sketches and
+  evaluations, never overwritten (a change supersedes); seals an intention
+  with the project token and revision the agent declares (no VEGAS job); keeps
+  a SHA-256 chained journal with a head copy in the CutBridge home; `verify`
+  reports edited, missing, inserted or reordered entries and documents changed
+  outside CutBridge (tamper-evident, not tamper-proof); exports material
+  moments as the effects engine's C1 form. See `docs/art-direction.md`.
+  Simulated tests only; nothing runs in VEGAS.
+
 ## 0.8.0 (2026-11-10)
 
 The server and the connector must both be 0.8.0. The connector's code is the

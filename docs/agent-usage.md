@@ -15,7 +15,8 @@ unknown. Never guess a model from an application name or subscription.
 2. Call `cutbridge_status`. If offline, ask the user to open VEGAS and
    `Tools > Extensions > CutBridge`. Do not queue edits into an offline editor.
    If `server.restart_needed` is true, your tool list is outdated: ask the user
-   to restart the CutBridge MCP connection. Report a `version_mismatch`.
+   to restart the CutBridge MCP connection. Report a `version_mismatch` or
+   `home_mismatch`.
 3. Call `cutbridge_list_media`, then `vegas_probe_media` to obtain actual source
    durations. The listing is paged (`limit`, default 100, at most 500): follow
    `next_offset` and pass the `token` of the same reply with it, with the same
@@ -35,7 +36,11 @@ unknown. Never guess a model from an application name or subscription.
    if the brief specifies resolution or frame rate. Do not erase existing work.
 5. Call `vegas_add_clips` with absolute source paths and explicit timeline start,
    duration, and source offset for each clip. Audio-only clips use the audio
-   track index. Each tool submits a job and waits for it (20 s unless the server
+   track index. Pass `insert_video_track` (with `expected_revision`, and no per-clip
+   `video_track`) to insert a new video track at an explicit absolute index (for
+   example, between a mask track and the footage). Values are kept as given; read
+   the receipt's `warnings` for any video clip placed off the project frame grid
+   (VEGAS may skip frame 0 and show frame 1 first). Each tool submits a job and waits for it (20 s unless the server
    was started with another `--wait-default`): the reply is the job's state with
    its `job_id`. When it is still `pending` or `running`, poll
    `cutbridge_job_status` (with `wait_seconds`, up to 50) until `completed` or
@@ -85,12 +90,19 @@ unknown. Never guess a model from an application name or subscription.
    on a clip at speed 1; its sound does not follow, so mute it or cover it with
    music. Picture in picture and blend modes are `vegas_set_track_motion` on a
    whole track. A grade over several tracks goes on an adjustment track
-   (`vegas_add_adjustment_track`, then `vegas_add_effect` with its index).
+   (`vegas_add_adjustment_track`, optional `index` with `expected_revision` to place
+   it below titles, then `vegas_add_effect` with its index).
    Burned-in subtitles are `vegas_add_subtitles` (all cues in one job; see
    "Vlog montage"); `vegas_set_captions` only adds closed captions.
    Use `vegas_set_effect` to change a preset or parameters of an effect already
    placed (index and plug-in name from `get_project` `detail=true`) instead of
-   removing and re-adding it. Above 1080p, Denoise, AI Dehaze and Motion Blur
+   removing and re-adding it. Read a chain first, with its parameters and
+   keyframes and a title's text and style, with `vegas_list_effects` and
+   `event_id` (or `track_index`): it changes nothing. To fix a title's text,
+   style or a solid colour in place, pass `generator: true` and the generator's
+   name to `vegas_set_effect` (with `text`, a preset or parameters) instead of
+   deleting and re-adding the event; a title several events show is refused
+   until the user accepts `include_shared: true`. Above 1080p, Denoise, AI Dehaze and Motion Blur
    are refused unless the user accepts `allow_heavy=true`: they stalled renders.
    For slow motion, pass `include_group: true` to `vegas_set_event_speed` so the
    clip's sound follows in the same undo entry.
@@ -119,9 +131,11 @@ unknown. Never guess a model from an application name or subscription.
    is waiting in the CutBridge panel and poll slowly; it may wait up to 30
    minutes. A refused render fails with nothing written: ask the user what to
    change, never resubmit it unchanged.
-   Before every render, run `vegas_preflight` and fix its problems (black gaps,
-   offline media, events past their source); read its warnings (blended frames,
-   transitions over black, pan/crop boxes sized for another source).
+   Before every render, run `vegas_preflight` (passing `renderer` and `template` so
+   it checks template size against Track Motion) and fix its problems (black gaps,
+   gaps on `Multiply` tracks, offline media, events past their source, Track Motion
+   on a mismatched template size); read its warnings (unreadable velocity ramps,
+   blended frames, transitions over black, pan/crop boxes sized for another source).
 9. Run `cutbridge_check_render` on the output: black intervals, loudness and
    true peak, decoded duration, decode errors, size and frame rate. Pass `expect`
    with the plan's values: `lufs_min`/`lufs_max` around the target, `true_peak_max`,
@@ -220,14 +234,20 @@ taste is the user's: ask before planning, unless the brief already says it.
 
 Subtitle details: styles set the font, the size (Titles & Text points: 24 is
 about 9% of the frame height) and `TextColor`; `position` sets `Location`.
-`max_line_chars` (default 42) wraps long cues; `words_per_cue` splits each cue
+`max_line_chars` (default 42) wraps long cues, and the connector breaks a line
+further when it would not fit the frame's width (portrait frames draw the size
+against their width: `size_drawn`, `refitted` in the receipt; a block too tall for its
+place moves inside the frame: `moved`); `words_per_cue` splits each cue
 into short groups timed by their length. Cues that overlap the next one are
 shortened (the receipt's `warnings` counts them). By default the cues go on a
-new video track at the top, so every other track index moves down by one:
+new video track at the top (or pass `insert_at` with `expected_revision` for an
+explicit absolute index), so track indices below it move down by one:
 read `vegas_get_project` again before targeting tracks by index. Ctrl+Z in
-VEGAS, or `vegas_undo_last`, removes the whole batch. Add an outline or a
-shadow through `parameters`, with the names read from the receipt's
-`parameters` (the Titles & Text names were not recorded yet).
+VEGAS, or `vegas_undo_last`, removes the whole batch. Every style draws a
+black outline (`OutlineWidth` 8, `OutlineColor` black: about 3 px around Arial
+16 at 1080p, 5 px around the bold style), so text stays readable over light
+pictures; pass your own `OutlineWidth` (0 for none), `OutlineColor` or
+`ShadowEnable` in `parameters`, which are applied after the style's.
 
 What stays human: choosing the best take, the humour and the story. Propose a
 cut list and let the user correct it before building the timeline.
@@ -256,23 +276,52 @@ include; CutBridge does not automatically verify or purchase licenses.
 The download tool also retains a SHA-256 hash and metadata beside the asset.
 Preserve those files and credits alongside the saved project.
 
+## Art direction
+
+To direct an edit rather than only assemble it, follow
+[art-direction.md](art-direction.md): `cutbridge_direction` keeps the brief,
+material, intention, proposals, sketches and evaluations of one edit and seals
+the intention before construction; `cutbridge_profile` measures the result in
+time; `cutbridge_evidence` writes labelled frames to look at; `cutbridge_memory`
+keeps the user's feedback in their words. They send no VEGAS job.
+
+For a long file, measure once in the background and draw from that: call
+`cutbridge_profile` with `background: true`, poll `cutbridge_job_status`
+slowly until it is completed, then call `cutbridge_evidence kind=score` with the
+same `threshold` and `music`. The score reuses the cached profile (same cache
+key) instead of decoding the file again; another `threshold` or `music`
+measures again, in the foreground.
+
+`cutbridge_status` `media_transfer` is the user's choice of what may reach a
+model. Under `none` (the default), pictures stay files: do not open or send them
+without the user's consent, and journal any transfer you make.
+
 ## What the agent can and cannot observe
 
 CutBridge lists files and probes media metadata. It also measures media with
 FFmpeg, as plain tools that do not use the VEGAS queue:
 
 - `cutbridge_media_info`: ffprobe metadata (duration, streams, real frame rate,
-  `variable_rate`). Use it instead of trusting a filename.
+  `variable_rate`, stream `tags` such as `title`/`name`/`handler_name`/`language`,
+  and active `disposition` flags). Use it instead of trusting a filename.
 - `cutbridge_extract_frame {path,time,width?,format?}`: one still. Returns its
-  path, the observed frame time and, when the image is 1 MiB or smaller, an
-  image block. Frames are temporary cache files: copy one before using it as a
+  path, the observed frame time and, when the image is 1 MiB or smaller and the
+  user's `media_transfer` setting is not `none`, an image block (the same holds
+  for `cutbridge_contact_sheet` and `cutbridge_fx_preview`). Frames are temporary cache files: copy one before using it as a
   clip. The tool itself looks at nothing.
-- `cutbridge_contact_sheet {path,start?,end?,count?,columns?,tile_width?}`: up
-  to 36 evenly spaced frames in one JPEG with burned timecodes, plus the
-  observed `times` in reading order. Each tile is one seek, so long files are
-  fast. Unused cells are grey; across a gap in the file tile times repeat and
-  `repeated_tiles` says so. Start with a coarse sheet of the whole file, then a
-  finer one on the range that matters.
+- `cutbridge_contact_sheet {path,start?,end?,count?,fps?,columns?,tile_width?,output?}`: up
+  to 36 frames in one JPEG with burned timecodes, plus the observed `times` in
+  reading order. Without `fps`, `count` frames are spread evenly over `[start, end)`
+  (one seek per tile, fast on long files; across a gap tile times repeat and
+  `repeated_tiles` says so). With `fps` (1 to 30, not with `count`, at most the
+  file's own frame rate), consecutive frames are sampled from `start` at that
+  rate (up to `36 / fps` s per sheet) with `next_start` for the next sheet (or
+  `null` at the end), per-tile audio `levels_db` (dBFS RMS for `[time, time + 1/fps)`
+  on stream 0, or omitted with a `notes` line when there is no audio stream),
+  and `fps` in the cache key; ranges with no video frame are refused. Unused
+  cells are grey. Pass `output` (a new `.jpg`/`.jpeg` path whose parent exists)
+  to save a copy outside the pruned cache. Start with a coarse sheet of the
+  whole file, then a finer one on the range that matters.
 - `cutbridge_audio_levels {path,start?,end?,window?,audio_stream?,series?}`: the
   eight loudest windows, `rms_db_min`/`rms_db_max` and `silent_windows` (the
   window is chosen automatically and returned); `series: true` adds every window
@@ -306,7 +355,7 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   written. A background job: poll `cutbridge_job_status` slowly (`progress` while it
   runs; about a second per source second at 2x, 3.4 s at 4x on an RTX 5070 Ti).
   Leave `factor` out to use the user's FRAME RATE choice from the panel
-  (`cutbridge_status interpolation`: `off`, 2, 3, 4 or 6; Off refuses). Run it on a
+  (`cutbridge_status interpolation`: `off`, 2, 3, 4 or 6; Off or an offline/stale panel refuses). Run it on a
   finished and checked render, after `cutbridge_master_audio`, never on the project.
   It needs RIFE (see Setup below) and refuses before any work when it is missing,
   when disk space is short or when the frame rate is variable. The report names the
@@ -318,20 +367,29 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   120 fps is the safest high rate) or `hevc`. The report warns when the result
   is HEVC above 60 fps or H.264 above 120 fps. Platform behaviour above 60 fps
   is not verified.
-- `cutbridge_fx_preview {source,start,chain[≤8]{effect,level?,anchor_frame?,params?},frames?=15,step?,columns?,tile_width?}`:
+- `cutbridge_fx_preview {source,start,chain[≤8]{effect,level?,anchor_frame?,params?},frames?=15,step?,columns?,tile_width?,output?,beside?{path,start},audio?,roi?[≤4]}`:
   one strip of frames with in-house effects applied (GLSL shaders that FFmpeg runs
   on the graphics card), to judge an effect before anything touches the timeline.
+  `output: clip` writes an H.264 clip of every frame instead (up to 600 frames,
+  960 pixels wide at most, returned as a path), so the user can judge it in
+  motion; `audio: true` adds the source's sound to the clip. `beside` puts
+  another range next to the result: the source's own path and `start` for the
+  untouched picture, or a reference the user allowed, matched by elapsed time.
   Without arguments it lists the effects with their parameters and levels. The
   source is only read; a shader that does not compile fails with its line. To
   write an effect, and for what the strip proves, read `docs/effects.md`. The
   reply's `exposure` compares each frame with the same frame without the effect
   and names the frame where it adds the most near-white pixels; a `warnings`
   entry means it washes the picture out (impact_bloom `medium` on a bright snowy
-  sky: 56 % near-white against 0.7 %; `light` with threshold 0.85: 4.6 %). Show
-  the strip to the user: they accept an effect, not the tool. Built in:
+  sky: 56 % near-white against 0.7 %; `light` with threshold 0.85: 4.6 %).
+  `checks.edges` reports black entering at an edge and `checks.outside_window`
+  frames changed outside the effects' declared windows; `observations` gives
+  flicker and, for each `roi` region (a crosshair, a kill feed), its SSIM
+  against the source. They are measurements, not approval. Show the strip or
+  the clip to the user: they accept an effect, not the tool. Built in:
   `chroma_zoom`, `transform_blur` (punch, shake, whips, with motion blur and
-  mirrored edges) and `impact_bloom`, accepted from still strips, not yet seen
-  in motion or in VEGAS. Use a
+  mirrored edges) and `impact_bloom`, accepted from still strips; their review
+  in motion awaits the user's verdict. Use a
   baked effect when the picture must move, split its colours or change speed;
   keep VEGAS's own effects for what they do live (a flicker, a plain flash, a
   focus pull, a grade).
@@ -343,16 +401,21 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   `duration`, `source.start` and `cache_hit`; it usually arrives in the call,
   otherwise poll `cutbridge_job_status`. The same request reuses its clip. A
   failure keeps the clips already written (`result.bakes`) and is not retried.
-  Use a folder next to the montage for `output_dir`, never the media cache. The
-  source is never written. Place a baked clip (checked in VEGAS 2026-11-10) with
+  Use a folder next to the montage for `output_dir`, never the media cache or a
+  folder inside it. The source is never written. Place a baked clip (checked in
+  VEGAS 2026-11-10) with
   `vegas_add_clips` on the video track above the source
-  event, at the same timeline start and `duration`, with `include_audio: false`,
+  event (or use `insert_video_track` with `expected_revision` to insert a dedicated
+  track at an exact index between a mask and the footage), at a frame-aligned timeline
+  start and `duration`, with `include_audio: false`,
   leaving the source event and its sound in place.
-- `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?}`:
+- `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?,output?}`:
   one JPEG of chosen frames, from one or several files, each in a 16:9 cell
   (grey bars keep its shape) with its label (default: number, file, time). Use it
   for an audit board: the planned moment of each shot next to the render's, or a
   kill banner crop across clips. Labels are drawn as written, nothing interpreted.
+  Pass `output` (a new `.jpg`/`.jpeg` path whose parent exists) to save a copy
+  outside the pruned cache.
 - `cutbridge_detect {path,kind: scenes|silence,start?,end?,threshold?,min_duration?}`:
   `scenes` lists scene changes (FFmpeg `scdet`; `threshold` 0-100, default 10;
   fast motion and flashes score too) and `short_shots`, shots of one or two
@@ -367,12 +430,13 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   `double` close to `chosen` suggests the double tempo. `snap` puts times on the
   nearest beat (`offset` = time - beat). Needs at least 10 s.
 - `cutbridge_compare {path,time,reference,reference_time,search?=0.5}`: which
-  frame of `path` within `search` s of `time` matches the frame of `reference`
-  at `reference_time` (SSIM at 480x270 in luma, every frame): `best_time`,
-  `offset` (best_time - time), `best_ssim` and `margin` over the best frame two
-  or more frames away. `weak` is true under 0.03: static or repetitive shots do
-  not prove a match. Use it to check that a render shows the planned source
-  moment, or to measure a slow-motion offset.
+  frame of `path` within `search` s of `time` matches the decoded frame of
+  `reference` closest to `reference_time` (SSIM at 480x270 in luma, every
+  frame): `best_time`, `reference_observed_time`, `offset` (best_time - time),
+  `best_ssim` and `margin` over the best frame two or more frames away. `weak`
+  is true under 0.03: static or repetitive shots do not prove a match. Use it to
+  check that a render shows the planned source moment, or to measure a
+  slow-motion offset.
 - `cutbridge_transcribe {path,model,language?=auto,start?,end?,max_len?=42,use_gpu?=true}`:
   speech to cues `{start, end, text}` in file seconds, with FFmpeg's `whisper`
   filter (whisper.cpp) and a ggml model file (`ggml-base.bin`, `ggml-small.bin`...)
@@ -385,7 +449,8 @@ set), by file path, size, modification time and parameters (`cached: true` on
 a hit; 512 MiB cap, least recently used removed first; only CutBridge's own
 files are deleted). Calls run synchronously and block this MCP session until
 FFmpeg returns: normally a second or a few, but `cutbridge_check_render` decodes
-the whole file and can take minutes. FFmpeg and FFprobe must be on PATH.
+the whole file and can take minutes (pass `background: true` for long renders
+and poll `cutbridge_job_status`). FFmpeg and FFprobe must be on PATH.
 
 These are samples and measurements, not understanding. CutBridge does not
 recognize highlights or emotions, or listen to music; its transcripts are
@@ -397,6 +462,25 @@ recording that filter labelled frames about one second off.
 Transcription needs a whisper.cpp model file that the user downloads and
 chooses (CutBridge downloads none; ggml `base` is about 140 MB, `small` about
 470 MB). Without one, use a transcript or an `.srt` the user supplies.
+
+### Watching a passage
+
+To follow a short movement, cut, or transition closely with its sound lined up:
+
+1. Call `cutbridge_contact_sheet` on `[start, end)` with `fps` (for example `12`
+   for 3 s per 36-tile sheet, or `6` for 6 s; omit `count`, keep `fps` at or
+   below the file's frame rate).
+2. While `next_start` is not `null`, call `cutbridge_contact_sheet` again with
+   `start` set to `next_start` and the same `end` and `fps` to continue with no
+   repeated or skipped frame.
+3. Read `levels_db` alongside `times` and the tiles to locate audio hits or
+   dropouts on the exact tile without a second tool call (when the file has no
+   audio stream, `levels_db` is omitted and `notes` says so).
+4. Pair with `cutbridge_transcribe` for spoken words and `cutbridge_detect`
+   (`kind: scenes` for exact cut times and flash frames, `kind: silence` for
+   pauses).
+
+Limit: these sheets are samples at a chosen rate, not a viewing.
 
 This version supports clips, audio, timing, fades, video settings, project save,
 and render, plus:

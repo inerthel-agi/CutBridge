@@ -33,9 +33,10 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   from the path the user configured (`CUTBRIDGE_RIFE`, `PATH`, `work/tools/rife`),
   never downloads or installs anything, and uses no network. The FRAME RATE
   choice is set in the panel only; an agent can still pass `factor` itself.
-- **Effects are shader files.** `cutbridge_fx_preview` reads a source and the
-  effect folders (`work/effects` or `CUTBRIDGE_EFFECTS`, then the built-in ones)
-  and writes a strip of frames to the media cache, nothing else.
+- **Effects are shader files.** `cutbridge_fx_preview` reads a source, the
+  `beside` file when one is given, and the effect folders (`work/effects` or
+  `CUTBRIDGE_EFFECTS`, then the built-in ones) and writes a strip of frames, or
+  a short preview clip, to the media cache, nothing else.
   `cutbridge_fx_bake` writes new clips and their receipts into the `output_dir`
   it is given (inside `CUTBRIDGE_OUTPUT_ROOT` when that is set): never the
   source, never over an existing file, and it has no `overwrite`. Baked clips
@@ -43,6 +44,27 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   on the graphics card inside FFmpeg; it cannot read or write files. An agent
   with file access can write an effect folder; parameter values are checked and
   written into the shader by CutBridge, never as caller text.
+- **Media sent to models: `none` by default.** `--media-transfer` or
+  `CUTBRIDGE_MEDIA_TRANSFER` (`none`, `session_model`, `external_allowed`),
+  set when the server starts, decides whether `cutbridge_extract_frame`,
+  `cutbridge_contact_sheet` and `cutbridge_fx_preview` attach their picture to
+  the reply, which sends it to the agent's model (a provider transfer when the
+  model is hosted). Under `none` they return the file's path only. This changes
+  0.8.0's behaviour on purpose; set `session_model` to restore it. No tool can
+  change the setting. It does not cover the agent's own tools: an agent that
+  opens a returned file, or uploads media, with its own file or network tools
+  sends it anyway. Approve those calls in your client.
+- **Art-direction workspaces.** `cutbridge_direction` writes only inside the
+  workspace folder it is given (inside `CUTBRIDGE_OUTPUT_ROOT` when set; never
+  the media cache or the CutBridge folder) and a head copy of each journal in
+  the CutBridge home. Documents are never overwritten. The journal is
+  tamper-evident against casual edits, not tamper-proof: anyone with your file
+  rights, an agent with shell access included, can rewrite it and its head copy
+  together. `cutbridge_evidence` and `cutbridge_profile` write to the media
+  cache only (a profile is also stored in a workspace when one is given).
+- **Your memory.** `cutbridge_memory` keeps your feedback in
+  `CUTBRIDGE_MEMORY`, else `memory` beside the mailbox folder. Its `delete`
+  removes a case file: approve it by hand. Cases are not journaled.
 - **Network paths are refused** by default (`UNC`, `\?\`, `\.\`), because
   opening them can send your Windows credentials to a remote host. List trusted
   file servers in `CUTBRIDGE_UNC_HOSTS` if your media lives on a NAS.

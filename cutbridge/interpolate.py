@@ -106,7 +106,7 @@ def deadline(duration, factor):
 
 def check(path, cache, output, factor, home=None):
     """Everything that can be refused before any work: returns the facts the job needs."""
-    from .media import _need_video, info
+    from .media import _need_video, info, video_frames
     if factor not in FACTORS:
         raise ToolError(f"factor must be one of {', '.join(str(f) for f in FACTORS)}")
     if output.suffix.lower() not in CONTAINER_SUFFIXES:
@@ -119,7 +119,7 @@ def check(path, cache, output, factor, home=None):
     if not fps or not video.get("width") or not video.get("height"):
         raise ToolError("The video's frame rate or size could not be read")
     rate = Fraction(fps).limit_denominator(1001)
-    frames = video.get("frames") or round(meta["duration"] * float(rate))
+    frames = video_frames(path, cache, video)[0]
     if frames < 2:
         raise ToolError("The video has fewer than two frames")
     program, model = find_rife(home)
@@ -140,8 +140,10 @@ def interpolate(path, cache, output, factor, overwrite=False, progress=None, hom
     """
     from .bridge import publish_new
     from .media import detect
+    from .profiles import leads, seek
     facts = check(path, cache, output, factor, home)
-    video, rate, frames, program, model = facts["video"], facts["rate"], facts["frames"], facts["program"], facts["model"]
+    rate, frames, program, model = facts["rate"], facts["frames"], facts["program"], facts["model"]
+    lead = leads(facts["meta"])[0]   # seconds from the file's start, where scdet and an input -ss count from, to the first frame
     started = time.monotonic()
     notify = progress or (lambda stage, fraction: None)
     work = output.with_name(f".{output.stem}.{uuid.uuid4().hex}.cutbridge-interpolation")
@@ -152,7 +154,7 @@ def interpolate(path, cache, output, factor, overwrite=False, progress=None, hom
     try:
         clock = time.monotonic()
         scenes = detect(path, cache, "scenes", threshold=SCENE_THRESHOLD)
-        cuts = sorted({round(change["time"] * float(rate)) for change in scenes["changes"]} - {0})
+        cuts = sorted({round((Fraction(str(change["time"])) - lead) * rate) for change in scenes["changes"]} - {0})
         cuts = [cut for cut in cuts if 0 < cut < frames]
         if scenes["truncated"]:
             warnings.append("More cuts than the detector reports; the ones beyond its limit may show blended frames.")
@@ -170,8 +172,7 @@ def interpolate(path, cache, output, factor, overwrite=False, progress=None, hom
             taken = length + (1 if z < frames and z not in cuts else 0)
             notify("extract", index / (len(bounds) - 1))
             clock = time.monotonic()
-            seek = [] if a == 0 else ["-ss", f"{(a - 0.5) / float(rate) + (video.get('start_time') or 0):.6f}"]
-            _ffmpeg([*seek, "-i", str(path), "-map", "0:v:0", "-frames:v", str(taken), "-vsync", "0", "-compression_level", "1",
+            _ffmpeg([*seek(a, rate, lead), "-i", str(path), "-map", "0:v:0", "-frames:v", str(taken), "-vsync", "0", "-compression_level", "1",
                      str(folder / "in" / "%08d.png")], 3600)
             got = len(list((folder / "in").glob("*.png")))
             if got != taken:
@@ -213,7 +214,8 @@ def interpolate(path, cache, output, factor, overwrite=False, progress=None, hom
         (work / "list.txt").write_text("".join("file '%s'\n" % chunk.name for chunk in chunks), encoding="utf-8")
         joined = work / "video.mp4"
         _ffmpeg(["-f", "concat", "-safe", "0", "-i", str(work / "list.txt"), "-c", "copy", str(joined)], 1800)
-        mux = ["-i", str(joined), "-i", str(path), "-map", "0:v", "-map", "1:a?", "-c", "copy"]
+        # The joined picture starts at 0; it keeps the source's lead over the sound, which is copied with its own timestamps.
+        mux = [*(["-itsoffset", f"{float(lead):.6f}"] if lead else []), "-i", str(joined), "-i", str(path), "-map", "0:v", "-map", "1:a?", "-c", "copy"]
         if output.suffix.lower() in (".mp4", ".m4v", ".mov"):
             mux += ["-movflags", "+faststart"]
         _ffmpeg([*mux, str(staged)], 1800)

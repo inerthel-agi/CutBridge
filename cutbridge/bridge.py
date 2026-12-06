@@ -20,7 +20,7 @@ else:
     import fcntl
 
 from . import __version__
-from .schemas import MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, validate_tool
+from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
 EXPECTED_CONNECTOR = "0.8.0"
@@ -190,6 +190,19 @@ def publish_new(temporary, destination):
         pass
 
 
+MEDIA_TRANSFER = ("none", "session_model", "external_allowed")
+
+
+def media_transfer():
+    """(setting, note): what CutBridge may send to a model, the user's choice at server start (--media-transfer or
+    CUTBRIDGE_MEDIA_TRANSFER), none by default. Read from this process's environment only: no tool changes it. An unknown
+    value counts as none. It governs what CutBridge returns inline, never what an agent does with its own tools."""
+    value = os.environ.get("CUTBRIDGE_MEDIA_TRANSFER", "").strip().lower() or "none"
+    if value in MEDIA_TRANSFER:
+        return value, None
+    return "none", f"CUTBRIDGE_MEDIA_TRANSFER {value!r} is not one of {', '.join(MEDIA_TRANSFER)}; none applies."
+
+
 def default_home():
     override = os.environ.get("CUTBRIDGE_HOME")
     if override:
@@ -277,6 +290,7 @@ class Bridge:
         self._interpolations = {}
         self._bakes = {}
         self._checks = {}
+        self._profiles = {}
         self._progress = {}      # job id -> latest {stage, fraction} of a running interpolation or bake (in this process only)
 
     def _ensure_dirs(self):
@@ -359,18 +373,22 @@ class Bridge:
         A stale heartbeat alone never proves failure: a synchronous render or a
         modal VEGAS dialog can stop UI timers while the job is still running.
         """
+        transfer, note = media_transfer()
         result = {"home": str(self.home), "online": False, "busy": False, "state": "disconnected",
-                  "heartbeat_age_seconds": None, "connector": None, "server": self._server_info()}
-        mismatch = self._home_mismatch()
-        if mismatch:
-            result["home_mismatch"] = mismatch
+                  "heartbeat_age_seconds": None, "connector": None, "server": self._server_info(), "media_transfer": transfer}
+        if note:
+            result["media_transfer_note"] = note
         active = self._active_vegas_job(details=True)
         if active:
             result["active_job"] = active
+        heartbeat = None
         try:
             heartbeat = read_json(self.home / "heartbeat.json")
             age = (utc_now() - parse_time(heartbeat["updated_utc"])).total_seconds()
         except FileNotFoundError:
+            mismatch = self._home_mismatch()
+            if mismatch:
+                result["home_mismatch"] = mismatch
             result["detail"] = DISCONNECTED_DETAIL
             if not self.home.is_dir() or not (self.home / "connector.lock").exists():
                 result["detail"] += " This directory has never been used by a connector."
@@ -379,34 +397,47 @@ class Bridge:
                 result["detail"] = "The connector stopped while a job was queued or running. It is reported failed, never replayed, only if it was already claimed (in processing) when the extension restarts; a request still queued is refused as stale."
             return result
         except (OSError, ValueError, TypeError, KeyError, ToolError) as error:
+            mismatch = self._home_mismatch(heartbeat)
+            if mismatch:
+                result["home_mismatch"] = mismatch
             result["state"] = "uncertain"
             result["detail"] = (f"Heartbeat is unreadable or invalid ({type(error).__name__} reading heartbeat.json). "
                                 "Do not resubmit; check VEGAS and the connector.")
             return result
         result["heartbeat_age_seconds"] = round(age, 3)
-        result["connector"] = heartbeat
-        if isinstance(heartbeat, dict) and heartbeat.get("version") != EXPECTED_CONNECTOR:
-            result["version_mismatch"] = self._version_note(heartbeat.get("version"))
-        result["busy"] = heartbeat.get("busy") is True
         result["online"] = heartbeat.get("connector") == "VEGAS" and -2 <= age <= 10
-        for key in ("project_token", "render_percent", "interrupted_jobs", "export_mode", "encoder_preference", "interpolation", "close_media_on_focus_loss"):
-            if heartbeat.get(key) is not None:
-                result[key] = heartbeat[key]
-        waiting = heartbeat.get("state") == "awaiting_approval"
-        if heartbeat.get("close_media_on_focus_loss") is True:
-            result["media_warning"] = ("VEGAS closes media files when it is not the active application, so edits can fail with "
-                                       "\"VEGAS cannot read media\". Ask the user to turn on Keep media open in the CutBridge panel (it stays on across restarts).")
-        rendering = heartbeat.get("state") == "rendering" or (active or {}).get("action") == "render"
-        if result["online"] and waiting:
-            result["state"] = "awaiting_approval"
-            result["approval"] = heartbeat.get("approval")
-            result["detail"] = ("A render waits for the user to press Export or Refuse in the CutBridge panel (Auto export is off). "
-                                "Nothing is rendered yet; tell the user and keep polling the job slowly.")
-            return result
+        mismatch = self._home_mismatch(heartbeat, online=result["online"])
+        if mismatch:
+            result["home_mismatch"] = mismatch
+        rendering = (heartbeat.get("connector") == "VEGAS" and heartbeat.get("state") == "rendering") or (active or {}).get("action") == "render"
         if result["online"]:
+            result["connector"] = heartbeat
+            if heartbeat.get("version") != EXPECTED_CONNECTOR:
+                result["version_mismatch"] = self._version_note(heartbeat.get("version"))
+            result["busy"] = heartbeat.get("busy") is True
+            for key in ("project_token", "render_percent", "interrupted_jobs", "export_mode", "encoder_preference", "interpolation", "close_media_on_focus_loss", "external_title"):
+                if heartbeat.get(key) is not None:
+                    result[key] = heartbeat[key]
+            dialogs = self._normalize_dialogs(heartbeat.get("modal_dialogs"))
+            if dialogs:
+                result["modal_dialogs"] = dialogs
+            if heartbeat.get("close_media_on_focus_loss") is True:
+                result["media_warning"] = ("VEGAS closes media files when it is not the active application, so edits can fail with "
+                                           "\"VEGAS cannot read media\". Ask the user to turn on Keep media open in the CutBridge panel (it stays on across restarts).")
+            if heartbeat.get("state") == "awaiting_approval":
+                result["state"] = "awaiting_approval"
+                result["approval"] = heartbeat.get("approval")
+                result["detail"] = ("A render waits for the user to press Export or Refuse in the CutBridge panel (Auto export is off). "
+                                    "Nothing is rendered yet; tell the user and keep polling the job slowly.")
+                return result
             result["state"] = "rendering" if rendering else "busy" if result["busy"] or active else "ready"
             if not active and heartbeat.get("action") in ("vegas_ui", "vegas_operation"):
-                result["detail"] = "VEGAS is busy with its own render or operation; queued requests wait."
+                ext_title = heartbeat.get("external_title")
+                suffix = f" Main window: {ext_title.strip()}." if isinstance(ext_title, str) and ext_title.strip() else ""
+                result["detail"] = f"VEGAS is busy with its own render or operation; queued requests wait.{suffix}"
+            if dialogs:
+                dialog_note = f"VEGAS has an open dialog: {', '.join(dialogs)}."
+                result["detail"] = f"{result['detail']} {dialog_note}" if "detail" in result else dialog_note
             return result
         holds = self._connector_holds_lock()
         if holds is False:
@@ -418,26 +449,121 @@ class Bridge:
             result["detail"] = self._unknown_lock_detail()
         elif rendering:
             result["state"] = "rendering"
-            result["detail"] = "Heartbeat is stale during a render. This is not evidence of failure; poll the render job."
+            dialogs = self._process_modal_dialogs(heartbeat.get("process_id"))
+            if dialogs:
+                result["modal_dialogs"] = dialogs
+                result["detail"] = f"Heartbeat is stale during a render; open dialog(s): {', '.join(dialogs)}. Check VEGAS; poll the render job."
+            else:
+                result["detail"] = "Heartbeat is stale during a render. This is not evidence of failure; poll the render job."
         else:
             result["state"] = "uncertain"
-            result["detail"] = "VEGAS holds the connector but stopped refreshing it (modal dialog, long operation or freeze). Do not resubmit; poll the job or check VEGAS."
+            dialogs = self._process_modal_dialogs(heartbeat.get("process_id"))
+            if dialogs:
+                result["modal_dialogs"] = dialogs
+                result["detail"] = f"VEGAS holds the connector and stopped refreshing it; open dialog(s): {', '.join(dialogs)}. Close the dialog in VEGAS; do not resubmit, poll the job or check VEGAS."
+            else:
+                result["detail"] = "VEGAS holds the connector but stopped refreshing it (modal dialog, long operation or freeze). Do not resubmit; poll the job or check VEGAS."
         return result
 
-    def _home_mismatch(self):
-        """The extension reads its mailbox from CutBridge.home; report when it differs from ours.
+    @staticmethod
+    def _normalize_dialogs(raw):
+        if not isinstance(raw, list):
+            return []
+        return [item.strip() for item in raw if isinstance(item, str) and item.strip()][:8]
 
-        Skipped when CUTBRIDGE_HOME is set (both processes honour it, and the sidecar is then unused).
-        """
-        if os.environ.get("CUTBRIDGE_HOME"):
-            return None
+    @staticmethod
+    def _process_modal_dialogs(pid):
+        """Return titles of visible Win32 #32770 dialogs owned by pid without sending cross-thread messages."""
+        if os.name != "nt" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return []
         try:
-            text = sidecar_path().read_text("utf-8").strip()
-        except (OSError, UnicodeError):
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.GetClassNameW.restype = ctypes.c_int
+            user32.InternalGetWindowText.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            user32.InternalGetWindowText.restype = ctypes.c_int
+            found = []
+
+            def callback(hwnd, _lparam):
+                if len(found) >= 8:
+                    return False
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                owner = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                if owner.value != pid:
+                    return True
+                cls_buf = ctypes.create_unicode_buffer(32)
+                if not user32.GetClassNameW(hwnd, cls_buf, 32) or cls_buf.value != "#32770":
+                    return True
+                title_buf = ctypes.create_unicode_buffer(128)
+                length = user32.InternalGetWindowText(hwnd, title_buf, 128)
+                title = title_buf.value[:length].strip() if length > 0 else ""
+                found.append(title or "(untitled dialog)")
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(callback), 0)
+            return found
+        except Exception:
+            return []
+
+    @staticmethod
+    def _same_path(first, second):
+        return os.path.normcase(os.path.normpath(first)) == os.path.normcase(os.path.normpath(second))
+
+    def _home_mismatch(self, heartbeat=None, *, online=False):
+        """Report when CutBridge.home or heartbeat.json disagrees with this server's mailbox.
+
+        CutBridge.home is skipped when CUTBRIDGE_HOME is set (both processes honour it, and the sidecar is then unused);
+        an unreadable sidecar is reported rather than silenced. heartbeat["home"] is always checked when present.
+        """
+        server_home = str(self.home)
+        extension_home = None
+        sidecar_error = None
+        if not os.environ.get("CUTBRIDGE_HOME"):
+            try:
+                text = sidecar_path().read_text("utf-8").strip()
+            except FileNotFoundError:
+                pass
+            except (OSError, UnicodeError) as error:
+                sidecar_error = f"{type(error).__name__}: {error}"
+            else:
+                if not text or not self._same_path(text, server_home):
+                    extension_home = text
+        heartbeat_home = None
+        if isinstance(heartbeat, dict):
+            raw_home = heartbeat.get("home")
+            if isinstance(raw_home, str) and raw_home.strip():
+                candidate = raw_home.strip()
+                if not self._same_path(candidate, server_home):
+                    heartbeat_home = candidate
+        if extension_home is None and sidecar_error is None and heartbeat_home is None:
             return None
-        same = os.path.normcase(os.path.normpath(text)) == os.path.normcase(os.path.normpath(str(self.home)))
-        return None if same else {"server_home": str(self.home), "extension_home": text,
-                                  "detail": "The VEGAS extension watches a different folder. Run scripts/Install-Vegas.ps1 from this CutBridge folder and restart the extension."}
+        mismatch = {"server_home": server_home}
+        parts = []
+        if heartbeat_home is not None:
+            mismatch["heartbeat_home"] = heartbeat_home
+            parts.append(f"The running VEGAS connector reports a different mailbox ({heartbeat_home}) than this server ({server_home})."
+                         if online else
+                         f"The stale heartbeat.json in this folder was written for another mailbox ({heartbeat_home}); "
+                         "this folder appears to have been moved or copied.")
+        if extension_home is not None:
+            mismatch["extension_home"] = extension_home
+            parts.append("The VEGAS extension watches a different folder. Run scripts/Install-Vegas.ps1 from this CutBridge folder and restart the extension.")
+        if sidecar_error is not None:
+            mismatch["sidecar_error"] = sidecar_error
+            parts.append(f"CutBridge.home could not be read ({sidecar_error}). Run scripts/Install-Vegas.ps1 from this CutBridge folder or check the file's permissions and encoding.")
+        mismatch["detail"] = " ".join(parts)
+        return mismatch
 
     @staticmethod
     def _server_info():
@@ -499,7 +625,7 @@ class Bridge:
         deadline = time.monotonic() + busy_wait
         while time.monotonic() < deadline:
             status = self.status()
-            if not status["busy"] or "active_job" in status:   # a CutBridge job is never waited for here
+            if not status["online"] or not status["busy"] or "active_job" in status:   # a CutBridge job is never waited for here
                 break
             time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
         with self._submit_lock, queue_lock(self.home):
@@ -518,8 +644,12 @@ class Bridge:
                 raise ToolError(f"This VEGAS connector build does not have {action}. Close VEGAS, run {install_command()}, "
                                 "and restart the extension. Nothing was queued.")
             if status["busy"]:
-                if (status.get("connector") or {}).get("action") in ("vegas_ui", "vegas_operation"):
-                    raise ToolError("VEGAS is busy with its own render or operation (not a CutBridge job). Wait for it to finish, then submit again. Nothing was queued.")
+                connector = status.get("connector") or {}
+                if connector.get("action") in ("vegas_ui", "vegas_operation"):
+                    ext_title = connector.get("external_title")
+                    extra = (f" ({ext_title.strip()})" if isinstance(ext_title, str) and ext_title.strip()
+                             else " (for example, rendering, opening a project, or building audio peaks)")
+                    raise ToolError(f"VEGAS is busy with its own render or operation{extra} (not a CutBridge job). Wait for it to finish, then submit again. Nothing was queued.")
                 raise ToolError("VEGAS connector is busy. Poll the current job before submitting another.")
             active = self._active_vegas_job()
             if active:
@@ -652,7 +782,8 @@ class Bridge:
         if not isinstance(response, dict) or response.get("id") != job_id or response.get("state") not in ("running", "completed", "failed"):
             raise ToolError("Invalid connector response")
         from .assets import download_job_state
-        thread = self._downloads.get(job_id) or self._interpolations.get(job_id) or self._bakes.get(job_id) or self._checks.get(job_id)
+        thread = (self._downloads.get(job_id) or self._interpolations.get(job_id) or self._bakes.get(job_id) or self._checks.get(job_id)
+                  or self._profiles.get(job_id))
         response = download_job_state(response, thread, self.home / "responses" / f"{job_id}.json")
         if response.get("state") == "running" and job_id in self._progress:
             response = {**response, "progress": self._progress[job_id]}
@@ -687,7 +818,10 @@ class Bridge:
 
     def interpolation_choice(self):
         """The frame-rate multiplier the user chose in the CutBridge panel: 2, 3, 4 or 6; "off"; None when the panel cannot be read."""
-        value = self.status().get("interpolation")
+        status = self.status()
+        if not status.get("online"):
+            return None
+        value = status.get("interpolation")
         return value if value in (2, 3, 4, 6, "off") else None
 
     def interpolate(self, arguments):
@@ -758,8 +892,8 @@ class Bridge:
         """Start a bake job (a thread of this process, like an interpolation): one clip per requested range, in order."""
         from . import fx
         cache, output_dir = self.media_cache(), Path(arguments["output_dir"])
-        if os.path.normcase(os.path.realpath(output_dir)) == os.path.normcase(os.path.realpath(cache)):
-            raise ToolError("arguments.output_dir is the media cache, whose files are deleted when it grows; choose a folder next to the montage")
+        if inside_dir(output_dir, cache):
+            raise ToolError("arguments.output_dir cannot be in or inside the media cache, whose files are treated as temporary cache; choose a folder next to the montage")
         plans = [fx.plan_bake(cache, self.home, item, output_dir) for item in arguments["bakes"]]   # refuse before any work
         self._ensure_dirs()
         self._graphics_card_free()
@@ -790,6 +924,42 @@ class Bridge:
         thread.start()
         return {"job_id": job_id, "state": "running", "bakes": len(plans), "frames": frames,
                 "next": "Poll cutbridge_job_status for the clips and their receipts. Do not start another graphics-card job meanwhile."}
+
+    def profile_job(self, measure, store, seconds):
+        """cutbridge_profile background: true, as a job of this process; the arguments were checked before it exists.
+
+        measure() runs first; store(measured) writes the profile document and returns the result. It runs under the reply's lock
+        and its completed reply is stored before the lock is released: a failure a poller served first refuses it, so no
+        document appears after a served failure, and none without its completed reply."""
+        self._profiles = {key: thread for key, thread in self._profiles.items() if thread.is_alive()}
+        if self._profiles:
+            raise ToolError("A profile is already being measured. Poll it before starting another.")
+        self._ensure_dirs()
+        job_id = uuid.uuid4().hex
+        response = self.home / "responses" / f"{job_id}.json"
+        started = utc_now()
+        write_json(response, {"id": job_id, "state": "running", "kind": "profile", "owner_pid": os.getpid(), "started_utc": timestamp(started),
+                              "expires_utc": timestamp(started + timedelta(seconds=seconds))}, replace=False)
+
+        def run():
+            from .assets import _store, finish_download, unsettled
+            try:
+                measured = measure()
+                with unsettled(response):
+                    reply = {"id": job_id, "state": "completed", "kind": "profile", "result": store(measured)}
+                    try:
+                        _store(response, reply)
+                    except OSError:
+                        pass   # stored by finish_download below; the LOST text says to list the workspace if that fails too
+            except Exception as error:
+                reply = {"id": job_id, "state": "failed", "kind": "profile",
+                         "error": str(error) if isinstance(error, ToolError) else f"Profile failed ({type(error).__name__})."}
+            finish_download(response, reply)
+
+        thread = threading.Thread(target=run, name=f"cutbridge-profile-{job_id}", daemon=False)
+        self._profiles[job_id] = thread
+        thread.start()
+        return {"job_id": job_id, "state": "running", "next": "Poll cutbridge_job_status (wait_seconds up to 50) for the profile."}
 
     def render_check_job(self, arguments):
         """cutbridge_check_render as a job of this process, so a long decode does not hold the MCP session."""
@@ -855,13 +1025,19 @@ class Bridge:
             return self.home.parent / "media-cache"
         return absolute_path(root, directory=True, trusted=True, label="CUTBRIDGE_OUTPUT_ROOT") / "cutbridge-media-cache"
 
-    def call(self, name, arguments, default_wait=0.0):
+    def call(self, name, arguments, default_wait=0.0, author=None):
         """Run one tool. A tool that queued a VEGAS job then waits up to default_wait seconds for its terminal reply.
 
         default_wait is 0 here (scripts and the CLI get the receipt at once, as before); the MCP server passes its
-        own. Nothing is ever resubmitted.
+        own. Nothing is ever resubmitted. author is the MCP session's declared identity, recorded by cutbridge_direction.
         """
         arguments = validate_tool(name, arguments)
+        if name in AUTHORED_TOOLS:
+            from . import direction  # documents and measurements only: no VEGAS job, no image
+            return direction.call(self, name, arguments, author)
+        if name == "cutbridge_evidence":
+            from . import evidence  # files in the media cache only, never an inline image
+            return evidence.call(self.media_cache(), arguments)
         if name == "cutbridge_job_status" and arguments.get("wait_seconds"):
             return self.wait(arguments["job_id"], arguments["wait_seconds"], 0.1)
         started = time.monotonic()

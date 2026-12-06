@@ -4,17 +4,17 @@
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| `disconnected` | The CutBridge window is not open in VEGAS. | In VEGAS: Tools > Extensions > CutBridge, or run `scripts/Start-Vegas.ps1`. If the entry is missing, run `scripts/Install-Vegas.ps1`. |
-| `uncertain` | Stale heartbeat while VEGAS still holds the lock: modal dialog, freeze or a long operation. | Look for a dialog in VEGAS (Missing Media, codec error) and close it. Do not resubmit the job. |
+| `disconnected` | The CutBridge window is not open in VEGAS. | In VEGAS: Tools > Extensions > CutBridge, or run `scripts/Start-Vegas.ps1` (exits non-zero if VEGAS does not start or publish a fresh heartbeat within `-WaitSeconds`). If the entry is missing, run `scripts/Install-Vegas.ps1`. |
+| `uncertain` | Stale heartbeat while VEGAS still holds the lock: modal dialog, freeze or a long operation. `cutbridge_status` lists visible `#32770` dialogs in `modal_dialogs` and `detail` when detectable. | Look for the named dialog in VEGAS (Missing Media, codec error, low on memory) and close it. Do not resubmit the job. |
 | `interrupted` | The connector stopped with a job queued or running. | Stop polling. Reopen the CutBridge window, read the project, compare `revision` with the failed job's `revision_before`. Nothing is replayed. |
 | `cutbridge_interpolate` says it needs RIFE | RIFE (`rife-ncnn-vulkan`) is not installed where CutBridge looks. | Unpack the Windows release of nihui/rife-ncnn-vulkan, then set `CUTBRIDGE_RIFE` to its `.exe` or unpack it under `work/tools/rife` (docs/agent-usage.md, Setup). |
 | Interpolation report warns "Encoded on the processor" | No NVENC encoder worked in FFmpeg (old driver, no NVIDIA card, or the frame rate exceeds the encoder's level). | Update the NVIDIA driver, or set `CUTBRIDGE_INTERPOLATION_ENCODER` to `h264_nvenc`; the result is valid but slower to make and heavier to play. |
 | `add_clips` says a clip "extends beyond source duration" by a fraction of a millisecond | Older connector: it refused rounding of whole-millisecond times. | Install connector 0.7.0 or later (half a millisecond is accepted), or end the clip a millisecond early. |
 | `set_audio` says `track_index must designate an audio track` | `track_index` is the absolute project index and video tracks count first (a project with 10 video tracks has its first audio track at 10). | Use an index from the message (newer connector) or from `get_project`. |
-| A render fails with "Complete with an unreadable file", or reports Complete but the file has no picture | The "Default Template" of several renderers (AVC wrote an mp4 without its `moov` atom; Sony AVC/MVC and Video for Windows wrote audio only). | Pick a template that names a size and rate; run `cutbridge_check_render`. There is no 1080x1920 60 fps template: render `Internet UHD 2160p 59.94 fps (NVENC)` (VEGAS centres a 9:16 project at 1215x2160) and crop with FFmpeg. |
+| A render fails with "Complete with an unreadable file", or reports Complete but the file has no picture | The "Default Template" of several renderers (AVC wrote an mp4 without its `moov` atom; Sony AVC/MVC and Video for Windows wrote audio only), a broken/truncated `.mp4`/`.m4v`/`.mov`/`.avi`/`.mkv`/`.webm`/`.mxf` container. | Pick a template that names a size and rate; run `cutbridge_check_render`. There is no 1080x1920 60 fps template: render `Internet UHD 2160p 59.94 fps (NVENC)` (VEGAS centres a 9:16 project at 1215x2160) and crop with FFmpeg. |
 | `version_mismatch` | The installed connector is older than the server expects. | Close VEGAS, run `scripts/Install-Vegas.ps1`, reopen VEGAS, restart the agent session. Edits are refused until then. |
 | `restart_needed` | The package changed on disk after this MCP process started. | Restart the MCP connection in your agent client. |
-| `home_mismatch` | The extension's `CutBridge.home` points to another mailbox (project moved or cloned). | Compare `python -m cutbridge --status` (`home`) with the window footer. Run `scripts/Install-Vegas.ps1` from the current folder. |
+| `home_mismatch` | `CutBridge.home` points to another mailbox or is unreadable, or a stale `heartbeat.json` in this folder came from a moved/copied home (`heartbeat_home`). While running, the CutBridge panel footer also highlights a sidecar mismatch in orange; a sidecar pointing to a leftover `work\bridge` with no sibling `cutbridge` folder is refused on start. | Compare `python -m cutbridge --status` (`home` and `home_mismatch`) with the window footer. Run `scripts/Install-Vegas.ps1` from the current folder (pass `-Force` if another clone still exists on disk). |
 | "VEGAS cannot read media" for a file that exists | VEGAS's preference "Close media files when not the active application" is on: media goes offline while another window is active. `cutbridge_status` shows `media_warning`. | Turn on **Keep media open** in the CutBridge panel: it stays on across VEGAS restarts (or untick the preference in Options > Preferences > General each time), click into VEGAS once, then retry. |
 | Render fails at once with a VEGAS dialog "The system is low on memory" | Seen with the XAVC S Long and MAGIX HEVC 1920x1080-23.976p templates, also right after a VEGAS restart: an encoder failure, not memory. | Click OK in VEGAS (the job then fails with nothing written), pick another template: `Internet HD 1080p 59.94 fps (NVENC)` and the FFmpeg recipe in agent-usage.md for 23.976. |
 | "mailbox is not configured" | `CUTBRIDGE_HOME` or `CutBridge.home` is missing. | Run `scripts/Install-Vegas.ps1`. |
@@ -36,6 +36,9 @@ placeholders. Paste that into an issue, not `--status` output or mailbox files.
   own cache files.
 - `Documents\Vegas Application Extensions`: `CutBridge.Vegas.dll`,
   `CutBridge.home` and the build digest.
+- `work/memory` (next to the mailbox folder), or `CUTBRIDGE_MEMORY` when set:
+  user feedback cases recorded by `cutbridge_memory`. Set `CUTBRIDGE_MEMORY` to
+  keep one folder across moves or clones.
 - `work/connector-backup-<UTC time>.dll`: the five latest previous connectors.
 
 `cutbridge_check_render` decodes the whole file and blocks the MCP session until
@@ -45,7 +48,12 @@ FFmpeg returns, so a long render can pass a short tool timeout in your client.
 
 1. Close VEGAS.
 2. Get the new code and run `scripts/Install-Vegas.ps1`. It prints "Already
-   installed" when nothing changed.
+   installed" only when the build-input digest, the installed DLL's SHA-256 and
+   `CutBridge.home` all match (creating `work/bridge` if missing), so a
+   corrupted or replaced DLL is reinstalled. If `CutBridge.home` points to another clone
+   that still exists on disk, it refuses unless `-Force` is passed; if the
+   previous folder no longer exists (moved or renamed), it updates
+   `CutBridge.home` with a note.
 3. Reopen VEGAS and the CutBridge window.
 4. Restart your agent sessions, then run `python -m cutbridge --status`.
 
@@ -56,6 +64,8 @@ Jobs queued before an update are not migrated.
 1. Close VEGAS.
 2. `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-Vegas.ps1 -Uninstall`
    (add `-WhatIf` to preview). It removes this clone's connector, its digest and
-   `CutBridge.home`, and refuses if `CutBridge.home` belongs to another clone.
+   `CutBridge.home`. If `CutBridge.home` points to a folder that no longer
+   exists, it removes the extension with a note; if another clone still exists
+   there, it refuses unless `-Force` is passed.
 3. Remove the client entries with the `... mcp remove cutbridge` commands above.
 4. Delete the project folder (`work/` and `bin/` included).

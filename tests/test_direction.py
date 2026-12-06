@@ -1,0 +1,751 @@
+"""Art-direction documents (step D0): simulated tests on temporary folders. No VEGAS, no personal media."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from cutbridge import direction
+from cutbridge.bridge import EXPECTED_CONNECTOR, SERVER_ROOT, Bridge, read_json, timestamp, utc_now, write_json
+from cutbridge.schemas import ToolError, validate
+
+TOKEN = "0123456789abcdef0123456789abcdef"
+REV = "0123456789abcdef"
+HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def info(duration=10.0, fps=30.0, variable=False):
+    return {"kind": "info", "duration": duration,
+            "streams": [{"type": "video", "fps": fps, "nominal_fps": fps, "variable_rate": variable}]}
+
+
+class DirectionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+        self.bridge = Bridge(self.root / "bridge")
+        self.clip = self.root / "edit" / "clip.mp4"
+        self.clip.parent.mkdir()
+        self.clip.write_bytes(b"synthetic bytes; media.info is stubbed")
+        self.folder = self.workspace("direction")
+
+    def workspace(self, name):
+        folder = self.root / "edit" / name
+        folder.mkdir()
+        self.call("init", folder=folder)
+        return folder
+
+    def call(self, action, folder=None, author=None, **arguments):
+        return self.bridge.call("cutbridge_direction", {"action": action, "workspace": str(folder or self.folder), **arguments}, author=author)
+
+    def source(self, path=None):
+        metadata = (path or self.clip).stat()
+        return {"path": str(path or self.clip), "bytes": metadata.st_size, "modified_ns": str(metadata.st_mtime_ns)}
+
+    def put(self, doc_type, folder=None, **fields):
+        return self.call("put", folder=folder, document={"cutbridge_doc": {"type": doc_type, "version": 1}, **fields})
+
+    def material(self, *items, media=None, folder=None):
+        items = items or ({"kind": "moment", "by": "user", "source": self.source(), "time": 1.5},)
+        with patch("cutbridge.media.info", return_value=media or info()):
+            return self.put("material", folder=folder, items=list(items))
+
+    def files(self, folder=None):
+        folder = folder or self.folder
+        return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*") if path.is_file())
+
+    def refused(self, pattern, call, *args, **kwargs):
+        """The call fails with that message and writes no file in the workspace."""
+        before = self.files()
+        with self.assertRaisesRegex(ToolError, pattern):
+            call(*args, **kwargs)
+        self.assertEqual(self.files(), before)
+
+    def requests(self):
+        return list((self.bridge.home / "requests").iterdir())
+
+    def online(self, token=TOKEN):
+        write_json(self.bridge.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+                                                         "busy": False, "process_id": 123, "project_token": token})
+
+    def intention(self, **fields):
+        return self.put("intention", stance="Quiet, then fast.", **fields)
+
+    # Workspace
+
+    def test_init_writes_the_first_entry_and_the_head_copy_once(self):
+        first = read_json(self.folder / "journal" / "000001.json")
+        self.assertEqual((first["seq"], first["kind"], first["author"]), (1, "init", {"agent": "cli"}))
+        self.assertNotIn("prev_hash", first)
+        head = read_json(self.bridge.home / "direction" / f"{first['workspace']}.json")
+        self.assertEqual((head["seq"], head["hash"]), (1, direction.digest(first)))
+        self.refused("already holds", self.call, "init")
+
+    def test_workspace_must_be_an_absolute_folder_outside_the_cache_and_the_repository(self):
+        cache = self.bridge.media_cache()
+        cache.mkdir(parents=True)
+        for value, pattern in (("relative\\folder", "absolute"), ("\\\\server\\share\\edit", "UNC"),
+                               (str(self.root / "missing" / "direction"), "does not exist"), (str(cache), "media cache"),
+                               (str(cache / "new-direction"), "media cache"),
+                               (str(SERVER_ROOT / "tests"), "CutBridge folder")):
+            with self.subTest(value=value), self.assertRaisesRegex(ToolError, pattern):
+                self.bridge.call("cutbridge_direction", {"action": "init", "workspace": value})
+        with self.assertRaisesRegex(ToolError, "does not exist"):
+            self.bridge.call("cutbridge_direction", {"action": "list", "workspace": str(self.root / "missing")})
+        self.assertFalse((cache / "new-direction").exists())
+        self.assertFalse((SERVER_ROOT / "tests" / "journal").exists())
+        self.assertFalse((SERVER_ROOT / "tests" / direction.LOCK).exists())
+
+    def test_init_creates_a_missing_workspace_folder_when_its_parent_exists(self):
+        fresh = self.root / "edit" / "fresh-direction"
+        self.assertFalse(fresh.exists())
+        reply = self.call("init", folder=fresh)
+        self.assertEqual(reply["seq"], 1)
+        self.assertTrue((fresh / "journal" / "000001.json").is_file())
+        self.assertTrue((fresh / "documents").is_dir())
+        with self.assertRaisesRegex(ToolError, "not a directory"):
+            self.call("init", folder=self.clip)
+        allowed, outside = self.root / "out-root", self.root / "outside-root"
+        allowed.mkdir()
+        outside.mkdir()
+        os.environ["CUTBRIDGE_OUTPUT_ROOT"] = str(allowed)
+        inside_new = allowed / "new-ws"
+        self.assertEqual(self.call("init", folder=inside_new)["seq"], 1)
+        outside_new = outside / "new-ws"
+        with self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+            self.call("init", folder=outside_new)
+        self.assertFalse(outside_new.exists())
+        link = allowed / "link-out"
+        try:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+            else:
+                os.symlink(outside, link)
+        except (OSError, subprocess.CalledProcessError):
+            return
+        with self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+            self.call("init", folder=link / "escaped-ws")
+        self.assertFalse((outside / "escaped-ws").exists())
+
+    def test_schema_action_describes_each_type_without_opening_the_workspace(self):
+        examples = {"brief": {"mode": "guided", "budget": {"sketches": 2}},
+                    "material": {"items": [{"kind": "moment", "by": "user", "source": self.source(), "time": 1.5}]},
+                    "intention": {"stance": "Two halves.", "fx": {"tokens": {"accent": {"value": "#ff0000", "by": "agent"}}}},
+                    "proposal": {"scope": "edit", "kind": "repair", "starting_point": "The second half drags."},
+                    "sketch": {"proposal": "abc", "output": self.source(), "kind": "vegas_render"},
+                    "evaluation": {"level": "edit", "evaluator": {"blind": True}}}
+        elsewhere = self.root / "edit" / "not-a-workspace"   # never opened: it does not even exist
+        for doc_type, fields in examples.items():
+            reply = self.bridge.call("cutbridge_direction", {"action": "schema", "workspace": str(elsewhere), "type": doc_type})
+            self.assertEqual((reply["type"], reply["version"]), (doc_type, 1))
+            json.dumps(reply)
+            validate({"cutbridge_doc": {"type": doc_type, "version": 1}, **fields}, reply["schema"], "document")
+            with self.assertRaisesRegex(ToolError, "unexpected fields"):
+                validate({"cutbridge_doc": {"type": doc_type, "version": 1}, **fields, "unknown": 1}, reply["schema"], "document")
+            self.assertEqual(reply["server_fields"], ["id", "workspace", "created_utc", "author", *(["media_transfer"] if doc_type == "brief" else [])])
+        self.assertFalse(elsewhere.exists())
+        with self.assertRaisesRegex(ToolError, "action schema takes workspace, type"):
+            self.bridge.call("cutbridge_direction", {"action": "schema", "workspace": str(elsewhere)})
+        with self.assertRaisesRegex(ToolError, "absolute"):
+            self.bridge.call("cutbridge_direction", {"action": "schema", "workspace": "relative", "type": "brief"})
+
+    def test_recipe_conventions_are_stored_and_read_back_as_given(self):
+        # Conventions on existing opaque fields (docs/art-direction.md, Recipes): nothing reads or executes them.
+        tokens = {"accent": {"value": "#ff3b30", "by": "agent"}, "cut_pace": {"value": 0.8, "by": "user", "case": "c_example"}}
+        intention = self.put("intention", stance="Fast and red.", fx={"tokens": tokens})
+        binding = {"applies": ["accent"], "resolved": {"chain": [{"effect": "impact_bloom", "params": {"accent": "#ff3b30"}}]},
+                   "exceptions": [{"token": "cut_pace", "value": 0.6, "reason": "The last shot is a held look."}],
+                   "applied": [{"event_id": "4611686018427387904", "job_id": "a" * 32, "revision_after": REV},
+                               {"bake_key": "b" * 64, "output": str(self.clip)}]}
+        proposal = self.put("proposal", scope="edit", kind="enrichment", starting_point="The accent colour.", experimental={"binding": binding})
+        sketches = [self.put("sketch", proposal=proposal["id"], output=self.source(), kind="vegas_render")["id"] for _ in range(2)]
+        evaluation = self.put("evaluation", level="edit", evaluator={"blind": True}, compared=sketches,
+                              appraisals=[{"text": "The second keeps the look readable.", "by": "evaluator",
+                                           "comparison": {"pair": sketches, "preference": sketches[1]}}])
+        self.assertEqual(self.call("get", id=intention["id"])["document"]["fx"], {"tokens": tokens})
+        self.assertEqual(self.call("get", id=proposal["id"])["document"]["experimental"], {"binding": binding})
+        self.assertEqual(self.call("get", id=evaluation["id"])["document"]["appraisals"][0]["comparison"], {"pair": sketches, "preference": sketches[1]})
+        written = self.call("journal", entry={"kind": "decision", "text": "Accent bound to the bloom.", "refs": [intention["id"], proposal["id"]],
+                                              "revision": REV})
+        entry = read_json(self.folder / "journal" / f"{written['seq']:06d}.json")
+        self.assertEqual((entry["kind"], entry["refs"], entry["revision"]), ("decision", [intention["id"], proposal["id"]], REV))
+
+    def test_verify_reports_what_can_be_checked_of_recipes_comparisons_and_budgets(self):
+        # Reports only: ok stays about integrity, nothing is refused or written, and no field is a verdict.
+        self.put("brief", mode="guided", budget={"sketches": 1, "directions": 2})
+        self.intention(fx={"tokens": {"accent": {"value": "#ff3b30", "by": "agent"}}})
+        clip = self.root / "edit" / "clip one.fx-0123456789ab.mp4"
+        clip.write_bytes(b"clip")
+        clip.with_suffix(".json").write_text(json.dumps({"key": "c" * 64, "chain": [{"effect": "impact_bloom"}]}), "utf-8")
+        done, failed = "d" * 32, "e" * 32
+        write_json(self.bridge.home / "responses" / f"{done}.json", {"id": done, "state": "completed", "result": {"revision": REV}})
+        write_json(self.bridge.home / "responses" / f"{failed}.json", {"id": failed, "state": "failed", "result": {}, "error": "x"})
+        binding = {"applies": ["accent", "speed"], "resolved": {"chain": [{"effect": "glow"}]},
+                   "applied": [{"bake_key": "c" * 64, "output": str(clip)}, {"bake_key": "f" * 64, "output": str(clip)},
+                               {"bake_key": "c" * 64, "output": str(self.clip)},
+                               {"event_id": "1", "job_id": done, "revision_after": REV}, {"event_id": "1", "job_id": failed, "revision_after": REV},
+                               {"event_id": "1", "job_id": "9" * 32, "revision_after": REV}]}
+        proposal = self.put("proposal", scope="direction", kind="alternative", starting_point="Red.", experimental={"binding": binding})
+        odd = self.put("proposal", scope="edit", kind="enrichment", starting_point="Odd.", experimental={"binding": ["not", "an", "object"]})
+        sketches = [self.put("sketch", proposal=proposal["id"], output=self.source(), kind="vegas_render", region=region)["id"]
+                    for region in ({"start": 0, "end": 5}, {"start": 0, "end": 6})]
+        self.put("evaluation", level="edit", evaluator={"blind": True},
+                 appraisals=[{"text": "The first reads better.", "by": "evaluator", "comparison": {"pair": sketches, "preference": sketches[0]}}])
+        before = self.files()
+        with patch("cutbridge.media.info", return_value={**info(), "streams": [{**info()["streams"][0], "width": 1920, "height": 1080}]}):
+            report = self.call("verify")
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(self.files(), before)
+        coherence = report["coherence"]
+        self.assertEqual([item["proposal"] for item in coherence["bindings"]], [proposal["id"], odd["id"]])
+        bound, unreadable = coherence["bindings"]
+        self.assertEqual(bound["unknown_tokens"], ["speed"])
+        self.assertEqual([item["status"] for item in bound["applied"]],
+                         ["verified", "key_mismatch", "not_checked", "verified", "mismatch", "unverifiable"])
+        self.assertEqual((bound["applied"][0].get("chain_differs"), unreadable["binding_unreadable"]), (True, True))
+        self.assertEqual(coherence["comparisons"], [{"pair": sketches, "same_region": False, "same_shape": True}])
+        self.assertEqual(coherence["budget"], {"directions": {"declared": 2, "recorded": 1}, "sketches": {"declared": 1, "recorded": 2}})
+        from test_profiles import VERDICT
+        import re
+        # Paths and hex ids are random: a run such as "bad" inside one is not a word the report chose.
+        text = re.sub(r"[0-9a-f]{16,}", "", re.sub(r'"[^"]*(?:\\|/)[^"]*"', '""', json.dumps(coherence).lower()))
+        self.assertEqual(set(re.findall(r"[a-z]+", text)) & VERDICT, set())
+
+    def test_workspace_stays_inside_the_output_root(self):
+        allowed = self.root / "allowed"
+        outside = self.root / "outside"
+        allowed.mkdir()
+        outside.mkdir()
+        os.environ["CUTBRIDGE_OUTPUT_ROOT"] = str(allowed)
+        with self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+            self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(outside)})
+        self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(allowed)})
+        link = allowed / "link"
+        try:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+            else:
+                os.symlink(outside, link)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("cannot create a link or junction here")
+        with self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+            self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(link)})
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_an_init_stopped_before_its_first_entry_can_be_run_again(self):
+        folder = self.root / "edit" / "stopped"
+        (folder / "journal").mkdir(parents=True)
+        self.assertEqual(self.call("init", folder=folder)["seq"], 1)
+
+    def test_a_head_copy_that_cannot_be_written_does_not_fail_the_put(self):
+        workspace = read_json(self.folder / "journal" / "000001.json")["workspace"]
+        head = self.bridge.home / "direction" / f"{workspace}.json"
+        head.unlink()
+        head.mkdir()   # a folder where the head file should be: writing it fails
+        stored = self.put("brief", mode="guided")
+        self.assertIn("head copy could not be written", stored["warnings"][0])
+        self.assertTrue((self.folder / "documents" / f"{stored['id']}.json").is_file())
+        report = self.call("verify")
+        self.assertFalse(report["ok"])
+        self.assertIn("head copy is unreadable", " ".join(report["problems"]))
+
+    def test_a_tampered_document_type_in_the_journal_is_not_fatal(self):
+        stored = self.put("brief", mode="guided")
+        path = self.folder / "journal" / f"{stored['seq']:06d}.json"
+        entry = read_json(path)
+        entry["doc_type"] = ["brief"]
+        path.write_text(json.dumps(entry), "utf-8")
+        self.put("brief", mode="autonomous")
+        self.assertFalse(self.call("verify")["ok"])
+
+    def test_a_folder_without_journal_is_not_a_workspace(self):
+        bare = self.root / "edit" / "bare"
+        bare.mkdir()
+        with self.assertRaisesRegex(ToolError, "call action init"):
+            self.call("list", folder=bare)
+
+    def test_each_action_takes_only_its_arguments(self):
+        self.refused("takes workspace, document", self.call, "put")
+        self.refused("takes workspace, id", self.call, "get", id="abc", document={})
+        self.refused("takes workspace, ids", self.call, "export")
+
+    # Validation
+
+    def test_unknown_fields_are_refused_except_inside_opaque_objects(self):
+        self.refused("unexpected fields: colour", self.put, "brief", mode="guided", colour="red")
+        self.refused(r"budget has unexpected fields: hours", self.put, "brief", mode="guided", budget={"hours": 3})
+        self.refused("unexpected fields: weight", self.material, {"kind": "hook", "by": "model", "source": self.source(), "time": 1, "weight": 2})
+        fx = {"tokens": {"accent": "#ff8800"}, "limits": {"mode": "enforce", "anything": [1, {"deep": True}]}}
+        stored = self.intention(fx=fx, experimental={"trial": {"x": [1, 2]}})
+        document = self.call("get", id=stored["id"])["document"]
+        self.assertEqual((document["fx"], document["experimental"]), (fx, {"trial": {"x": [1, 2]}}))
+
+    def test_a_brief_records_the_media_transfer_setting(self):
+        os.environ.pop("CUTBRIDGE_MEDIA_TRANSFER", None)
+        stored = self.put("brief", mode="guided")
+        self.assertEqual(self.call("get", id=stored["id"])["document"]["media_transfer"], "none")
+        os.environ["CUTBRIDGE_MEDIA_TRANSFER"] = "session_model"
+        stored = self.put("brief", mode="guided")
+        self.assertEqual(self.call("get", id=stored["id"])["document"]["media_transfer"], "session_model")
+        self.refused("written by the server", self.put, "brief", mode="guided", media_transfer="external_allowed")
+
+    def test_server_fields_types_and_headers_are_checked(self):
+        self.refused("written by the server", self.put, "brief", mode="guided", id="abc")
+        self.refused("written by CutBridge itself", self.put, "profile", target=self.source(), rate="30/1")
+        self.refused("needs cutbridge_doc", self.call, "put", document={"mode": "guided"})
+        self.refused("must be one of", self.call, "put", document={"cutbridge_doc": {"type": "memo", "version": 1}})
+        self.refused("is required", self.put, "brief")
+
+    def test_size_caps(self):
+        self.refused("4097 characters", self.put, "brief", mode="guided", request="x" * 4097)
+        self.refused("at most 262144 bytes", self.put, "brief", mode="guided", constraints=["x" * 4096] * 64)
+        journal = self.files()
+        with self.assertRaisesRegex(ToolError, "at most 16384 bytes"):
+            self.call("journal", entry={"kind": "decision", "text": "\U0001F600" * 4096})
+        self.assertEqual(self.files(), journal)
+
+    def test_non_finite_numbers_and_unpaired_surrogates_are_refused(self):
+        self.refused("finite numbers", self.put, "brief", mode="guided", experimental={"x": float("nan")})
+        self.refused("unpaired surrogate", self.put, "brief", mode="guided", request="\ud800")
+
+    def test_identifiers_follow_the_shared_pattern(self):
+        self.refused("invalid format", self.call, "get", id="Bad-Id")
+        stored = self.material()
+        self.assertRegex(stored["id"], direction.ID_PATTERN)
+        self.assertEqual(stored["assigned"]["items"], [stored["id"] + "_i1"])
+
+    # Material
+
+    def test_material_items_need_a_source_and_a_place(self):
+        self.refused("needs a source and a frame or a time", self.material, {"kind": "moment", "by": "user", "source": self.source()})
+        self.refused("need a source", self.material, {"kind": "speech", "by": "measure", "time": 1})
+        self.refused("range.end must be greater", self.material, {"kind": "music_section", "by": "measure", "source": self.source(), "range": {"start": 2, "end": 2}})
+        self.refused("inside the frame", self.material, {"kind": "hook", "by": "model", "source": self.source(), "time": 1,
+                                                          "roi": {"x": 0.5, "y": 0, "width": 0.6, "height": 0.5}})
+        self.material({"kind": "source_limit", "by": "user", "text": "Compressed recording."})
+
+    def test_file_identity_must_match_the_disk(self):
+        for change, pattern in (({"bytes": 1}, "does not match"), ({"modified_ns": "1"}, "does not match"),
+                                ({"modified_ns": 1}, "must be a string")):
+            with self.subTest(change=change):
+                self.refused(pattern, self.material, {"kind": "moment", "by": "user", "source": {**self.source(), **change}, "time": 1})
+
+    def test_times_are_checked_against_the_media(self):
+        moment = {"kind": "moment", "by": "measure", "source": self.source()}
+        self.refused("past the end", self.material, {**moment, "time": 10.0})
+        self.refused("range ends past", self.material, {**moment, "time": 1, "range": {"start": 9, "end": 10.5}})
+        self.refused("frame 300 lies past", self.material, {**moment, "frame": 300})
+        self.refused("disagree", self.material, {**moment, "frame": 30, "time": 2.0})
+        self.refused("variable frame rate", self.material, {**moment, "frame": 3}, media=info(variable=True))
+        stored = self.material({**moment, "time": 4.0}, media=info(variable=True))
+        self.assertIn("variable frame rate", stored["warnings"][0])
+        self.material({**moment, "frame": 299, "time": 9.97, "range": {"start": 9, "end": 10}})
+        self.material({**moment, "frame": 3}, media=info(fps=29.97002997))   # 30000/1001
+
+    def test_an_unreadable_duration_refuses_the_item(self):
+        moment = {"kind": "moment", "by": "measure", "source": self.source(), "time": 1}
+        with patch("cutbridge.media.info", side_effect=ToolError("ffprobe was not found on PATH. Nothing was installed.")):
+            self.refused("could not be read", self.put, "material", items=[moment])
+
+    @unittest.skipUnless(HAVE_FFMPEG, "ffmpeg and ffprobe are not on PATH")
+    def test_times_against_a_real_synthetic_clip(self):
+        clip = self.root / "edit" / "bars.mp4"
+        subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=30:duration=2",
+                        "-pix_fmt", "yuv420p", str(clip)], check=True, capture_output=True, timeout=60)
+        moment = {"kind": "moment", "by": "measure", "source": self.source(clip)}
+        self.put("material", items=[{**moment, "frame": 30, "time": 1.0}])
+        self.refused("past the end", self.put, "material", items=[{**moment, "time": 2.5}])
+        self.refused("frame 60 lies past", self.put, "material", items=[{**moment, "frame": 60}])
+
+    # Other documents
+
+    def test_findings_need_range_and_evidence_and_respect_declared_choices(self):
+        stored = self.intention(declared_choices=[{"text": "Cuts off the beat in the chase."}])
+        choice = stored["assigned"]["declared_choices"][0]
+        finding = {"register": "coherence", "status": "intent_gap", "range": {"domain": "render", "start": 10, "end": 20},
+                   "evidence": {"kind": "frame", "ref": "frame 12"}, "text": "The chase reads as calm."}
+        evaluator = {"blind": True}
+        self.refused("range is required", self.put, "evaluation", level="sequence", evaluator=evaluator,
+                     findings=[{key: value for key, value in finding.items() if key != "range"}])
+        self.refused("evidence is required", self.put, "evaluation", level="sequence", evaluator=evaluator,
+                     findings=[{key: value for key, value in finding.items() if key != "evidence"}])
+        self.refused("cannot be an integrity error", self.put, "evaluation", level="sequence", evaluator=evaluator,
+                     findings=[{**finding, "status": "integrity", "declared_choice": choice}])
+        self.refused("not one of the intentions' declared_choices", self.put, "evaluation", level="sequence", evaluator=evaluator,
+                     findings=[{**finding, "declared_choice": stored["id"]}])
+        self.refused("must be a number|unexpected fields: score", self.put, "evaluation", level="edit", evaluator=evaluator,
+                     appraisals=[{"text": "Lively.", "by": "agent", "score": 8}])
+        self.put("evaluation", level="sequence", evaluator=evaluator, findings=[{**finding, "declared_choice": choice, "status": "signal"}])
+
+    def test_timeline_ranges_follow_the_sealed_intention(self):
+        finding = {"register": "technical", "status": "signal", "range": {"domain": "timeline", "start": 0, "end": 900},
+                   "evidence": {"kind": "measure", "ref": "cuts"}, "text": "Long shot."}
+        stored = self.put("evaluation", level="edit", evaluator={"blind": False}, findings=[finding])
+        self.assertIn("range not checked", stored["warnings"][0])
+        intention = self.intention()
+        self.call("seal", id=intention["id"], timeline={"rate": "60000/1001", "length": 600})
+        self.refused("past the declared timeline", self.put, "evaluation", level="edit", evaluator={"blind": False}, findings=[finding])
+
+    def test_references_must_exist_with_the_right_type(self):
+        brief = self.put("brief", mode="autonomous")
+        self.refused("is not in this workspace", self.put, "proposal", scope="edit", kind="structure", starting_point="The music.", targets=["abc"])
+        self.refused("must be a proposal", self.put, "sketch", proposal=brief["id"], output=self.source())
+        self.refused("no proposal", self.put, "proposal", scope="edit", kind="structure", starting_point="x", supersedes=brief["id"])
+        proposal = self.put("proposal", scope="edit", kind="structure", starting_point="The music.", targets=[brief["id"]])
+        sketch = self.put("sketch", proposal=proposal["id"], output=self.source(), kind="vegas_render", export_mode_at_render="approval")
+        self.put("evaluation", level="edit", evaluator={"blind": True}, compared=[proposal["id"], sketch["id"]],
+                 appraisals=[{"text": "The second breathes more.", "by": "evaluator",
+                              "comparison": {"pair": [proposal["id"], sketch["id"]], "preference": sketch["id"]}}])
+        self.refused("must be one of its pair", self.put, "evaluation", level="edit", evaluator={"blind": True},
+                     appraisals=[{"text": "x", "by": "agent", "comparison": {"pair": [proposal["id"], sketch["id"]], "preference": brief["id"]}}])
+
+    def test_versions(self):
+        self.refused("newer than this CutBridge", self.call, "put", document={"cutbridge_doc": {"type": "brief", "version": 2}, "mode": "guided"})
+        stored = self.put("brief", mode="guided")
+        with patch.dict(direction.VERSIONS, {"brief": (1, 2)}):
+            self.assertEqual(self.call("get", id=stored["id"])["document"]["mode"], "guided")   # version n-1 is still read
+            self.refused("write brief version 2", self.put, "brief", mode="guided")
+        path = self.folder / "documents" / f"{stored['id']}.json"
+        document = read_json(path)
+        document["cutbridge_doc"]["version"] = 3
+        path.write_text(json.dumps(document), "utf-8")
+        with self.assertRaisesRegex(ToolError, "version 3 is newer"):
+            self.call("get", id=stored["id"])
+
+    def test_review_feedback_form(self):
+        form = {"v": 1, "item_id": "glow_02", "decision": "revise", "notes": "Less bloom on the faces.", "changes": {"strength": 0.5}}
+        self.assertEqual(direction.review_form(form), form)
+        self.assertEqual(direction.review_form({**form, "decision": "accept"}, by_agent=False)["decision"], "accept")
+        for bad, pattern in (({**form, "decision": "accept"}, "user's word"), ({**form, "v": 2}, "at most 1"),
+                             ({**form, "extra": 1}, "unexpected fields"), ({**form, "item_id": "Glow-2"}, "invalid format")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ToolError, pattern):
+                direction.review_form(bad)
+
+    def test_server_written_types_have_a_schema(self):
+        validate({"cutbridge_doc": {"type": "case", "version": 1}, "user_words": "Too flashy here.", "scope": "effect_item"},
+                 direction.schema("case"))
+        with self.assertRaisesRegex(ToolError, "user_words is required"):
+            validate({"cutbridge_doc": {"type": "case", "version": 1}, "scope": "edit"}, direction.schema("case"))
+        validate({"cutbridge_doc": {"type": "profile", "version": 1}, "target": self.source(), "rate": "30000/1001", "tracks": {}},
+                 direction.schema("profile"))
+
+    # Storage
+
+    def test_documents_are_never_overwritten_and_change_by_supersession(self):
+        first = self.put("brief", mode="guided")
+        path = self.folder / "documents" / f"{first['id']}.json"
+        content = path.read_bytes()
+        second = self.put("brief", mode="collaborative", supersedes=first["id"])
+        self.assertEqual(path.read_bytes(), content)
+        self.assertEqual(self.call("get", id=first["id"])["superseded_by"], second["id"])
+        self.refused("already superseded", self.put, "brief", mode="autonomous", supersedes=first["id"])
+        listed = {item["id"]: item for item in self.call("list", type="brief")["documents"]}
+        self.assertEqual(listed[second["id"]]["supersedes"], first["id"])
+        stray = self.folder / "documents" / "ffffffffffffffff.json"
+        stray.write_text('{"keep": true}', "utf-8")
+        with patch("cutbridge.direction.new_id", return_value="ffffffffffffffff"), self.assertRaisesRegex(ToolError, "nothing was overwritten"):
+            self.put("brief", mode="guided")
+        self.assertEqual(stray.read_text("utf-8"), '{"keep": true}')
+
+    def test_outside_modification_is_reported(self):
+        stored = self.material()
+        path = self.folder / "documents" / f"{stored['id']}.json"
+        document = read_json(path)
+        self.assertFalse(self.call("get", id=stored["id"])["modified_outside_cutbridge"])
+        self.assertEqual(len(self.call("export", ids=stored["assigned"]["items"])["moments"]), 1)
+        document["items"][0]["time"] = 2.0
+        path.write_text(json.dumps(document), "utf-8")
+        self.assertTrue(self.call("get", id=stored["id"])["modified_outside_cutbridge"])
+        self.refused("unmodified material", self.call, "export", ids=stored["assigned"]["items"])
+        path.write_text('{"a": 1, "a": 2}', "utf-8")   # duplicate keys are refused by the strict reader
+        self.assertTrue(self.call("get", id=stored["id"])["modified_outside_cutbridge"])
+
+    def test_export_gives_c1_moment_forms(self):
+        stored = self.material({"kind": "moment", "by": "measure", "source": self.source(), "frame": 45, "time": 1.5,
+                                "roi": {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.4}},
+                               {"kind": "candidate", "by": "model", "source": self.source(), "time": 3.25},
+                               {"kind": "music_section", "by": "measure", "source": self.source(), "range": {"start": 0, "end": 4}})
+        moment, candidate, section = stored["assigned"]["items"]
+        forms = self.call("export", ids=[moment, candidate])["moments"]
+        self.assertEqual(forms[0], {"v": 1, "id": moment, "source": self.source(), "frame": 45,
+                                    "roi": {"x": 0.1, "y": 0.2, "width": 0.3, "height": 0.4}})
+        self.assertEqual(forms[1], {"v": 1, "id": candidate, "source": self.source(), "time": 3.25})
+        self.assertIsInstance(forms[0]["source"]["modified_ns"], str)
+        self.refused("is not a moment", self.call, "export", ids=[section])
+        self.refused("is not a moment", self.call, "export", ids=["abc"])
+
+    # Seal and amend
+
+    def test_seal_without_vegas_sends_no_job(self):
+        stored = self.intention(sequences=[{"range": {"start": 0, "end": 300}, "purpose": "Set the place."}])
+        self.refused("pass timeline", self.call, "seal", id=stored["id"])
+        self.refused("past the timeline", self.call, "seal", id=stored["id"], timeline={"rate": "30/1", "length": 200})
+        sealed = self.call("seal", id=stored["id"], timeline={"rate": "120000/2002", "length": 600})
+        self.assertEqual(sealed["vegas"], {"state": "disconnected"})
+        self.assertEqual(sealed["timeline"], {"rate": "60000/1001", "length": 600})
+        self.refused("already sealed", self.call, "seal", id=stored["id"], timeline={"rate": "30/1", "length": 600})
+        self.refused("use action amend", self.put, "intention", stance="Fast.", supersedes=stored["id"])
+        self.assertEqual(self.call("get", id=stored["id"])["sealed"]["kind"], "seal")
+        self.assertEqual(self.requests(), [])
+
+    def test_seal_records_the_declared_project_and_compares_the_token(self):
+        self.online()
+        first, second = self.intention(), self.intention()
+        self.refused("VEGAS is connected", self.call, "seal", id=first["id"])
+        sealed = self.call("seal", id=first["id"], project_token=TOKEN, expected_revision=REV)
+        self.assertEqual(sealed["vegas"], {"state": "connected", "declared_by": "agent", "project_token": TOKEN,
+                                           "revision": REV, "token_matches_heartbeat": True})
+        stale = self.call("seal", id=second["id"], project_token="f" * 32, expected_revision=REV)
+        self.assertFalse(stale["vegas"]["token_matches_heartbeat"])
+        self.assertIn("stale", stale["warnings"][0])
+        self.assertEqual(self.requests(), [])
+
+    def test_amend_replaces_a_sealed_intention_and_marks_late_ones(self):
+        first = self.intention()
+        self.refused("not sealed", self.call, "amend", document={"cutbridge_doc": {"type": "intention", "version": 1}, "stance": "x", "supersedes": first["id"]})
+        self.call("seal", id=first["id"])
+        self.refused("amend needs supersedes", self.call, "amend", document={"cutbridge_doc": {"type": "intention", "version": 1}, "stance": "x"})
+        self.refused("applies to intentions", self.call, "amend", document={"cutbridge_doc": {"type": "brief", "version": 1}, "mode": "guided"})
+        early = self.call("amend", document={"cutbridge_doc": {"type": "intention", "version": 1}, "stance": "Slower.", "supersedes": first["id"]})
+        self.assertFalse(early["late"])
+        evaluation = self.put("evaluation", level="edit", evaluator={"blind": True})
+        late = self.call("amend", document={"cutbridge_doc": {"type": "intention", "version": 1}, "stance": "Darker.", "supersedes": early["id"]})
+        self.assertTrue(late["late"])
+        entry = read_json(self.folder / "journal" / f"{late['seal_seq']:06d}.json")
+        self.assertEqual((entry["kind"], entry["refs"], entry["late"]), ("amend", [late["id"], evaluation["id"]], True))
+        self.assertTrue(self.call("get", id=late["id"])["sealed"]["late"])
+
+    # Journal
+
+    def test_journal_entries_chain_and_verify(self):
+        self.put("brief", mode="guided", request="A tense two-minute edit.")
+        stored = self.intention()
+        written = self.call("journal", entry={"kind": "decision", "text": "Keep the long take.", "refs": [stored["id"]], "revision": REV})
+        self.refused("is not in this workspace", self.call, "journal", entry={"kind": "doubt", "text": "x", "refs": ["abc"]})
+        self.refused("must be one of", self.call, "journal", entry={"kind": "put", "text": "x"})
+        entries = [read_json(path) for path in sorted((self.folder / "journal").iterdir())]
+        self.assertEqual([entry["seq"] for entry in entries], [1, 2, 3, 4])
+        self.assertEqual(written, {"seq": 4, "hash": direction.digest(entries[-1])})
+        for previous, entry in zip(entries, entries[1:]):
+            self.assertEqual(entry["prev_hash"], direction.digest(previous))
+        report = self.call("verify")
+        self.assertEqual((report["ok"], report["entries"], report["documents"], report["problems"]), (True, 4, 2, []))
+        self.assertIn("not tamper-proof", report["limit"])
+
+    def tampered(self, name, change):
+        folder = self.workspace(name)
+        brief = self.put("brief", folder=folder, mode="guided")
+        for text in ("one", "two", "three"):
+            self.call("journal", folder=folder, entry={"kind": "checkpoint", "text": text})
+        change(folder, folder / "journal", brief["id"])
+        report = self.call("verify", folder=folder)
+        self.assertFalse(report["ok"])
+        return " | ".join(report["problems"])
+
+    def test_verify_detects_each_tampering_case(self):
+        def edit(path, **fields):
+            entry = read_json(path)
+            entry.update(fields)
+            path.write_text(json.dumps(entry), "utf-8")
+
+        def insert(folder, journal, _):
+            for number in (5, 4, 3):
+                (journal / f"{number:06d}.json").rename(journal / f"{number + 1:06d}.json")
+            shutil.copy(journal / "000002.json", journal / "000003.json")
+
+        def swap(folder, journal, _):
+            a, b = journal / "000003.json", journal / "000004.json"
+            text = a.read_text("utf-8")
+            a.write_text(b.read_text("utf-8"), "utf-8")
+            b.write_text(text, "utf-8")
+
+        def head(folder, journal, _):
+            (self.bridge.home / "direction" / f"{read_json(journal / '000001.json')['workspace']}.json").unlink()
+
+        cases = {
+            "edited middle entry": (lambda folder, journal, _: edit(journal / "000003.json", text="ONE"), "does not follow entry 3"),
+            "edited last entry": (lambda folder, journal, _: edit(journal / "000005.json", text="THREE"), "head copy"),
+            "removed middle entry": (lambda folder, journal, _: (journal / "000003.json").unlink(), "entry 3 is missing"),
+            "removed last entry": (lambda folder, journal, _: (journal / "000005.json").unlink(), "head copy records entry 5"),
+            "inserted entry": (insert, "says seq 2"),
+            "reordered entries": (swap, "says seq 4"),
+            "missing head copy": (head, "head copy is missing"),
+            "edited document": (lambda folder, journal, brief: (folder / "documents" / f"{brief}.json").write_text('{"mode":"x"}', "utf-8"),
+                                "modified outside CutBridge"),
+            "unjournaled document": (lambda folder, journal, _: (folder / "documents" / "aaaaaaaaaaaaaaaa.json").write_text("{}", "utf-8"),
+                                     "has no journal entry"),
+            "stray journal file": (lambda folder, journal, _: (journal / "notes.txt").write_text("x", "utf-8"), "not a journal entry name"),
+            "removed documents folder": (lambda folder, journal, _: shutil.rmtree(folder / "documents"), "documents folder is missing"),
+        }
+        for index, (case, (change, expected)) in enumerate(cases.items()):
+            with self.subTest(case=case):
+                self.assertIn(expected, self.tampered(f"t{index}", change))
+
+    def test_concurrent_appends_get_distinct_sequence_numbers(self):
+        errors = []
+
+        def work(name):
+            try:
+                for index in range(8):
+                    self.call("journal", entry={"kind": "checkpoint", "text": f"{name} {index}"})
+            except Exception as error:   # reported below; a thread cannot fail the test itself
+                errors.append(error)
+
+        threads = [threading.Thread(target=work, args=(name,)) for name in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(path.name for path in (self.folder / "journal").iterdir()), [f"{n:06d}.json" for n in range(1, 18)])
+        self.assertTrue(self.call("verify")["ok"])
+
+    # Author and determinism
+
+    def test_author_is_recorded_as_declared(self):
+        author = {"agent": "Claude Code", "model": "test-model", "model_source": "agent_reported"}
+        stored = self.call("put", author=author, document={"cutbridge_doc": {"type": "brief", "version": 1}, "mode": "guided"})
+        document = self.call("get", id=stored["id"])["document"]
+        self.assertEqual(document["author"], author)
+        self.assertEqual(read_json(self.folder / "journal" / f"{stored['seq']:06d}.json")["author"], author)
+        anonymous = self.put("brief", mode="guided")   # a CLI call has no MCP session, so no model
+        self.assertEqual(read_json(self.folder / "journal" / f"{anonymous['seq']:06d}.json")["author"], {"agent": "cli"})
+
+    def test_canonical_hash_is_fixed(self):
+        value = {"b": [1, 2.5, "café", 1e-7], "a": {"z": True, "y": None}}
+        self.assertEqual(direction.canonical(value), '{"a":{"y":null,"z":true},"b":[1,2.5,"café",1e-07]}'.encode("utf-8"))
+        # Same on Python 3.10 and 3.14 (CI matrix): sorted keys, no spaces, UTF-8, repr floats.
+        self.assertEqual(direction.digest(value), "c6c52f3ab281722c3f41d40fd7f6c166bb8824bc6ed48c45e5156303adc3ff14")
+
+
+class MemoryTests(unittest.TestCase):
+    """The user's cases (step D3): capture only, in the user's words."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CUTBRIDGE_MEMORY", None)
+        self.bridge = Bridge(Path(self.temp.name) / "work" / "bridge")
+        self.folder = Path(self.temp.name) / "work" / "memory"
+
+    def memory(self, action, author=None, **arguments):
+        return self.bridge.call("cutbridge_memory", {"action": action, **arguments}, author=author)
+
+    def add(self, **fields):
+        return self.memory("add", case={"cutbridge_doc": {"type": "case", "version": 1}, **fields})
+
+    def test_a_case_needs_the_users_words_and_defaults_to_this_video(self):
+        with self.assertRaisesRegex(ToolError, "user_words is required"):
+            self.add(scope="edit", context="The chase.")
+        self.assertEqual(list(self.folder.glob("*.json")) if self.folder.exists() else [], [])
+        stored = self.memory("add", author={"agent": "test"}, case={"cutbridge_doc": {"type": "case", "version": 1},
+                                                                  "user_words": "Trop de flashs ici.", "scope": "sequence"})
+        self.assertEqual(stored["applies_to"], "this_video")
+        case = read_json(self.folder / f"{stored['id']}.json")
+        self.assertEqual((case["user_words"], case["author"], case["applies_to"]), ("Trop de flashs ici.", {"agent": "test"}, "this_video"))
+        for fields, pattern in (({"user_words": "x", "id": "abc"}, "written by the server"), ({"user_words": "x", "rating": 4}, "unexpected fields"),
+                                ({"user_words": "x", "scope": "edit", "decision": "accept"}, "effect_item takes"),
+                                ({"user_words": "x", "scope": "effect_item", "decision": "revise"}, "effect_item takes")):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ToolError, pattern):
+                self.add(**fields)
+
+    def test_a_case_over_the_size_cap_is_refused(self):
+        with self.assertRaisesRegex(ToolError, "at most 262144 bytes"):
+            self.add(user_words="x", before_after={"notes": ["y" * 4000] * 70})
+        self.assertEqual(list(self.folder.glob("*.json")), [])
+
+    def test_list_get_narrow_and_delete(self):
+        wide = self.add(user_words="Keep the game sound under the music.", scope="edit", applies_to="always")
+        other = self.add(user_words="Too dark.", scope="sequence")
+        self.assertEqual({case["id"] for case in self.memory("list")["cases"]}, {wide["id"], other["id"]})
+        self.assertEqual([case["id"] for case in self.memory("list", scope="edit")["cases"]], [wide["id"]])
+        self.assertEqual(self.memory("narrow", id=wide["id"], applies_to="similar_context")["applies_to"], "similar_context")
+        self.assertEqual(self.memory("get", id=wide["id"])["case"]["applies_to"], "similar_context")
+        with self.assertRaisesRegex(ToolError, "narrow only goes towards this_video"):
+            self.memory("narrow", id=other["id"], applies_to="always")
+        self.assertTrue(self.memory("delete", id=other["id"])["deleted"])
+        self.assertFalse((self.folder / f"{other['id']}.json").exists())
+        with self.assertRaisesRegex(ToolError, "no case"):
+            self.memory("get", id=other["id"])
+
+    def test_effect_item_cases_export_as_c5_reviews(self):
+        accepted = self.add(user_words="Ce glow-là, je le garde.", scope="effect_item", item_id="glow_02", decision="accept")
+        revised = self.add(user_words="Moins fort sur les visages.", scope="effect_item", item_id="glow_03", decision="revise",
+                           changes={"strength": 0.5})
+        plain = self.add(user_words="Bien.", scope="edit")
+        reviews = self.memory("export", ids=[accepted["id"], revised["id"]])["reviews"]
+        self.assertEqual(reviews, [{"v": 1, "item_id": "glow_02", "decision": "accept", "notes": "Ce glow-là, je le garde."},
+                                   {"v": 1, "item_id": "glow_03", "decision": "revise", "notes": "Moins fort sur les visages.",
+                                    "changes": {"strength": 0.5}}])
+        with self.assertRaisesRegex(ToolError, "only those export as C5"):
+            self.memory("export", ids=[plain["id"]])
+
+    def test_the_memory_folder_follows_cutbridge_memory(self):
+        chosen = Path(self.temp.name) / "my memory"
+        os.environ["CUTBRIDGE_MEMORY"] = str(chosen)
+        stored = self.add(user_words="Plus court.")
+        self.assertTrue((chosen / f"{stored['id']}.json").is_file())
+        os.environ["CUTBRIDGE_MEMORY"] = "relative"
+        with self.assertRaisesRegex(ToolError, "absolute"):
+            self.add(user_words="x")
+
+    def test_list_warns_on_unreadable_oversized_and_non_object_cases_without_creating_folder(self):
+        import cutbridge.bridge as bridge_module
+        os.environ.pop("CUTBRIDGE_HOME", None)
+        missing_sidecar = Path(self.temp.name) / "missing" / "CutBridge.home"
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar):
+            empty = self.memory("list")
+        self.assertEqual(empty, {"cases": [], "folder": str(self.folder)})
+        self.assertFalse(self.folder.exists())
+        kept = self.add(user_words="Keep the bass clean.", scope="edit")
+        (self.folder / "broken.json").write_text("{not json", "utf-8")
+        (self.folder / "notobj.json").write_text("[1, 2]", "utf-8")
+        (self.folder / "oversized.json").write_text('{"x":"' + "a" * (direction.MAX_DOCUMENT * 2 + 16) + '"}', "utf-8")
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar):
+            listed = self.memory("list")
+        self.assertEqual([case["id"] for case in listed["cases"]], [kept["id"]])
+        joined = "\n".join(listed.get("warnings", []))
+        for name in ("broken.json", "notobj.json", "oversized.json"):
+            self.assertIn(name, joined)
+
+    def test_list_warns_when_connector_home_differs_without_cutbridge_memory(self):
+        import cutbridge.bridge as bridge_module
+        os.environ.pop("CUTBRIDGE_HOME", None)
+        old_home = Path(self.temp.name) / "old-clone" / "work" / "bridge"
+        sidecar = Path(self.temp.name) / "CutBridge.home"
+        sidecar.write_text(str(old_home), "utf-8")
+        with patch.object(bridge_module, "sidecar_path", return_value=sidecar):
+            listed = self.memory("list")
+        joined = "\n".join(listed.get("warnings", []))
+        self.assertIn(str(old_home.parent / "memory"), joined)
+        self.assertIn("CUTBRIDGE_MEMORY", joined)
+        # Also warns when a stale heartbeat in this folder came from a moved home, even with no sidecar.
+        missing_sidecar = Path(self.temp.name) / "missing" / "CutBridge.home"
+        moved_home = Path(self.temp.name) / "moved-clone" / "work" / "bridge"
+        write_json(self.bridge.home / "heartbeat.json", {"connector": "VEGAS", "version": bridge_module.EXPECTED_CONNECTOR,
+                   "updated_utc": "2020-01-01T00:00:00Z", "busy": False, "home": str(moved_home)})
+        with patch.object(bridge_module, "sidecar_path", return_value=missing_sidecar):
+            moved = self.memory("list")
+        self.assertIn(str(moved_home.parent / "memory"), "\n".join(moved.get("warnings", [])))
+        # Pinning CUTBRIDGE_MEMORY suppresses the moved-home warning.
+        os.environ["CUTBRIDGE_MEMORY"] = str(Path(self.temp.name) / "pinned")
+        with patch.object(bridge_module, "sidecar_path", return_value=sidecar):
+            pinned = self.memory("list")
+        self.assertNotIn("warnings", pinned)
+
+
+if __name__ == "__main__":
+    unittest.main()

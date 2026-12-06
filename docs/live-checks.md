@@ -48,7 +48,7 @@ Fixtures (in `work/live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
 | 15 | Render started from the VEGAS UI (REL-16) | Render from File > Render As while the connector is idle; read `cutbridge_status`. | Record the state: it must not claim `ready` during the render. |
 | 16 | Window at 100/125/150 % (UX-08/09, REL-19) | Change Windows scaling, reopen the window, read the DPI probe line; Tab, Space, Enter on the buttons and chips; note the thread id logged for `RenderProgress`. | Record awareness, clipping, keyboard behaviour and the thread id. |
 | 17 | Modal-dialog format (PROTO-05) | Do this last. Ask for `add_clips` with `png_in_mov.mov`. | The server refuses it before import. If you force it through, VEGAS opens a modal dialog: click it away and note what happened. |
-| 18 | Live scripts | `python scripts/smoke-vegas.py --edit-empty-project`, then `verify-render.py`, `verify-targets.py`, `verify-creative.py --rush <a clip> --sections audio` | `connection: passed`; no section skipped without a `SKIPPED:` line. |
+| 18 | Live scripts | `python scripts/smoke-vegas.py --edit-empty-project`, then `verify-render.py`, `verify-targets.py`, `verify-creative.py --rush <a clip> --sections audio` | `connection: passed`; no section skipped without a `SKIPPED:` line. With `export_mode: approval` (default), each script prints a notice at startup and prompts when a render waits for Export in the CutBridge panel. |
 | 19 | GPU encoder (REL-22) | Render the same project with an NVENC template and a CPU one. | NVENC is clearly faster; record both durations and the real-time factor. |
 
 ## Re-check session (after the Lot 3b fixes)
@@ -102,6 +102,31 @@ user supplied.
 | Styles, groups, wrap | `style: bold`, `words_per_cue: 3`, a 70-character cue with the default `max_line_chars`. | Yellow Arial Black; groups of three words one after another; the long cue on two centred lines. |
 | Refusals and undo | `video_track: 0` (the clip's track) with a cue over the clip; then one Ctrl+Z after a successful batch. | Refused, nothing changed; Ctrl+Z removes every subtitle and the track. |
 | Render | Render 10 s and run `cutbridge_check_render`. | Subtitles in the frames, `ok` true, no black interval. |
+
+## Open checks after the 2026-11-12 review (subtitles, generators, accessibility)
+
+Still not run in VEGAS. A disposable empty project, the installed connector of
+the current sources, `export_mode` approval (every render waits for the user
+in the panel; the agent never turns auto export on) and the user's
+`media_transfer`: snapshots are measured as numbers (`cutbridge_frame_stats`,
+pixel bounding boxes through FFmpeg), not opened. Read `get_project detail`
+before and after each write: events not targeted keep their start, length,
+fades, effects and pan/crop. Change nothing in code on a supposition: fix only
+what a check shows.
+
+| Check | How | Expected / record |
+|---|---|---|
+| Subtitle positions | Projects 1920x1080 and 1080x1920; over a white and a black Solid Color; `vegas_add_subtitles` with a short cue and a 70-character cue at `position` `bottom`, `center`, `top`; `vegas_snapshot` at each. | Text box in the lower, middle and upper third; the long cue on two centred lines inside the frame. Record the box and the luma contrast of text against its surroundings. If `top` and `bottom` are swapped, `subtitles.POSITIONS` is the fix. |
+| Title typed in VEGAS | The user types a title in Titles & Text. `vegas_list_effects event_id`; `vegas_set_effect generator:true text` alone, then with `font` and `size`. | Read; `text` alone refused ("font and size could not be read"), revision unchanged; with both it is written. |
+| Generator preset | `vegas_set_effect generator:true preset` on a title and on a solid colour. | The preset read back in `list_effects`; record what the drawn colour is. |
+| Keyframed generator parameter | The user keyframes a title's colour in VEGAS; `list_effects` then `set_effect parameters` on it. | `keyframes` listed; record what the write does to them. |
+| Render of an edited title | Render a region holding it (approved in the panel), then `cutbridge_check_render`. | `ok` true; the new text in a frame. |
+| Shared solid colour | Split a Solid Color; `set_effect generator:true` without, then with `include_shared`. | Refused, then `shared_events: 2`. |
+| Keyboard and focus | Tab, Shift+Tab, Space and Enter through the CutBridge window. | Every control reachable with a visible focus ring. |
+| Checked state | With PowerShell UI Automation (`System.Windows.Automation`), read the `TogglePattern` state of the `Raw` and `Warnings and errors` chips before and after clicking each, then click back. Never the auto export, encoder, frame rate or keep-media chips: they are the user's settings. | Record whether the state follows the chip. If not, `Chip` needs an accessible state and a StateChange notification. |
+| Narrator | The user listens while focusing and toggling those two chips. | Record what is announced (name, role, on or off). |
+| High contrast | The user turns Windows high contrast on, opens the window, then turns it off. | System colours; focus ring visible; record any text that disappears. |
+| A baked clip in VEGAS | Import an `identity` bake of an SDR source and of a PQ-tagged source (8-bit test pictures); `vegas_probe_media`, a snapshot of each. | Record what VEGAS reports for each and the snapshot's `frame_stats` against the source's. Tags alone prove no HDR fidelity. |
 
 ## After the session
 

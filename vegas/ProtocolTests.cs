@@ -137,6 +137,15 @@ namespace CutBridge.VegasConnector
                     Assert(Protocol.ResolveHome(@"\\nas\share\bridge", directory) == @"\\nas\share\bridge", "operator home may be a network share (trusted setting)");
                     Assert(Protocol.SidecarHome(directory) == "", "sidecar text readable (empty here)");
                     Assert(Protocol.SidecarHome(Path.Combine(directory, "nowhere")) == null, "missing sidecar reads as null");
+                    // C7: a sidecar naming ...\work\bridge without a sibling cutbridge folder is flagged.
+                    string fakeRepo = Path.Combine(directory, "repo"), fakeBridge = Path.Combine(fakeRepo, "work", "bridge");
+                    Directory.CreateDirectory(fakeBridge);
+                    Assert(Protocol.SidecarHomeProblem(fakeBridge, Directory.Exists) != null && Protocol.SidecarHomeProblem(fakeBridge, Directory.Exists).Contains("Install-Vegas.ps1"),
+                        "work\\bridge sidecar without sibling cutbridge folder is refused");
+                    Directory.CreateDirectory(Path.Combine(fakeRepo, "cutbridge"));
+                    Assert(Protocol.SidecarHomeProblem(fakeBridge, Directory.Exists) == null, "work\\bridge sidecar with sibling cutbridge folder passes");
+                    Assert(Protocol.SidecarHomeProblem(directory, Directory.Exists) == null, "custom non-work\\bridge folder passes");
+                    Assert(Protocol.SidecarHomeProblem(Path.Combine(directory, "missing-dir"), Directory.Exists).Contains("not found"), "missing sidecar folder refused");
                     string path = Path.Combine(directory, id + ".json");
                     Protocol.WriteAtomic(path, Protocol.Reply(id, "running", null, null));
                     Assert(Protocol.ResponseState(path) == "running", "state read from the file prefix");
@@ -186,6 +195,11 @@ namespace CutBridge.VegasConnector
                     new string[] { "Vegas.Class1", "5 % - projet été.veg - VEGAS Pro 23.0", "5", "render" },
                     new string[] { "Vegas.Class1", "12% - プロジェクト.veg - VEGAS Pro 23.0", "12", "render" },
                     new string[] { "Vegas.Class1", "0% (2 of 108) - Opening project", "0", "loading" },
+                    new string[] { "Vegas.Class1", "42% - Building peaks - VEGAS Pro 23.0", "42", "loading" },
+                    new string[] { "Vegas.Class1", "15% - Building peak files", "15", "loading" },
+                    new string[] { "Vegas.Class1", "0% - Opening project - VEGAS Pro 23.0", "0", "loading" },
+                    new string[] { "Vegas.Class1", "37% - opening-scene.veg - VEGAS Pro 23.0", "37", "render" },
+                    new string[] { "Vegas.Class1", "37% - building-montage.veg - VEGAS Pro 23.0", "37", "render" },
                     new string[] { "Vegas.Class1", "lot3-test.veg - VEGAS Pro 23.0", null, null },
                     new string[] { "Vegas.Class1", "Preferences", null, null },
                     new string[] { "#32770", "Preferences", null, null },

@@ -102,6 +102,21 @@ class MediaTests(unittest.TestCase):
         self.assertGreaterEqual(min(window["times"]), 4)
         self.assertLess(max(window["times"]), 6)
 
+    def test_contact_sheet_can_write_to_an_output_path(self):
+        out_dir = Path(self.temp.name) / "sheets"
+        out_dir.mkdir(exist_ok=True)
+        first_out = out_dir / "contact-1.jpg"
+        second_out = out_dir / "contact-2.jpg"
+        saved = self.call("cutbridge_contact_sheet", count=4, columns=2, tile_width=120, output=str(first_out))
+        self.assertEqual(saved["path"], str(first_out))
+        self.assertTrue(first_out.is_file())
+        self.assertEqual(first_out.stat().st_size, saved["bytes"])
+        with self.assertRaisesRegex(ToolError, "file exists"):
+            self.call("cutbridge_contact_sheet", count=4, columns=2, tile_width=120, output=str(first_out))
+        again = self.call("cutbridge_contact_sheet", count=4, columns=2, tile_width=120, output=str(second_out))
+        self.assertEqual((again["path"], again["cached"]), (str(second_out), True))
+        self.assertEqual(second_out.read_bytes(), first_out.read_bytes())
+
     def test_audio_levels_show_the_silence(self):
         compact = self.call("cutbridge_audio_levels", window=1)
         self.assertNotIn("levels", compact)
@@ -408,6 +423,28 @@ class MultiStreamTests(unittest.TestCase):
         self.assertEqual(check["audio_stream_count"], 2)
         self.assertTrue(any("audio streams" in text for text in check["warnings"]))
 
+    def test_info_reports_stream_tags_and_disposition(self):
+        for ext, title_key in (("mkv", "title"), ("mp4", "name")):
+            tagged = self.base / f"tagged.{ext}"
+            ffmpeg("-f", "lavfi", "-i", "color=c=black:s=64x36:r=30:d=1",
+                   "-f", "lavfi", "-i", "sine=f=440:d=1", "-f", "lavfi", "-i", "sine=f=880:d=1",
+                   "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                   "-metadata:s:a:0", "title=Game Audio", "-metadata:s:a:0", "language=eng",
+                   "-metadata:s:a:1", "title=Mic", "-metadata:s:a:1", "language=fre",
+                   "-disposition:a:0", "default", "-disposition:a:1", "comment",
+                   "-c:v", "mpeg4", "-c:a", "aac", str(tagged))
+            meta = media.info(tagged, self.cache)
+            audio = [stream for stream in meta["streams"] if stream["type"] == "audio"]
+            with self.subTest(ext=ext):
+                self.assertEqual(audio[0]["tags"].get(title_key), "Game Audio")
+                self.assertEqual(audio[0]["tags"].get("language"), "eng")
+                self.assertIn("default", audio[0]["disposition"])
+                self.assertEqual(audio[1]["tags"].get(title_key), "Mic")
+                self.assertEqual(audio[1]["tags"].get("language"), "fre")
+                self.assertIn("comment", audio[1]["disposition"])
+                if ext == "mp4":
+                    self.assertIn("handler_name", audio[0]["tags"])
+
 
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
 class ContactSheetTests(unittest.TestCase):
@@ -471,6 +508,186 @@ class ContactSheetTests(unittest.TestCase):
         self.assertEqual(main.count("-i"), 36)
         self.assertEqual(sheet["tiles"], 36)
         self.assertNotIn("select=", " ".join(main))
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class ContactSheetPassageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.base = Path(cls.temp.name)
+        cls.bridge = Bridge(cls.base / "bridge")
+        cls.cache = cls.bridge.media_cache()
+        # 59.94 fps MP4 with a 440 Hz tone starting mid-range at 2.0 s.
+        cls.ntsc_mp4 = cls.base / "ntsc.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=60000/1001:d=6",
+               "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*gte(t,2.0)':s=48000:d=6",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.ntsc_mp4))
+        # 59.94 fps MKV (ms PTS rounding, AAC priming delay, container duration > last video frame), tone from 1.5 s.
+        cls.ntsc_mkv = cls.base / "ntsc.mkv"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=60000/1001:d=4",
+               "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*gte(t,1.5)':s=48000:d=4",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.ntsc_mkv))
+        # Exact 30 fps MP4 with a 440 Hz tone starting at 1.5 s.
+        cls.exact30 = cls.base / "exact30.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=6",
+               "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*440*t)*gte(t,1.5)':s=48000:d=6",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.exact30))
+        # Exact 24 fps video-only MP4 (no sound stream, also tests fps > 24 refusal).
+        cls.video_only_24 = cls.base / "silent24.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=24:d=2", "-c:v", "mpeg4", "-q:v", "3", str(cls.video_only_24))
+        # VFR file with no frames between 8 s and 12 s.
+        cls.gap = cls.base / "gap.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=14,select='lt(t,8)+gte(t,12)'",
+               "-fps_mode", "vfr", "-c:v", "mpeg4", "-q:v", "3", str(cls.gap))
+        # Video ends at 2 s while audio continues to 4 s (container duration 4 s).
+        cls.audio_tail = cls.base / "audio_tail.mkv"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2",
+               "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(cls.audio_tail))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def call(self, path, **arguments):
+        return self.bridge.call("cutbridge_contact_sheet", {"path": str(path), **arguments})
+
+    def test_fps_tile_count_spacing_and_audio_levels_on_59_94_and_exact_rate(self):
+        half_ntsc = 0.5 * 1001 / 60000
+        sheet = self.call(self.ntsc_mp4, start=0.0, end=3.0, fps=12, columns=6, tile_width=120)
+        self.assertEqual((sheet["tiles"], sheet["columns"], sheet["rows"], sheet["fps"]), (36, 6, 6, 12))
+        self.assertEqual(sheet["labels_burned"], media.FONT.is_file())
+        self.assertIsNone(sheet["next_start"])
+        self.assertEqual(len(sheet["times"]), 36)
+        for k, observed in enumerate(sheet["times"]):
+            self.assertAlmostEqual(observed, k / 12, delta=half_ntsc + 0.0006, msg=f"ntsc_mp4 tile {k}")
+        self.assertEqual(len(sheet["levels_db"]), 36)
+        self.assertTrue(all(v is None or v < -60 for v in sheet["levels_db"][:23]), sheet["levels_db"][:25])
+        self.assertTrue(all(v is not None and -15 < v < -5 for v in sheet["levels_db"][24:]), sheet["levels_db"][23:])
+        self.assertIsInstance(sheet["notes"], str)
+
+        mkv = self.call(self.ntsc_mkv, start=0.0, end=2.5, fps=12, columns=6, tile_width=120, labels=False)
+        self.assertEqual((mkv["tiles"], mkv["fps"]), (30, 12))
+        self.assertIsNone(mkv["next_start"])
+        for k, observed in enumerate(mkv["times"]):
+            self.assertAlmostEqual(observed, k / 12, delta=half_ntsc + 0.001, msg=f"ntsc_mkv tile {k}")
+        self.assertEqual(len(mkv["levels_db"]), 30)
+        self.assertTrue(all(v is None or v < -60 for v in mkv["levels_db"][:17]), mkv["levels_db"][:20])
+        self.assertTrue(all(v is not None and -15 < v < -5 for v in mkv["levels_db"][18:]), mkv["levels_db"][17:])
+
+        exact = self.call(self.exact30, start=0.5, end=2.5, fps=10, columns=5, tile_width=120, labels=False)
+        self.assertEqual((exact["tiles"], exact["columns"], exact["rows"], exact["fps"]), (20, 5, 4, 10))
+        self.assertIsNone(exact["next_start"])
+        for k, observed in enumerate(exact["times"]):
+            self.assertAlmostEqual(observed, 0.5 + k / 10, delta=0.5 / 30 + 0.0006, msg=f"exact30 tile {k}")
+        self.assertEqual(len(exact["levels_db"]), 20)
+        self.assertTrue(all(v is None or v < -60 for v in exact["levels_db"][:9]), exact["levels_db"][:12])
+        self.assertTrue(all(v is not None and -15 < v < -5 for v in exact["levels_db"][10:]), exact["levels_db"][9:])
+
+    def test_chaining_next_start_covers_range_with_no_repeat_and_no_hole(self):
+        half_ntsc = 0.5 * 1001 / 60000
+        # 59.94 fps at 12 fps across two pages: [0, 3) + [3, 5.5) = 66 tiles.
+        p1 = self.call(self.ntsc_mp4, start=0.0, end=5.5, fps=12, columns=6, tile_width=100, labels=False)
+        self.assertEqual((p1["tiles"], p1["next_start"]), (36, 3.0))
+        p2 = self.call(self.ntsc_mp4, start=p1["next_start"], end=5.5, fps=12, columns=6, tile_width=100, labels=False)
+        self.assertEqual(p2["tiles"], 30)
+        self.assertIsNone(p2["next_start"])
+        combined = p1["times"] + p2["times"]
+        self.assertEqual(len(combined), 66)
+        self.assertTrue(all(b > a for a, b in zip(combined, combined[1:])), combined)
+        for k, observed in enumerate(combined):
+            self.assertAlmostEqual(observed, k / 12, delta=half_ntsc + 0.0006)
+        self.assertAlmostEqual(p2["times"][0] - p1["times"][-1], 1 / 12, delta=1001 / 60000 + 0.001)
+
+        # 59.94 fps at a non-divisor rate (7 fps) across two pages over [0, 6).
+        q1 = self.call(self.ntsc_mp4, start=0.0, end=6.0, fps=7, columns=6, tile_width=100, labels=False)
+        self.assertEqual(q1["tiles"], 36)
+        self.assertAlmostEqual(q1["next_start"], 36 / 7, delta=1e-5)
+        q2 = self.call(self.ntsc_mp4, start=q1["next_start"], end=6.0, fps=7, columns=6, tile_width=100, labels=False)
+        self.assertEqual(q2["tiles"], 6)
+        self.assertIsNone(q2["next_start"])
+        q_all = q1["times"] + q2["times"]
+        self.assertTrue(all(b > a for a, b in zip(q_all, q_all[1:])), q_all)
+        for k, observed in enumerate(q_all):
+            self.assertAlmostEqual(observed, k / 7, delta=half_ntsc + 0.0006)
+
+        # Exact 30 fps at 30 fps across two pages: every frame once, none skipped.
+        e1 = self.call(self.exact30, start=0.0, end=2.0, fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual((e1["tiles"], e1["next_start"]), (36, 1.2))
+        e2 = self.call(self.exact30, start=e1["next_start"], end=2.0, fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual(e2["tiles"], 24)
+        self.assertIsNone(e2["next_start"])
+        self.assertEqual(e1["times"] + e2["times"], [round(k / 30, 3) for k in range(60)])
+
+        # 59.94 fps MKV chained to EOF (container duration 4.021 > last video frame 3.987): never returns an empty next_start.
+        start, mkv_times, pages = 0.0, [], 0
+        while start is not None:
+            page = self.call(self.ntsc_mkv, start=start, fps=30, columns=6, tile_width=100, labels=False)
+            self.assertEqual(len(page["levels_db"]), page["tiles"])
+            mkv_times.extend(page["times"])
+            start = page["next_start"]
+            pages += 1
+            self.assertLessEqual(pages, 5)
+        self.assertEqual(len(mkv_times), 120)
+        self.assertTrue(all(b > a for a, b in zip(mkv_times, mkv_times[1:])))
+
+    def test_a_start_between_frames_still_reaches_the_last_frame(self):
+        # 37 frames at 30 fps: from start 0.01 the second sheet's only frame (1.2 s) lies just before its start.
+        clip = self.base / "frames37.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30", "-frames:v", "37", "-c:v", "mpeg4", "-q:v", "3", str(clip))
+        first = self.call(clip, start=0.01, fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual(first["tiles"], 36)
+        self.assertIsNotNone(first["next_start"])
+        last = self.call(clip, start=first["next_start"], fps=30, columns=6, tile_width=100, labels=False)
+        self.assertEqual((last["times"], last["next_start"]), ([1.2], None))
+        # A span shorter than a frame shows the frame nearest its start instead of refusing.
+        self.assertEqual(self.call(self.exact30, start=0.005, end=0.025, fps=10, labels=False)["times"], [0.0])
+
+    def test_video_only_file_omits_levels_db_and_explains_in_notes(self):
+        sheet = self.call(self.video_only_24, start=0.0, end=1.0, fps=12, columns=4, tile_width=120, labels=False)
+        self.assertEqual((sheet["tiles"], sheet["fps"]), (12, 12))
+        self.assertIsNone(sheet["next_start"])
+        self.assertNotIn("levels_db", sheet)
+        self.assertIsInstance(sheet["notes"], str)
+        self.assertIn("audio", sheet["notes"].lower())
+
+    def test_fps_refusals_name_the_fix(self):
+        with self.assertRaisesRegex(ToolError, "not both") as err:
+            self.call(self.exact30, fps=12, count=8)
+        self.assertIn("omit", str(err.exception))
+        with self.assertRaisesRegex(ToolError, "not both"):
+            media.contact_sheet(self.exact30, self.cache, fps=12, count=8)
+
+        with self.assertRaisesRegex(ToolError, "24") as err:
+            self.call(self.video_only_24, fps=25)
+        self.assertIn("fps <=", str(err.exception))
+
+        for label, path, start, end, rate in (
+            ("sub-frame span", self.exact30, 0.018, 0.030, 10),
+            ("vfr gap", self.gap, 9.0, 11.0, 6),
+            ("audio-only tail", self.audio_tail, 2.5, 3.5, 6),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ToolError, "(?i)no video frame") as err:
+                    self.call(path, start=start, end=end, fps=rate, labels=False)
+                self.assertRegex(str(err.exception), "widen|move")
+
+    def test_fps_is_part_of_the_cache_key(self):
+        slow = self.call(self.exact30, start=0.0, end=2.0, fps=6, columns=4, tile_width=100, labels=False)
+        fast = self.call(self.exact30, start=0.0, end=2.0, fps=12, columns=4, tile_width=100, labels=False)
+        self.assertEqual((slow["tiles"], fast["tiles"]), (12, 24))
+        self.assertNotEqual(slow["path"], fast["path"])
+        self.assertEqual((slow["cached"], fast["cached"]), (False, False))
+        again = self.call(self.exact30, start=0.0, end=2.0, fps=12, columns=4, tile_width=100, labels=False)
+        self.assertTrue(again["cached"])
+        self.assertEqual(again["path"], fast["path"])
+
+    def test_reply_without_fps_is_unchanged(self):
+        sheet = self.call(self.ntsc_mp4, start=0.0, end=3.0, count=4, columns=2, tile_width=120, labels=False)
+        for key in ("fps", "next_start", "levels_db", "notes"):
+            self.assertNotIn(key, sheet)
+        self.assertEqual(sheet["tiles"], 4)
 
 
 class CacheTests(unittest.TestCase):
@@ -615,6 +832,27 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(fresh.exists(), "a builder may still be writing it")
         self.assertTrue(lookalike.exists(), "not a CutBridge staging name")
+
+    def test_a_video_is_published_cached_and_pruned_like_an_image(self):
+        key = "c" * 24
+
+        def build(base):
+            clip = base.with_suffix(".mp4")
+            clip.write_bytes(b"v" * 1000)
+            return {"kind": "video", "path": str(clip)}
+
+        result = media._cached(self.cache, key, build)
+        self.assertEqual((result["path"], result["bytes"], result["cached"]), (str(self.cache / f"{key}.mp4"), 1000, False))
+        self.assertEqual(sorted(path.name for path in self.cache.iterdir()), [f"{key}.json", f"{key}.mp4"], "no staging file left")
+        self.assertTrue(media._cached(self.cache, key, build)["cached"])
+        old = self.cache / f".{'5' * 24}-{'6' * 32}.mp4"   # a staging clip a crash left
+        old.write_bytes(b"x")
+        os.utime(old, (1000, 1000))
+        for suffix in (".json", ".mp4"):
+            os.utime(self.cache / f"{key}{suffix}", (1000, 1000))
+        with patch.object(media, "CACHE_LIMIT", 1500):
+            self.entry("a")
+        self.assertFalse((self.cache / f"{key}.mp4").exists() or old.exists())
 
     def test_a_failed_build_leaves_no_staging_file(self):
         def build(base):
@@ -793,6 +1031,30 @@ class WindowTests(unittest.TestCase):
             with patch.object(media, "info", return_value=long_meta), self.assertRaisesRegex(ToolError, "windows"):
                 media.audio_levels(source, Path(folder) / "cache")
 
+    def test_too_many_windows_error_reports_smallest_accepted_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "long.wav"
+            source.write_bytes(b"x")
+            cache = Path(folder) / "cache"
+            meta = {"duration": 10537.0, "streams": [{"type": "audio"}]}
+            with patch.object(media, "info", return_value=meta), self.assertRaisesRegex(ToolError, r"10\.6"):
+                media.audio_levels(source, cache, window=10.0)
+            stdout = b"frame:0 pts:0 pts_time:0\nlavfi.astats.Overall.RMS_level=-20.0\n"
+            with patch.object(media, "info", return_value=meta), patch.object(media, "_tool", return_value="ffmpeg"), \
+                    patch.object(media, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, b"")):
+                self.assertEqual(media.audio_levels(source, cache, window=10.6)["window"], 10.6)
+            # 2300.0 / 2.3 is 1000.0000000000001 in binary float: automatic mode and error hint must avoid it.
+            edge = {"duration": 2300.0, "streams": [{"type": "audio"}]}
+            with patch.object(media, "info", return_value=edge), patch.object(media, "_tool", return_value="ffmpeg"), \
+                    patch.object(media, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, b"")):
+                auto = media.audio_levels(source, cache)
+            self.assertEqual(auto["window"], 2.4)
+            with patch.object(media, "info", return_value=edge), self.assertRaisesRegex(ToolError, r"2\.4"):
+                media.audio_levels(source, cache, window=1.0)
+            over_cap = {"duration": 100000.0, "streams": [{"type": "audio"}]}
+            with patch.object(media, "info", return_value=over_cap), self.assertRaisesRegex(ToolError, r"60000"):
+                media.audio_levels(source, cache)
+
 
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
 class AnalysisToolTests(unittest.TestCase):
@@ -837,6 +1099,22 @@ class AnalysisToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "not before the end"):
             self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.square), "time": 5}]})
 
+    def test_frame_sheet_can_write_to_an_output_path(self):
+        out_dir = Path(self.temp.name) / "saved-sheets"
+        out_dir.mkdir(exist_ok=True)
+        first_out = out_dir / "board-1.jpg"
+        second_out = out_dir / "board-2.jpeg"
+        items = [{"path": str(self.pattern), "time": 1}, {"path": str(self.square), "time": 2}]
+        saved = self.bridge.call("cutbridge_frame_sheet", {"columns": 2, "items": items, "output": str(first_out)})
+        self.assertEqual(saved["path"], str(first_out))
+        self.assertTrue(first_out.is_file())
+        self.assertEqual(first_out.stat().st_size, saved["bytes"])
+        with self.assertRaisesRegex(ToolError, "file exists"):
+            self.bridge.call("cutbridge_frame_sheet", {"columns": 2, "items": items, "output": str(first_out)})
+        again = self.bridge.call("cutbridge_frame_sheet", {"columns": 2, "items": items, "output": str(second_out)})
+        self.assertEqual((again["path"], again["cached"]), (str(second_out), True))
+        self.assertEqual(second_out.read_bytes(), first_out.read_bytes())
+
     def test_detect_finds_cuts_flash_frames_and_silences(self):
         scenes = self.bridge.call("cutbridge_detect", {"path": str(self.cuts), "kind": "scenes"})
         times = [change["time"] for change in scenes["changes"]]
@@ -867,10 +1145,141 @@ class AnalysisToolTests(unittest.TestCase):
         moving = self.bridge.call("cutbridge_compare", {"path": str(self.pattern), "time": 1.4, "reference": str(self.pattern),
                                                          "reference_time": 1.5, "search": 0.3})
         self.assertAlmostEqual(moving["best_time"], 1.5, delta=0.001)
+        self.assertAlmostEqual(moving["reference_observed_time"], 1.5, delta=0.001)
         self.assertAlmostEqual(moving["offset"], 0.1, delta=0.001)
         self.assertFalse(moving["weak"])
         static = self.bridge.call("cutbridge_compare", {"path": str(self.gray), "time": 1, "reference": str(self.gray), "reference_time": 0.5})
         self.assertTrue(static["weak"])  # every frame matches equally
+
+    def test_compare_selects_nearest_reference_frame_and_reports_observed_time(self):
+        base = Path(self.temp.name)
+        clip = base / "fps60_15f.mp4"  # 15 frames at 60 fps: frame 1 is 0.016667 s (round3: 0.017), frame 2 is 0.033333 s (0.033)
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=60:d=1", "-vf", "trim=end_frame=15,setpts=N/(60*TB)",
+               "-c:v", "mpeg4", "-q:v", "2", str(clip))
+        for requested, expected in ((0.017, 0.017), (0.0167, 0.017), (0.033, 0.033), (0.245, 0.233)):
+            with self.subTest(reference_time=requested):
+                result = self.bridge.call("cutbridge_compare", {"path": str(clip), "time": 0.0, "reference": str(clip),
+                                                                 "reference_time": requested, "search": 0.5})
+                self.assertAlmostEqual(result["best_time"], expected, delta=0.001)
+                self.assertAlmostEqual(result["reference_observed_time"], expected, delta=0.001)
+
+    def test_compare_reads_the_reference_at_59_94_fps(self):
+        # At 60000/1001 fps FFmpeg's constant-rate output repeats a picture; the reference window must not receive it.
+        clip = Path(self.temp.name) / "ntsc.mkv"   # Matroska rounds timestamps to the millisecond, hence irregular
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:r=60000/1001:d=1", "-f", "lavfi", "-i", "sine=f=440:d=1",
+               "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", str(clip))
+        for index in range(3, 13):
+            at = index * 1001 / 60000
+            with self.subTest(frame=index):
+                result = self.bridge.call("cutbridge_compare", {"path": str(clip), "time": round(at, 3), "reference": str(clip),
+                                                                 "reference_time": round(at + 0.0004, 4), "search": 0.1})
+                self.assertAlmostEqual(result["reference_observed_time"], at, delta=0.001)
+                self.assertAlmostEqual(result["best_time"], at, delta=0.001)
+
+    def test_compare_handles_negative_ssim_without_shifting_labels(self):
+        base = Path(self.temp.name)
+        ref = base / "checker.png"
+        vid = base / "checker_seq.mp4"
+        ffmpeg("-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=1,geq=lum='255*mod(floor(X/20)+floor(Y/20),2)':cb=128:cr=128",
+               "-frames:v", "1", str(ref))
+        # Frame 0 (0.000): inverted checker (negative SSIM vs ref), Frame 1 (0.033): gray, Frame 2 (0.067): exact checker, Frame 3 (0.100): gray.
+        ffmpeg("-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=1,geq=lum='255*(1-mod(floor(X/20)+floor(Y/20),2))':cb=128:cr=128",
+               "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=1",
+               "-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=1,geq=lum='255*mod(floor(X/20)+floor(Y/20),2)':cb=128:cr=128",
+               "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=1",
+               "-filter_complex", "[0]trim=end_frame=1,setpts=PTS-STARTPTS[f0];[1]trim=end_frame=1,setpts=PTS-STARTPTS[f1];"
+                                  "[2]trim=end_frame=1,setpts=PTS-STARTPTS[f2];[3]trim=end_frame=1,setpts=PTS-STARTPTS[f3];"
+                                  "[f0][f1][f2][f3]concat=n=4:v=1,setpts=N/(30*TB)[v]",
+               "-map", "[v]", "-r", "30", "-c:v", "mpeg4", "-q:v", "2", str(vid))
+        result = self.bridge.call("cutbridge_compare", {"path": str(vid), "time": 0.067, "reference": str(ref),
+                                                        "reference_time": 0.0, "search": 0.5})
+        self.assertAlmostEqual(result["best_time"], 0.067, delta=0.001)
+        self.assertEqual(len(result["frames"]), 4, result["frames"])
+        self.assertLess(result["frames"][0]["ssim"], 0)
+        self.assertEqual(result["reference_observed_time"], 0.0)
+
+
+class CompareAlignmentTests(unittest.TestCase):
+    def test_compare_refuses_showinfo_ssim_count_or_index_mismatch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            clip, still = base / "clip.mp4", base / "still.png"
+            clip.write_bytes(b"x")
+            still.write_bytes(b"x")
+            clip_meta = {"duration": 1.0, "streams": [{"type": "video", "fps": 30.0}]}
+            still_meta = {"duration": None, "streams": [{"type": "video", "codec": "png"}]}
+            fake_info = lambda path, cache: still_meta if Path(path) == still else clip_meta
+            stderr = (b"[Parsed_showinfo_2 @ 0000] n:   0 pts:    0 pts_time:0\n"
+                      b"[Parsed_showinfo_2 @ 0000] n:   1 pts:  100 pts_time:0.033333\n"
+                      b"[Parsed_showinfo_2 @ 0000] n:   2 pts:  200 pts_time:0.066667\n")
+            cases = (
+                ("fewer ssim scores than showinfo frames", b"n:1 Y:0.500000 All:0.500000 (3.0)\nn:2 Y:0.990000 All:0.990000 (20.0)\n"),
+                ("skipped ssim frame index", b"n:1 Y:0.500000 All:0.500000 (3.0)\nn:3 Y:0.990000 All:0.990000 (20.0)\nn:4 Y:0.400000 All:0.400000 (2.0)\n"),
+                ("unparsed ssim line", b"n:1 Y:0.500000 All:0.500000 (3.0)\nn:2 Y:nan All:nan (nan)\nn:3 Y:0.990000 All:0.990000 (20.0)\n"),
+            )
+            for label, stdout in cases:
+                with self.subTest(case=label), patch.object(media, "info", side_effect=fake_info), \
+                        patch.object(media, "_tool", return_value="ffmpeg"), \
+                        patch.object(media, "_run", return_value=subprocess.CompletedProcess([], 0, stdout, stderr)):
+                    with self.assertRaisesRegex(ToolError, "mismatch"):
+                        media.compare(clip, base / "cache", time=0.05, reference=still, reference_time=0.0, search=0.1)
+
+
+def white_box(image, left=0, top=0, width=None, height=None):
+    """(width, height) of the near-white pixels' bounding box in a region of an image, decoded by ffmpeg."""
+    size = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(image)],
+                          capture_output=True, text=True, check=True).stdout.strip().split(",")
+    full_width, full_height = int(size[0]), int(size[1])
+    data = subprocess.run([FFMPEG, "-v", "error", "-i", str(image), "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                          capture_output=True, check=True).stdout
+    found = [(x, y) for y in range(top, top + (height or full_height)) for x in range(left, left + (width or full_width))
+             if data[y * full_width + x] > 200]
+    xs, ys = [x for x, _ in found], [y for _, y in found]
+    return max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+
+
+def white_source(path, size, sar=None):
+    ffmpeg("-f", "lavfi", "-i", f"color=c=white:s={size}:r=30:d=1", *(["-vf", f"setsar={sar}"] if sar else []), "-c:v", "mpeg4", "-q:v", "2", str(path))
+    return path
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class DisplayAspectTests(unittest.TestCase):
+    """Pictures keep their display shape. A source with non-square pixels (160x90 stored, shown 32:9) was stretched to 16:9."""
+    # name: (stored size, sample aspect ratio, picture in a 320x180 cell, picture 320 wide)
+    SOURCES = {"wide": ("160x90", None, (320, 180), (320, 180)), "portrait": ("90x160", None, (101, 180), (320, 568)),
+               "four_three": ("120x90", None, (240, 180), (320, 240)), "anamorphic": ("160x90", "2/1", (320, 90), (320, 90))}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        base = Path(cls.temp.name)
+        cls.paths = {name: white_source(base / f"{name}.mp4", size, sar) for name, (size, sar, _, _) in cls.SOURCES.items()}
+        cls.bridge = Bridge(base / "bridge")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_info_reports_the_pixel_and_display_shapes(self):
+        anamorphic = media.info(self.paths["anamorphic"], self.bridge.media_cache())["streams"][0]
+        self.assertEqual((anamorphic["sar"], anamorphic["dar"]), ("2:1", "32:9"))
+
+    def test_a_frame_sheet_cell_shows_the_display_shape(self):
+        for name, path in self.paths.items():
+            sheet = self.bridge.call("cutbridge_frame_sheet", {"labels": False, "items": [{"path": str(path), "time": 0.5}]})
+            self.assertEqual((sheet["width"], sheet["height"]), (320, 180), name)
+            shown = white_box(sheet["path"])
+            expected = self.SOURCES[name][2]
+            self.assertTrue(abs(shown[0] - expected[0]) <= 2 and abs(shown[1] - expected[1]) <= 2, (name, shown, expected))
+
+    def test_frames_and_contact_sheets_have_the_display_shape_and_even_sizes(self):
+        for name, path in self.paths.items():
+            expected = self.SOURCES[name][3]
+            frame = self.bridge.call("cutbridge_extract_frame", {"path": str(path), "time": 0.5, "width": 320})
+            sheet = self.bridge.call("cutbridge_contact_sheet", {"path": str(path), "count": 1, "columns": 1, "tile_width": 320, "labels": False})
+            self.assertEqual(((frame["width"], frame["height"]), (sheet["width"], sheet["height"])), (expected, expected), name)
+            self.assertEqual(frame["height"] % 2, 0, name)
 
 
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)

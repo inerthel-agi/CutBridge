@@ -24,7 +24,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .bridge import publish_new, write_json
-from .schemas import ToolError, within_output_root
+from .schemas import ToolError, output_path, within_output_root
 
 CACHE_LIMIT = 512 * 1024 * 1024
 MAX_WINDOWS = 1000
@@ -32,13 +32,15 @@ FONT = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf"
 SHOWINFO = re.compile(r"Parsed_showinfo_\d+ @ \w+\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
 SHOWINFO_N = re.compile(r"Parsed_showinfo_(\d+) @ \w+\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
 LEVEL = re.compile(r"pts_time:(\S+)\s+lavfi\.astats\.Overall\.RMS_level=(\S+)")
-# Only files CutBridge wrote: <24 hex>.json / .jpg / .png, and the VEGAS snapshots and previews the server named
-# (bridge.py: snapshot-<12 hex>-NN.png, preview-<12 hex>-NN.png). Anything else in the folder is never touched.
-CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png)|(?:snapshot|preview)-[0-9a-f]{12}-\d{2}\.png")
-# A builder's staging image (_cached); one older than an hour was left by a crash.
-STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png)")
+# Only files CutBridge wrote: <24 hex>.json / .jpg / .png / .mp4 (fx_preview clips), and the VEGAS snapshots and previews the
+# server named (bridge.py: snapshot-<12 hex>-NN.png, preview-<12 hex>-NN.png). Anything else in the folder is never touched.
+CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png|mp4)|(?:snapshot|preview)-[0-9a-f]{12}-\d{2}\.png")
+# A builder's staging file (_cached); one older than an hour was left by a crash.
+STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png|mp4)")
 STALE_STAGING = 3600
+FILE_KINDS = ("image", "video")   # cached results published as a file beside their metadata
 CACHE_VERSION = 4  # bump when a stored result changes shape (3: images published complete, never written in place; 4: unexpected_black capped, with its total)
+FRAME_COUNT_SECONDS = 1800  # a decoded frame count is one decoding pass, like a scene detection
 MAX_LISTED_MEDIA = 2000
 MAX_LISTED_ENTRIES = 10000
 NAME_SURROGATE = 0x20000000  # reparse tag bit set for symlinks and junctions only
@@ -128,7 +130,7 @@ def _cached(cache, key, build):
         try:
             result = json.loads(store.read_text("utf-8"))
             # The image name derives from the key, so a hit always stays inside this cache.
-            image = store.with_suffix(Path(result["path"]).suffix) if result["kind"] == "image" else None
+            image = store.with_suffix(Path(result["path"]).suffix) if result["kind"] in FILE_KINDS else None
             if image is None or image.is_file():  # pruning may remove an image first
                 _touch(store, image)  # a hit counts as use, so pruning is least-recently-used
                 return {**result, **({"path": str(image)} if image else {}), "cached": True}
@@ -137,7 +139,7 @@ def _cached(cache, key, build):
     staging = cache / f".{key}-{uuid.uuid4().hex}"  # builders add the image suffix
     try:
         result = build(staging)
-        if result["kind"] == "image":
+        if result["kind"] in FILE_KINDS:
             image = store.with_suffix(Path(result["path"]).suffix)
             try:
                 publish_new(Path(result["path"]), image)
@@ -162,6 +164,36 @@ def _rate(text):
         return None
 
 
+def _aspect(text):
+    """ffprobe's "2:1" as given, or None when it is absent or unknown ("0:1", "N/A")."""
+    return text if isinstance(text, str) and re.fullmatch(r"[1-9]\d*:[1-9]\d*", text) else None
+
+
+# Fit a picture inside W x H by its display shape (dar counts the pixels' own shape), then make its pixels square: images
+# carry no pixel shape that viewers honour, and force_original_aspect_ratio ignores it (a 2:1-pixel source filled the cell).
+def _fit(width, height):
+    return f"scale='min({width},{height}*dar)':'min({height},{width}/dar)',setsar=1"
+
+
+def _width(width):
+    """W wide at the display shape, even height, square pixels. scale=W:-2 kept the stored shape; round() as -2 does, so a
+    square-pixel source gets the same size as before."""
+    return f"scale={width}:'round({width}/dar/2)*2',setsar=1"
+
+
+STREAM_TAGS = ("title", "name", "handler_name", "language")
+
+
+def _stream_tags(raw):
+    tags = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            lowered = str(key).lower()
+            if lowered in STREAM_TAGS and isinstance(value, str) and value and lowered not in tags:
+                tags[lowered] = value[:256]
+    return tags
+
+
 def info(path, cache):
     def build(_):
         ffprobe = _tool("ffprobe")
@@ -169,14 +201,18 @@ def info(path, cache):
         version = _run([ffprobe, "-version"], 15).stdout.decode().splitlines()[0]
         streams = []
         for item in raw.get("streams", []):
+            raw_disp = item.get("disposition")
+            disposition = [str(key) for key, value in raw_disp.items() if value] if isinstance(raw_disp, dict) else []
             stream = {"index": item["index"], "type": item.get("codec_type"), "codec": item.get("codec_name"),
                       "start_time": float(item["start_time"]) if "start_time" in item else None,
-                      "duration": float(item["duration"]) if "duration" in item else None}
+                      "duration": float(item["duration"]) if "duration" in item else None,
+                      "tags": _stream_tags(item.get("tags")), "disposition": disposition}
             if stream["type"] == "video":
                 average, nominal = _rate(item.get("avg_frame_rate")), _rate(item.get("r_frame_rate"))
                 stream.update(width=item.get("width"), height=item.get("height"), pix_fmt=item.get("pix_fmt"),
                               fps=average or nominal, nominal_fps=nominal,
                               frames=int(item["nb_frames"]) if item.get("nb_frames", "").isdigit() else None,
+                              sar=_aspect(item.get("sample_aspect_ratio")), dar=_aspect(item.get("display_aspect_ratio")),
                               variable_rate=bool(average and nominal and abs(average - nominal) / nominal > 0.01))
             elif stream["type"] == "audio":
                 stream.update(channels=item.get("channels"), sample_rate=int(item["sample_rate"]) if "sample_rate" in item else None,
@@ -187,7 +223,27 @@ def info(path, cache):
                 "duration": float(form["duration"]) if "duration" in form else None,
                 "bytes": int(form["size"]) if "size" in form else None,
                 "bit_rate": int(form["bit_rate"]) if "bit_rate" in form else None, "streams": streams}
-    return _cached(cache, _key(path, "info"), build)
+    return _cached(cache, _key(path, "info", shape=3), build)   # shape=3: stream tags and disposition
+
+
+def video_frames(path, cache, video):
+    """(frames of the first video stream, "container" or "decoded"): the container's own count, else the frames ffprobe decodes.
+    Never estimated from a duration, which can be the sound's (measured: a 2 s picture in a 6 s Matroska file), nor counted as
+    packets, which are not all pictures (measured: VP8 alt-ref, 126 packets for 120 frames). Decoding costs about one scene
+    detection pass (5.8 s for a minute of 1080p60 with -threads 0, 67 s without), once per file version: cached."""
+    if video.get("frames"):
+        return video["frames"], "container"
+
+    def build(_):
+        done = _run([_tool("ffprobe"), "-v", "error", "-threads", "0", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                     "stream=nb_read_frames", "-of", "csv=p=0", str(path)], FRAME_COUNT_SECONDS)
+        text = done.stdout.decode().strip().rstrip(",")
+        return {"kind": "video_frames", "frames": int(text) if text.isdigit() else 0}
+    # count="decoded": a packet count cached by an earlier version is never read again.
+    counted = _cached(cache, _key(path, "video_frames", count="decoded"), build)["frames"]
+    if not counted:
+        raise ToolError(f"The number of video frames of {Path(path).name} could not be read (the container holds none and ffprobe decoded none).")
+    return counted, "decoded"
 
 
 def _need_video(meta):
@@ -217,14 +273,14 @@ def frame(path, cache, time, width=960, format="jpg"):
         out = base.with_suffix("." + format)
         codec = ["-q:v", "3"] if format == "jpg" else []
         done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-y", "-ss", f"{time:.6f}", "-i", str(path),
-                     "-frames:v", "1", "-vf", f"scale={width}:-2,showinfo", *codec, str(out)], 120)
+                     "-frames:v", "1", "-vf", f"{_width(width)},showinfo", *codec, str(out)], 120)
         seen = _times(done, time)
         if not seen or not out.is_file():
             raise ToolError("No frame was decoded at that time")
         w, h = _size(out)
         return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size,
                 "requested_time": time, "observed_time": seen[0]}
-    return _cached(cache, _key(path, "frame", time=time, width=width, format=format), build)
+    return _cached(cache, _key(path, "frame", time=time, width=width, format=format, fit=2), build)
 
 
 def _filter_path(path):
@@ -259,9 +315,25 @@ def _media_time(path, cache, time):
         raise ToolError(f"time {time} is not before the end of {path} ({meta['duration']:.3f}s)")
 
 
-def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
+def _publish_sheet(result, target):
+    if target is None:
+        return result
+    staged = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.cutbridge-sheet{target.suffix}")
+    try:
+        shutil.copyfile(result["path"], staged)
+        try:
+            publish_new(staged, target)
+        except FileExistsError as error:
+            raise ToolError(f"{target} appeared while writing; it was not replaced. Choose another name.") from error
+    finally:
+        staged.unlink(missing_ok=True)
+    return {**result, "path": str(target)}
+
+
+def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=None):
     """A sheet of chosen frames, from one or several files: {path, time, crop?, label?} per tile, in reading order. Tiles
     keep their aspect ratio inside a 16:9 cell (grey bars), so files of any size line up."""
+    dest = output_path(str(output), label="arguments.output") if output is not None else None
     for item in items:
         _media_time(item["path"], cache, item["time"])
     columns = min(columns, len(items))
@@ -279,8 +351,7 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
             crop = item.get("crop")
             if crop:
                 chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
-            chain += (f",scale={tile_width}:{tile_height}:force_original_aspect_ratio=decrease,"
-                      f"pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,setsar=1,showinfo")
+            chain += f",{_fit(tile_width, tile_height)},pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,showinfo"
             if use_labels:
                 # The label is the caller's text: read from a file with expansion off, so no character is interpreted.
                 text = base.with_name(f"{base.name}.label{k}.txt")
@@ -298,18 +369,125 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True):
                                                                    "observed_time": round(item["time"] + found[k][1], 3)}
                                                                   for k, item in enumerate(items)],
                 "labels_burned": use_labels, "order": "left to right, top to bottom"}
-    return _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels), build)
+    result = _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                     build)
+    return _publish_sheet(result, dest)
 
 
-def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_width=320, labels=True):
+MAX_SHEET_TILES = 36
+
+
+def _has_video_frame(path, start, end):
+    """True when at least one decoded video frame lies in [start, end)."""
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{start:.6f}",
+                 "-t", f"{max(0.001, end - start):.6f}", "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+                 "-vf", "showinfo", "-fps_mode", "passthrough", "-f", "null", "-"], 120)
+    seen = [start + float(value) for value in SHOWINFO.findall(done.stderr.decode("utf-8", "replace"))]
+    margin = min(1e-5, (end - start) / 2)
+    return any(at < end - margin for at in seen)
+
+
+def _tile_levels(path, times, fps):
+    """One RMS dBFS value per tile for [time, time + 1/fps) on audio stream 0, using _audio_rms."""
+    step = 1.0 / fps
+    measured = _audio_rms(path, max(0.0, times[0]), times[-1] + step, step, 0, align=True)
+    if not measured:
+        return [None] * len(times)
+    tolerance = 0.5 * step + 0.002
+    values = []
+    for at in times:
+        nearest = min(measured, key=lambda item: abs(item["time"] - at))
+        values.append(nearest["rms_db"] if abs(nearest["time"] - at) <= tolerance else None)
+    return values
+
+
+def contact_sheet(path, cache, start=0.0, end=None, count=None, columns=4, tile_width=320, labels=True, output=None, fps=None):
+    if fps is not None and count is not None:
+        raise ToolError("Pass fps or count, not both: omit count to sample at fps, or omit fps to spread count frames evenly.")
+    dest = output_path(str(output), label="arguments.output") if output is not None else None
     meta = info(path, cache)
-    _need_video(meta)
+    video = _need_video(meta)
     end = meta["duration"] if end is None else min(end, meta["duration"])
     if end <= start:
         raise ToolError("end must be greater than start and inside the media")
+    use_labels = labels and FONT.is_file()
+    if fps is not None:
+        source_fps = video.get("fps")
+        if not source_fps or source_fps <= 0:
+            raise ToolError("The file's frame rate could not be determined; omit fps and use count instead.")
+        if fps > source_fps:
+            cap = math.floor(source_fps * 1000) / 1000
+            raise ToolError(f"fps ({fps:g}) exceeds the file's frame rate ({source_fps:.3f} fps); use fps <= {cap:g} or omit fps and use count.")
+        audio_streams = sum(1 for stream in meta["streams"] if stream["type"] == "audio")
+
+        def build_fps(base):
+            half = 0.5 / source_fps
+            # A tile is the frame nearest its target, so a frame up to half a frame before start belongs to the range:
+            # the refusal and next_start use the same tolerance, or a chain can end one frame short of the file.
+            if not _has_video_frame(path, max(0.0, start - half), end):
+                raise ToolError(f"No video frame falls in [{start:g}, {end:g}) s; widen the range or move start/end to where the video has frames.")
+            out = base.with_suffix(".jpg")
+            targets = [start + k / fps for k in range(MAX_SHEET_TILES) if k == 0 or start + k / fps < end - 1e-5]
+            seek = math.floor(max(0.0, start - half - 1.0 / source_fps) * 1000) / 1000
+            rel_start = start - seek
+            max_t = end - seek + half
+            dur = max(0.05, (targets[-1] - seek) + half + 2.0 / source_fps)
+            # Single-pass decoded-timestamp selection (never the fps filter): picks the nearest source frame for each target.
+            expr = (f"if(eq(n,0),st(0,0),0);"
+                    f"if(lt(ld(0),{len(targets)})*lt(t,{max_t:.9f})*gte(t,{rel_start:.9f}+ld(0)/{fps:.9f}-{half + 1e-6:.9f}),"
+                    f"st(0,max(ld(0)+1,floor((t-{rel_start:.9f}+{half - 1e-6:.9f})*{fps:.9f})+1)),0)")
+
+            def render(cols, grid_rows):
+                chain = f"showinfo,select='{expr}',{_width(tile_width)},showinfo"
+                if use_labels:
+                    chain += _drawtext(f"text='%{{pts\\:hms\\:{seek:.3f}}}'")
+                chain += f",tile={cols}x{grid_rows}:color=0x808080"
+                return _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-y",
+                             "-ss", f"{seek:.6f}", "-t", f"{dur:.6f}", "-i", str(path), "-map", "0:v:0",
+                             "-vf", chain, "-fps_mode", "passthrough", "-frames:v", "1", "-q:v", "4", str(out)], 300)
+
+            cols = min(columns, len(targets))
+            grid_rows = math.ceil(len(targets) / cols)
+            done = render(cols, grid_rows)
+            by_index = {}
+            for index, value in SHOWINFO_N.findall(done.stderr.decode("utf-8", "replace")):
+                by_index.setdefault(int(index), []).append(seek + float(value))
+            indices = sorted(by_index)
+            all_pts = by_index[indices[0]] if indices else []
+            selected = by_index[indices[-1]] if len(indices) >= 2 else []
+            in_range = any(start - half - 1e-4 <= at < end - 1e-5 for at in all_pts)
+            if not in_range or not selected or not out.is_file():
+                raise ToolError(f"No video frame falls in [{start:g}, {end:g}) s; widen the range or move start/end to where the video has frames.")
+            actual_cols = min(columns, len(selected))
+            actual_rows = math.ceil(len(selected) / actual_cols)
+            if (actual_cols, actual_rows) != (cols, grid_rows):
+                render(actual_cols, actual_rows)
+                cols, grid_rows = actual_cols, actual_rows
+            seen = [round(at, 3) + 0.0 for at in selected]
+            w, h = _size(out)
+            after = round(start + MAX_SHEET_TILES / fps, 6)
+            next_start = after if (len(targets) == MAX_SHEET_TILES and after < end - 1e-5 and _has_video_frame(path, max(0.0, after - half), end)) else None
+            result = {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size,
+                      "columns": cols, "rows": grid_rows, "tiles": len(seen), "times": seen,
+                      "labels_burned": use_labels, "order": "left to right, top to bottom",
+                      "fill": "unused cells are mid grey, not black", "fps": fps, "next_start": next_start}
+            if audio_streams:
+                result["levels_db"] = _tile_levels(path, selected, fps)
+                note = "levels_db is dBFS RMS per [time, time + 1/fps) tile window on audio stream 0 (null means digital silence)."
+                if audio_streams > 1:
+                    note += f" The file has {audio_streams} audio streams."
+                result["notes"] = note
+            else:
+                result["notes"] = "No audio stream in the file; levels_db omitted."
+            return result
+
+        result = _cached(cache, _key(path, "sheet", start=start, end=end, fps=fps, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                         build_fps)
+        return _publish_sheet(result, dest)
+
+    count = 16 if count is None else count
     columns = min(columns, count)
     rows = math.ceil(count / columns)
-    use_labels = labels and FONT.is_file()
 
     def build(base):
         out = base.with_suffix(".jpg")
@@ -321,7 +499,7 @@ def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_wi
         branches = []
         for k, target in enumerate(targets):
             command += ["-ss", f"{target:.6f}", "-i", str(path)]
-            chain = f"[{k}:v:0]trim=end_frame=1,scale={tile_width}:-2,showinfo"
+            chain = f"[{k}:v:0]trim=end_frame=1,{_width(tile_width)},showinfo"
             if use_labels:
                 chain += _drawtext(f"text='%{{pts\\:hms\\:{target:.3f}}}'")
             branches.append(chain + f",setpts=PTS-STARTPTS[t{k}]")
@@ -342,7 +520,9 @@ def contact_sheet(path, cache, start=0.0, end=None, count=16, columns=4, tile_wi
         if len(seen) < count:
             result["warning"] = f"Only {len(seen)} of {count} positions produced a frame; the rest are grey."
         return result
-    return _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels), build)
+    result = _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
+                     build)
+    return _publish_sheet(result, dest)
 
 
 STATS_SIZE = (320, 180)
@@ -527,6 +707,16 @@ def master_audio(path, cache, output, target_lufs=-14.0, true_peak_max=-1.0, ove
             "notes": "Only the first audio stream is kept (AAC 256 kb/s, 48 kHz); video streams are copied without re-encoding."}
 
 
+def _audio_rms(path, start, end, window, audio_stream=0, align=False):
+    samples = max(1, round(48000 * window))
+    resample = "aresample=48000:first_pts=0" if align else "aresample=48000"
+    chain = f"{resample},asetnsamples=n={samples}:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-"
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+                 "-i", str(path), "-map", f"0:a:{audio_stream}", "-af", chain, "-f", "null", "-"], 300)
+    return [{"time": round(start + float(t), 3), "rms_db": None if "inf" in value else round(float(value), 1)}
+            for t, value in LEVEL.findall(done.stdout.decode("utf-8", "replace"))]
+
+
 def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0, series=False):
     meta = info(path, cache)
     streams = sum(1 for stream in meta["streams"] if stream["type"] == "audio")
@@ -537,19 +727,20 @@ def audio_levels(path, cache, start=0.0, end=None, window=None, audio_stream=0, 
     end = meta["duration"] if end is None else min(end, meta["duration"])
     if end <= start:
         raise ToolError("end must be greater than start and inside the media")
+    span = end - start
+    smallest = math.ceil(span / MAX_WINDOWS * 10) / 10
+    if span / smallest > MAX_WINDOWS:
+        smallest = round(smallest + 0.1, 1)
     if window is None:
         # Smallest window (0.1 s steps, at least 1 s, at most 60 s) that keeps the range within MAX_WINDOWS.
-        window = min(60.0, max(1.0, math.ceil((end - start) / MAX_WINDOWS * 10) / 10))
-    if (end - start) / window > MAX_WINDOWS:
-        raise ToolError(f"More than {MAX_WINDOWS} windows requested; narrow the range or enlarge the window")
+        window = min(60.0, max(1.0, smallest))
+    if span / window > MAX_WINDOWS:
+        if smallest > 60.0:
+            raise ToolError(f"More than {MAX_WINDOWS} windows requested; narrow the range to at most {MAX_WINDOWS * 60} s (window is capped at 60 s)")
+        raise ToolError(f"More than {MAX_WINDOWS} windows requested; narrow the range or use window >= {max(0.1, smallest):g} s")
 
     def build(_):
-        samples = round(48000 * window)
-        chain = f"aresample=48000,asetnsamples=n={samples}:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-"
-        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
-                     "-i", str(path), "-map", f"0:a:{audio_stream}", "-af", chain, "-f", "null", "-"], 300)
-        levels = [{"time": round(start + float(t), 3), "rms_db": None if "inf" in value else round(float(value), 1)}
-                  for t, value in LEVEL.findall(done.stdout.decode("utf-8", "replace"))]
+        levels = _audio_rms(path, start, end, window, audio_stream)
         loud = sorted((item for item in levels if item["rms_db"] is not None), key=lambda item: -item["rms_db"])[:8]
         warnings = [f"The file has {streams} audio streams; only stream {audio_stream} was measured. Pass audio_stream to measure another."] if streams > 1 else []
         return {"kind": "levels", "path": str(path), "window": window, "windows": len(levels), "levels": levels,
@@ -754,46 +945,91 @@ def _snap(at, first, beat):
     return {"time": at, "beat": round(nearest, 3), "beat_index": index, "offset": round(at - nearest, 3)}
 
 
-SSIM_FRAME = re.compile(r"n:(\d+) .*?All:([\d.]+)")
+COMPARE_SIZE = (480, 270)
+SHOWINFO_FRAME = re.compile(r"Parsed_showinfo_\d+ @ \w+\] n:\s*(\d+) pts:\s*-?\d+ pts_time:(-?[\d.]+)")
+SSIM_FRAME = re.compile(r"n:(\d+) .*?All:(-?[\d.]+)")
+
+
+def _compare_reference(reference, reference_time, meta, target):
+    """Extract the frame of `reference` closest in PTS to `reference_time` as a 480x270 gray PGM, and return its observed time."""
+    width, height = COMPARE_SIZE
+    size = width * height
+    fps = next(stream for stream in meta["streams"] if stream["type"] == "video").get("fps") or 30
+    pad = min(2.0, max(0.05, 2.0 / fps))
+    begin = max(0.0, reference_time - pad)
+    stop = min(meta["duration"], reference_time + pad)
+    chain = f"scale={width}:{height},format=gray,showinfo"
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}",
+                 "-t", f"{stop - begin:.6f}", "-i", str(reference), "-map", "0:v:0", "-vf", chain,
+                 "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], 120)   # no picture repeated to hold a constant rate
+    shown = [(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
+    if not shown:
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}",
+                     "-i", str(reference), "-map", "0:v:0", "-frames:v", "1", "-vf", chain,
+                     "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], 120)
+        shown = [(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
+    if not shown:
+        raise ToolError("No reference frame was decoded near that time")
+    if [index for index, _ in shown] != list(range(len(shown))) or len(done.stdout) != len(shown) * size:
+        raise ToolError(f"Reference frame decode mismatch: showinfo reported {len(shown)} frame(s) for {len(done.stdout) // size} picture(s)")
+    best = min(range(len(shown)), key=lambda k: abs((begin + shown[k][1]) - reference_time))
+    target.write_bytes(f"P5\n{width} {height}\n255\n".encode("ascii") + done.stdout[best * size:(best + 1) * size])
+    return round(begin + shown[best][1], 3) + 0.0
 
 
 def compare(path, cache, time, reference, reference_time, search=0.5):
-    """Which frame of `path` near `time` shows the frame of `reference` at `reference_time`: SSIM (480x270, luma) of
+    """Which frame of `path` near `time` shows the frame of `reference` closest to `reference_time`: SSIM (480x270, luma) of
     every frame of path in [time - search, time + search] against that one frame."""
     _media_time(reference, cache, reference_time)
     meta = info(path, cache)
     _need_video(meta)
-    fps = next(stream for stream in meta["streams"] if stream["type"] == "video").get("fps") or 30
     begin = max(0.0, time - search)
     stop = min(meta["duration"], time + search)
     if stop <= begin:
         raise ToolError("time is outside the media")
-    still = info(reference, cache)["duration"] is None  # a PNG or JPEG: used as it is
-    image = reference if still else Path(frame(reference, cache, reference_time, width=480, format="png")["path"])
+    ref_meta = info(reference, cache)
+    still = ref_meta["duration"] is None  # a PNG or JPEG: used as it is
 
-    def build(_):
-        # The reference frame repeats at the compared file's rate, so the two inputs pair frame by frame.
-        graph = ("[0:v:0]scale=480:270,format=gray,showinfo[a];[1:v:0]setpts=PTS-STARTPTS,scale=480:270,format=gray[b];"
-                 "[a][b]ssim=stats_file=-:shortest=1")
-        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}", "-t", f"{stop - begin:.6f}",
-                     "-i", str(path), "-loop", "1", "-framerate", f"{fps:.6f}", "-i", str(image), "-filter_complex", graph, "-f", "null", "-"], 300)
-        times = [round(begin + float(value), 3) for value in SHOWINFO.findall(done.stderr.decode("utf-8", "replace"))]
-        scores = [float(value) for _, value in SSIM_FRAME.findall(done.stdout.decode("utf-8", "replace"))]
-        frames = [{"time": at, "ssim": round(score, 4)} for at, score in zip(times, scores)]
-        if not frames:
+    def build(base):
+        width, height = COMPARE_SIZE
+        ref_pgm = None if still else Path(f"{base}.pgm")
+        try:
+            ref_observed = 0.0 if still else _compare_reference(reference, reference_time, ref_meta, ref_pgm)
+            image = reference if still else ref_pgm
+            # setpts=N gives [a] monotonic non-negative PTS after showinfo logs real pts_time, so framesync pairs every frame 1:1 with [b].
+            graph = (f"[0:v:0]scale={width}:{height},format=gray,showinfo,setpts=N[a];"
+                     f"[1:v:0]trim=end_frame=1,scale={width}:{height},format=gray,setpts=0[b];"
+                     "[a][b]ssim=stats_file=-:eof_action=repeat")
+            done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{begin:.6f}", "-t", f"{stop - begin:.6f}",
+                         "-i", str(path), "-i", str(image), "-filter_complex", graph, "-f", "null", "-"], 300)
+        finally:
+            if ref_pgm is not None:
+                ref_pgm.unlink(missing_ok=True)
+        shown = [(int(index), float(value)) for index, value in SHOWINFO_FRAME.findall(done.stderr.decode("utf-8", "replace"))]
+        stdout_lines = [line for line in done.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+        parsed = [SSIM_FRAME.search(line) for line in stdout_lines]
+        scored = [(int(match.group(1)), float(match.group(2))) for match in parsed if match is not None]
+        if not shown and not stdout_lines:
             raise ToolError("No frame was compared; check the times")
+        if (len(shown) != len(scored) or len(scored) != len(stdout_lines)
+                or [index for index, _ in shown] != list(range(len(shown)))
+                or [index for index, _ in scored] != list(range(1, len(scored) + 1))):
+            raise ToolError(f"Frame timing mismatch while comparing: showinfo reported {len(shown)} frame(s) and ssim scored {len(scored)}")
+        frames = [{"time": round(begin + pts, 3) + 0.0, "ssim": round(score, 4)} for (_, pts), (_, score) in zip(shown, scored)]
         best = max(range(len(frames)), key=lambda k: frames[k]["ssim"])
         # Margin over the best frame at least two frames away: a near-tie means the match does not single out one frame.
         others = [frame["ssim"] for k, frame in enumerate(frames) if abs(k - best) >= 2]
         margin = round(frames[best]["ssim"] - max(others), 4) if others else None
         return {"kind": "compare", "path": str(path), "reference": str(reference), "reference_time": reference_time,
+                "reference_observed_time": ref_observed,
                 "time": time, "best_time": frames[best]["time"], "best_ssim": frames[best]["ssim"],
                 "offset": round(frames[best]["time"] - time, 3), "margin": margin, "weak": margin is None or margin < 0.03,
                 "frames": frames,
-                "notes": "offset = best_time - time. weak is true when another frame two or more frames away scores within 0.03 "
+                "notes": "offset = best_time - time. reference_observed_time is the decoded reference frame time. "
+                         "weak is true when another frame two or more frames away scores within 0.03 "
                          "(static or repetitive shots): the match is then weak evidence."}
     signature = [str(reference), Path(reference).stat().st_size, Path(reference).stat().st_mtime_ns]
-    return _cached(cache, _key(path, "compare", time=time, reference=signature, reference_time=reference_time, search=search), build)
+    return _cached(cache, _key(path, "compare", time=time, reference=signature, reference_time=reference_time, search=search, shape=2), build)
 
 
 # [Parsed_blackdetect_N @ ..] [info] black_start:.. : N is the detector's place in the chain.

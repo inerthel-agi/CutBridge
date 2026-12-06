@@ -137,12 +137,14 @@ namespace CutBridge.VegasConnector
         private readonly SectionBar rateBar = new SectionBar("FRAME RATE");
         private readonly Chip rateOff = new Chip("Off"), rate2 = new Chip("2×"), rate3 = new Chip("3×"), rate4 = new Chip("4×"), rate6 = new Chip("6×");
         private bool? shownCloseMedia = false;
+        private bool? shownKeepMedia;
         private readonly ApprovalCard approval = new ApprovalCard();
         private Dictionary<string, object> shownApproval;
         private readonly AgentList agents = new AgentList();
         private readonly Label emptyAgents = new Label();
         private LinkLabel folderLink;
         private Label footPath;
+        private string shownMismatch;
         private bool animate = AnimationsEnabled();
         private bool? glassState;
         private bool keyReported;
@@ -205,12 +207,12 @@ namespace CutBridge.VegasConnector
             preferCpu.Toggled += delegate { Guard("encoder", delegate { if (bridge != null) bridge.EncoderPreference = "cpu"; ShowExportSettings(); }); };
             rateOff.Toggled += delegate { SetRate(0); }; rate2.Toggled += delegate { SetRate(2); }; rate3.Toggled += delegate { SetRate(3); };
             rate4.Toggled += delegate { SetRate(4); }; rate6.Toggled += delegate { SetRate(6); };
-            keepMedia.Toggled += delegate { Guard("keep media open", delegate { if (bridge != null) bridge.KeepMediaAlwaysOpen = keepMedia.Checked; shownCloseMedia = null; RefreshMediaWarning(); }); };
+            keepMedia.Toggled += delegate { Guard("keep media open", delegate { if (bridge != null) bridge.KeepMediaAlwaysOpen = keepMedia.Checked; shownKeepMedia = null; RefreshMediaWarning(); }); };
             approval.Export.Pressed += delegate { Guard("approve render", delegate { if (bridge != null) bridge.Decide(true); }); };
             approval.Refuse.Pressed += delegate { Guard("refuse render", delegate { if (bridge != null) bridge.Decide(false); }); };
             FormClosing += delegate(object sender, FormClosingEventArgs args)
             {
-                try { if (bridge != null && bridge.IsBusy) { args.Cancel = true; Log(bridge.AwaitingRender != null ? "Export or refuse the waiting render before closing." : "Wait for the current command to finish before closing."); } }
+                try { if (bridge != null && !OutputRules.CanClosePanel(bridge.IsBusy, bridge.AwaitingRender != null)) { args.Cancel = true; Log("Wait for the current command to finish before closing."); } }
                 catch (Exception error) { Report("closing", error); }
             };
             FormClosed += delegate { Guard("close", OnClosed); };
@@ -415,7 +417,7 @@ namespace CutBridge.VegasConnector
             internal event EventHandler Transport;
             private bool hover;
             internal HeroPanel() : base(true) { AccessibleRole = AccessibleRole.PushButton; AccessibleName = "Start CutBridge"; }
-            internal bool CanTransport { get { return !(State.Running && State.Busy); } }
+            internal bool CanTransport { get { return OutputRules.CanStopConnector(State.Running, State.Busy, State.Awaiting); } }
             protected override void OnKeyDown(KeyEventArgs e)
             {
                 if ((e.KeyCode == Keys.Space || e.KeyCode == Keys.Return) && CanTransport && Transport != null) { e.Handled = true; Transport(this, EventArgs.Empty); }
@@ -428,14 +430,14 @@ namespace CutBridge.VegasConnector
 
             protected override void OnMouseMove(MouseEventArgs e)
             {
-                bool over = Button.Contains(e.Location) && !(State.Running && State.Busy);
+                bool over = Button.Contains(e.Location) && CanTransport;
                 if (over != hover) { hover = over; Cursor = over ? Cursors.Hand : Cursors.Default; Invalidate(); }
                 base.OnMouseMove(e);
             }
             protected override void OnMouseLeave(EventArgs e) { hover = false; Cursor = Cursors.Default; Invalidate(); base.OnMouseLeave(e); }
             protected override void OnMouseClick(MouseEventArgs e)
             {
-                if (e.Button == MouseButtons.Left && Button.Contains(e.Location) && !(State.Running && State.Busy) && Transport != null) { Focus(); Transport(this, EventArgs.Empty); }
+                if (e.Button == MouseButtons.Left && Button.Contains(e.Location) && CanTransport && Transport != null) { Focus(); Transport(this, EventArgs.Empty); }
                 base.OnMouseClick(e);
             }
 
@@ -502,8 +504,8 @@ namespace CutBridge.VegasConnector
                     int fill = (int)Math.Round(bar.Width * Math.Min(100, s.Percent) / 100.0);
                     if (fill > S(4)) using (GraphicsPath path = Round(new Rectangle(bar.X, bar.Y, fill, bar.Height), S(2))) using (SolidBrush brush = new SolidBrush(Blue)) g.FillPath(brush, path);
                 }
-                // Transport button: play to connect, stop to disconnect, a spinning arc while a job runs.
-                bool disabled = busy;
+                // Transport button: play to connect, stop to disconnect, a spinning arc while a command executes.
+                bool disabled = !CanTransport;
                 using (SolidBrush well = new SolidBrush(hover ? Ink : Well)) g.FillEllipse(well, b);
                 using (Pen pen = new Pen(disabled ? Hair : s.Running ? Green : Ink, S(2)))
                     g.DrawEllipse(pen, b.X + S(1), b.Y + S(1), b.Width - S(2), b.Height - S(2));
@@ -513,7 +515,7 @@ namespace CutBridge.VegasConnector
                     if (!s.Running) g.FillPolygon(icon, new PointF[] { new PointF(b.X + S(26), b.Y + S(20)), new PointF(b.X + S(26), b.Y + S(44)), new PointF(b.X + S(46), b.Y + S(32)) });
                     else using (GraphicsPath stop = Round(new RectangleF(b.X + S(22), b.Y + S(22), S(20), S(20)), S(4))) g.FillPath(icon, stop);
                 }
-                Draw(g, Track(!s.Running ? "Start" : s.Awaiting ? "Waiting" : disabled ? "Working" : "Stop"), FCaps, Muted, new Rectangle(b.X - S(16), b.Bottom + S(9), b.Width + S(32), S(16)), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Draw(g, Track(!s.Running ? "Start" : disabled ? "Working" : "Stop"), FCaps, Muted, new Rectangle(b.X - S(16), b.Bottom + S(9), b.Width + S(32), S(16)), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
 
@@ -685,7 +687,28 @@ namespace CutBridge.VegasConnector
 
         private sealed class Chip : Surface
         {
-            internal bool Checked;
+            private bool isChecked;
+            // Screen readers read the state from the accessible object: a CheckButton role alone left every chip unchecked for
+            // them (measured through MSAA on 2026-11-12: GPU and Off were selected, their state lacked Checked).
+            internal bool Checked
+            {
+                get { return isChecked; }
+                set
+                {
+                    if (isChecked == value) return;
+                    isChecked = value; Invalidate();
+                    if (IsHandleCreated) AccessibilityNotifyClients(AccessibleEvents.StateChange, -1);
+                }
+            }
+            protected override AccessibleObject CreateAccessibilityInstance() { return new ChipAccessible(this); }
+            private sealed class ChipAccessible : ControlAccessibleObject
+            {
+                internal ChipAccessible(Chip owner) : base(owner) { }
+                public override AccessibleStates State
+                {
+                    get { return ((Chip)Owner).Checked ? base.State | AccessibleStates.Checked : base.State; }
+                }
+            }
             internal bool Warn;     // caption in orange: something needs the user's attention
             internal event EventHandler Toggled;
             private readonly string caption; private readonly bool showState; private bool hover;
@@ -704,7 +727,7 @@ namespace CutBridge.VegasConnector
             }
             protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
             protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
-            protected override void OnClick(EventArgs e) { Checked = !Checked; Invalidate(); if (Toggled != null) Toggled(this, EventArgs.Empty); base.OnClick(e); }
+            protected override void OnClick(EventArgs e) { Checked = !Checked; if (Toggled != null) Toggled(this, EventArgs.Empty); base.OnClick(e); }
             protected override void Render(PaintEventArgs e)
             {
                 Graphics g = e.Graphics; g.Clear(Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -748,7 +771,7 @@ namespace CutBridge.VegasConnector
                     using (SolidBrush brush = new SolidBrush(fill)) g.FillPath(brush, path);
                     using (Pen pen = new Pen(Primary ? fill : Muted)) g.DrawPath(pen, path);
                 }
-                Draw(g, caption, FBold, Primary && !contrastMode ? Color.White : Ink, ClientRectangle, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                Draw(g, caption, FBold, Primary && !contrastMode ? Bg : Ink, ClientRectangle, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
 
@@ -815,11 +838,9 @@ namespace CutBridge.VegasConnector
                 object heavyList; string heavy = "";
                 if (Summary.TryGetValue("heavy_effects", out heavyList) && heavyList is System.Collections.IEnumerable)
                     foreach (object name in (System.Collections.IEnumerable)heavyList) heavy += (heavy.Length > 0 ? ", " : "") + name;
-                object preflightValue; string flagged = null;
+                object preflightValue;
                 Dictionary<string, object> preflight = Summary.TryGetValue("preflight", out preflightValue) ? preflightValue as Dictionary<string, object> : null;
-                object count, first;
-                if (preflight != null && preflight.TryGetValue("problems", out count) && Convert.ToInt32(count) > 0)
-                    flagged = "Preflight: " + count + (Convert.ToInt32(count) == 1 ? " problem. " : " problems. ") + (preflight.TryGetValue("first_problem", out first) ? first : "");
+                string flagged = OutputRules.PreflightCardNote(preflight);
                 string slow = heavy.Length > 0 ? "Very slow effects in this project: " + heavy + ". The render may take hours or stall." : null;
                 string hint = flagged != null ? flagged + (slow != null ? " " + slow : "")
                     : slow ?? (tight ? "The disk may be too small for this file." : "Check the timeline in VEGAS, then choose.");
@@ -862,7 +883,7 @@ namespace CutBridge.VegasConnector
                 using (SolidBrush fill = new SolidBrush(contrastMode ? Card : Color.FromArgb(40, accent))) g.FillEllipse(fill, avatar);
                 using (Pen ring = new Pen(contrastMode ? accent : Color.FromArgb(150, accent))) g.DrawEllipse(ring, avatar.X, avatar.Y, avatar.Width - 1, avatar.Height - 1);
                 Color glyph = s.Online ? Ink : Muted;
-                string mark = SvgIcons.For(s.Client + " " + s.RawClient);
+                string mark = AgentSessions.BrandMark(s);
                 // The client mark when it can be drawn; any parse or GDI+ failure falls back to the letter avatar.
                 if (mark == null || !SvgIcons.Fill(g, mark, new RectangleF(avatar.X + S(7), avatar.Y + S(7), avatar.Width - S(14), avatar.Height - S(14)), glyph))
                     Draw(g, s.Client.Length > 0 ? s.Client.Substring(0, 1).ToUpperInvariant() : "?", FBold, glyph, avatar, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -1004,7 +1025,7 @@ namespace CutBridge.VegasConnector
             if (layoutRef != null) layoutRef.BackColor = Bg;
             emptyAgents.ForeColor = Muted; emptyAgents.BackColor = Card;
             activity.BackColor = Card; activity.ForeColor = Ink;
-            if (footPath != null) footPath.ForeColor = Muted;
+            if (footPath != null) footPath.ForeColor = shownMismatch != null ? Orange : Muted;
             if (folderLink != null) { folderLink.LinkColor = BlueText; folderLink.ActiveLinkColor = Ink; folderLink.VisitedLinkColor = BlueText; folderLink.DisabledLinkColor = Faint; }
             agentBar.RightColor = openSessions > 0 ? Green : Muted;
         }
@@ -1262,7 +1283,7 @@ namespace CutBridge.VegasConnector
 
         private void StopBridge()
         {
-            if (bridge != null && bridge.IsBusy) return;
+            if (bridge != null && !OutputRules.CanStopConnector(bridge.IsRunning, bridge.IsBusy, bridge.AwaitingRender != null)) return;
             if (bridge != null) bridge.Stop();
             RefreshStatus();
         }
@@ -1272,12 +1293,34 @@ namespace CutBridge.VegasConnector
             RefreshProject();
             UiState state = BuildState();
             hero.State = state; track.State = state;
-            hero.AccessibleName = state.Running ? (state.Busy ? "CutBridge is working" : "Stop CutBridge") : "Start CutBridge";
+            hero.AccessibleName = state.Running ? (!OutputRules.CanStopConnector(state.Running, state.Busy, state.Awaiting) ? "CutBridge is working" : "Stop CutBridge") : "Start CutBridge";
             // Reduced motion: no animation timer; the clock still advances with this 350 ms refresh.
             if (!preview) { if (state.Busy && animate && !motion.Enabled) motion.Start(); else if ((!state.Busy || !animate) && motion.Enabled) motion.Stop(); }
             hero.Invalidate(); track.Invalidate();
             ShowApproval(preview ? PreviewApproval() : bridge == null ? null : bridge.AwaitingRender);
             RefreshMediaWarning();
+            RefreshHomeMismatch();
+        }
+
+        // Surfaces Bridge.HomeMismatch in the panel footer whenever CutBridge.home diverges from the watched mailbox.
+        private void RefreshHomeMismatch()
+        {
+            if (footPath == null) return;
+            string mismatch = preview || bridge == null ? null : bridge.HomeMismatch;
+            if (String.Equals(mismatch, shownMismatch, StringComparison.Ordinal)) return;
+            shownMismatch = mismatch;
+            if (mismatch != null)
+            {
+                footPath.Text = "Folder mismatch: " + mismatch;
+                footPath.ForeColor = Orange;
+                hints.SetToolTip(footPath, mismatch);
+            }
+            else
+            {
+                footPath.Text = home.Length > 0 ? home : "(shared folder not configured)";
+                footPath.ForeColor = Muted;
+                hints.SetToolTip(footPath, "Shared folder between the agent and VEGAS: " + home);
+            }
         }
 
         // The Keep media open toggle shows the saved choice, and turns orange while VEGAS closes media on focus loss (read by the
@@ -1285,24 +1328,27 @@ namespace CutBridge.VegasConnector
         private void RefreshMediaWarning()
         {
             bool? close = preview ? Environment.GetEnvironmentVariable("CUTBRIDGE_PREVIEW_MEDIA") == "1" : bridge == null ? (bool?)null : bridge.CloseMediaOnFocusLoss;
-            if (close == shownCloseMedia) return;
+            bool keep = !preview && bridge != null && bridge.KeepMediaAlwaysOpen;
+            if (!OutputRules.ShouldRefreshMediaChip(close, shownCloseMedia, keep, shownKeepMedia)) return;
             shownCloseMedia = close;
-            keepMedia.Checked = bridge != null && bridge.KeepMediaAlwaysOpen;
+            shownKeepMedia = keep;
+            keepMedia.Checked = keep;
             keepMedia.Warn = close == true;
             keepMedia.Invalidate();
             ShowExportSettings(); exportBar.Relayout();
         }
 
-        // The card appears (and the taskbar button flashes) when a render starts waiting, and goes when it is answered.
+        // The card appears (flashing panel + VEGAS on the taskbar with a system chime, without stealing focus) when a render starts waiting, and clears when it is answered.
         private void ShowApproval(Dictionary<string, object> summary)
         {
             if (summary == shownApproval) return;
-            bool appeared = summary != null && shownApproval == null;
+            int attention = OutputRules.ApprovalAttentionChange(shownApproval != null, summary != null, preview);
             shownApproval = summary; approval.Summary = summary; approval.Visible = summary != null;
             if (layoutRef != null) layoutRef.RowStyles[4].Height = summary != null ? CardHeight : 0;
             Grow(summary != null ? CardHeight : 0);
             approval.Invalidate();
-            if (appeared && !preview && IsHandleCreated) Guard("attention", Flash);
+            if (attention > 0 && IsHandleCreated) Guard("attention", Flash);
+            else if (attention < 0 && IsHandleCreated) Guard("attention", StopFlash);
         }
 
         private static int CardHeight { get { return S(204); } }
@@ -1321,11 +1367,34 @@ namespace CutBridge.VegasConnector
         [DllImport("user32.dll")] private static extern bool FlashWindowEx(ref FlashInfo info);
         [StructLayout(LayoutKind.Sequential)] private struct FlashInfo { internal uint Size; internal IntPtr Window; internal uint Flags, Count, Timeout; }
 
-        // Taskbar attention without stealing focus from VEGAS: flash until the window comes to the front.
+        private IntPtr VegasMainWindowHandle()
+        {
+            try { return host == null || host.MainWindow == null ? IntPtr.Zero : host.MainWindow.Handle; }
+            catch (Exception) { return IntPtr.Zero; }
+        }
+
+        private static void FlashHandle(IntPtr window, uint flags)
+        {
+            if (window == IntPtr.Zero) return;
+            FlashInfo info = new FlashInfo { Size = (uint)Marshal.SizeOf(typeof(FlashInfo)), Window = window, Flags = flags };
+            FlashWindowEx(ref info);
+        }
+
+        // Taskbar attention + system chime without stealing focus: flash panel and VEGAS until brought to front.
         private void Flash()
         {
-            FlashInfo info = new FlashInfo { Size = (uint)Marshal.SizeOf(typeof(FlashInfo)), Window = Handle, Flags = 3 | 12 }; // FLASHW_ALL | FLASHW_TIMERNOFG
-            FlashWindowEx(ref info);
+            const uint startFlags = 3 | 12; // FLASHW_ALL | FLASHW_TIMERNOFG
+            FlashHandle(Handle, startFlags);
+            IntPtr vegasWindow = VegasMainWindowHandle();
+            if (vegasWindow != IntPtr.Zero && vegasWindow != Handle) FlashHandle(vegasWindow, startFlags);
+            try { System.Media.SystemSounds.Exclamation.Play(); } catch (Exception) { }
+        }
+
+        private void StopFlash()
+        {
+            FlashHandle(Handle, 0); // FLASHW_STOP
+            IntPtr vegasWindow = VegasMainWindowHandle();
+            if (vegasWindow != IntPtr.Zero && vegasWindow != Handle) FlashHandle(vegasWindow, 0);
         }
 
         // The export bar's chips and state line follow the bridge settings (defaults while the bridge is absent).
@@ -1483,6 +1552,7 @@ namespace CutBridge.VegasConnector
             if (disposing)
             {
                 if (current == this) current = null;
+                try { if (bridge != null && bridge.IsRunning) bridge.Stop(); } catch (Exception) { }
                 timer.Stop(); timer.Dispose(); motion.Stop(); motion.Dispose(); hints.Dispose();
                 if (mark != null) mark.Dispose(); if (appIcon != null) appIcon.Dispose();
             }

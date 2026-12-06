@@ -166,7 +166,7 @@ class SchemaTests(unittest.TestCase):
         self.assertFalse(read_only & mutating)
         self.assertEqual({entry["name"] for entry in TOOLS if entry["annotations"].get("destructiveHint")},
                          {"vegas_delete_event", "vegas_undo_last", "vegas_render", "vegas_save_project", "vegas_cancel_render",
-                          "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project"})
+                          "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project", "cutbridge_memory"})
         for entry in TOOLS:
             if entry["annotations"]["readOnlyHint"]:
                 self.assertNotIn("destructiveHint", entry["annotations"])
@@ -265,6 +265,38 @@ class SchemaTests(unittest.TestCase):
         validate_tool("vegas_add_effect", {"event_id": "1", "plugin": "Denoise", "allow_heavy": True})
         validate_tool("vegas_set_event_speed", {"event_id": "1", "rate": 0.5, "include_group": True})
 
+    def test_set_effect_changes_an_events_generator(self):
+        validate_tool("vegas_set_effect", {"event_id": "7", "generator": True, "plugin": "Titles & Text", "text": "FRAG 04"})
+        validate_tool("vegas_set_effect", {"event_id": "7", "generator": True, "include_shared": True, "plugin": "Titles & Text", "text": "A",
+                                           "font": "Arial", "size": 64, "parameters": [{"name": "TextColor", "color": [1, 0, 0, 1]}]})
+        validate_tool("vegas_set_effect", {"track_index": 1, "event_index": 0, "expected_revision": REV, "generator": True, "plugin": "Solid Color",
+                                           "parameters": [{"name": "Color", "color": [0, 0, 0, 1]}]})
+        for arguments, reason in (({"event_id": "7", "plugin": "Titles & Text", "text": "A"}, "index .* or generator"),
+                                  ({"event_id": "7", "index": 0, "generator": True, "plugin": "Glow", "preset": "Soft"}, "index .* or generator"),
+                                  ({"track_index": 1, "expected_revision": REV, "generator": True, "plugin": "Titles & Text", "text": "A"}, "targets an event"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text", "font": "Arial"}, "font and size need text"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text", "size": 30, "preset": "Default"}, "font and size need text"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text"}, "preset, parameters and/or text"),
+                                  ({"event_id": "7", "index": 0, "plugin": "Glow", "text": "A"}, "apply to generator"),
+                                  ({"event_id": "7", "index": 0, "plugin": "Glow", "preset": "Soft", "include_shared": True}, "apply to generator"),
+                                  ({"event_id": "7", "generator": True, "plugin": "Titles & Text", "text": "A", "size": 501}, "at most 500")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, reason):
+                validate_tool("vegas_set_effect", arguments)
+
+    def test_list_effects_inspects_an_event_or_a_track(self):
+        token = {"project_token": "a" * 32}
+        validate_tool("vegas_list_effects", {"event_id": "42", **token})
+        validate_tool("vegas_list_effects", {"track_index": 2})
+        validate_tool("vegas_list_effects", {"kind": "audio", "name": "Track EQ"})
+        for arguments, reason in (({"event_id": "42", "track_index": 2}, "event_id or track_index"),
+                                  ({"event_id": "42", "kind": "video"}, "kind and name list installed"),
+                                  ({"track_index": 2, "name": "Glow"}, "kind and name list installed"),
+                                  ({"event_id": "42", "expected_revision": REV}, "unexpected fields"),
+                                  ({"event_index": 0, "track_index": 2}, "unexpected fields")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, reason):
+                validate_tool("vegas_list_effects", arguments)
+        self.assertTrue(TOOL_MAP["vegas_list_effects"]["annotations"]["readOnlyHint"])
+
     def test_phase_two_tools_are_validated(self):
         validate_tool("vegas_add_generated", {"kind": "text", "start": 0, "duration": 3, "text": "FRAG 03", "size": 64,
                                               "parameters": [{"name": "TextColor", "color": [1, 1, 1, 1]}]})
@@ -341,6 +373,11 @@ class SchemaTests(unittest.TestCase):
 
     def test_phase_three_tools_are_validated(self):
         validate_tool("vegas_preflight", {})
+        validate_tool("vegas_preflight", {"renderer": "MAGIX AVC/AAC MP4", "template": "Internet UHD 2160p 59.94 fps (NVENC)"})
+        with self.assertRaisesRegex(ToolError, "renderer and template"):
+            validate_tool("vegas_preflight", {"renderer": "MAGIX AVC/AAC MP4"})
+        with self.assertRaisesRegex(ToolError, "renderer and template"):
+            validate_tool("vegas_preflight", {"template": "Internet UHD 2160p 59.94 fps (NVENC)"})
         validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "presets": ["Default"], "times": [1, 2],
                                                "parameters": [{"name": "Intensity", "number": 0.5}]})
         with self.assertRaisesRegex(ToolError, "event_id"):
@@ -351,6 +388,28 @@ class SchemaTests(unittest.TestCase):
             validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1, 2, 3, 4]})
         with self.assertRaises(ToolError):
             validate_tool("vegas_preview_effect", {"event_id": "1", "plugin": "Glow", "times": [1], "presets": ["a"] * 7})
+
+    def test_track_insertion_positions_require_expected_revision_and_forbid_conflicts(self):
+        # B4: optional absolute insertion index on track-creating tools requires expected_revision and cannot combine with video_track.
+        validate_tool("vegas_add_adjustment_track", {"index": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_adjustment_track", {"index": 1})
+        validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 2, "insert_at": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 2, "insert_at": 1})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_add_generated", {"kind": "solid", "start": 0, "duration": 2, "video_track": 0, "insert_at": 1, "expected_revision": REV})
+        validate_tool("vegas_add_clips", {"clips": [{"path": str(self.clip), "start": 0, "duration": 1}], "insert_video_track": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_clips", {"clips": [{"path": str(self.clip), "start": 0, "duration": 1}], "insert_video_track": 1})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_add_clips", {"clips": [{"path": str(self.clip), "start": 0, "duration": 1, "video_track": 0}], "insert_video_track": 1, "expected_revision": REV})
+        cue = [{"start": 0, "end": 1, "text": "hi"}]
+        validate_tool("vegas_add_subtitles", {"cues": cue, "insert_at": 1, "expected_revision": REV})
+        with self.assertRaisesRegex(ToolError, "expected_revision"):
+            validate_tool("vegas_add_subtitles", {"cues": cue, "insert_at": 1})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_add_subtitles", {"cues": cue, "video_track": 0, "insert_at": 1, "expected_revision": REV})
 
     def test_list_media_sort_and_token_are_validated(self):
         directory = str(Path(__file__).resolve().parent)
@@ -385,6 +444,39 @@ class SchemaTests(unittest.TestCase):
                 validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [span]}})
         validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [{"start": 1, "end": 2}]}})
 
+    def test_sheet_output_path_validation(self):
+        existing = self.dir / "existing.jpg"
+        existing.write_bytes(b"keep")
+        valid_out = str(self.dir / "sheet.jpg")
+        cases = [("cutbridge_contact_sheet", {"path": str(self.clip)}),
+                 ("cutbridge_frame_sheet", {"items": [{"path": str(self.clip), "time": 0}]})]
+        for name, base in cases:
+            with self.subTest(tool=name):
+                self.assertEqual(validate_tool(name, {**base, "output": valid_out})["output"], valid_out)
+                validate_tool(name, {**base, "output": str(self.dir / "sheet.JPEG")})
+                for bad, pattern in (("sheet.jpg", "absolute"), (str(self.dir / "sheet.png"), r"\.jpg"),
+                                     (str(self.dir / "missing" / "sheet.jpg"), "output parent does not exist"),
+                                     (str(self.dir), "is a directory"),
+                                     (str(existing), "file exists")):
+                    with self.assertRaisesRegex(ToolError, pattern, msg=bad):
+                        validate_tool(name, {**base, "output": bad})
+                outside = self.dir / "outside"
+                outside.mkdir(exist_ok=True)
+                with patch.dict(os.environ, {"CUTBRIDGE_OUTPUT_ROOT": str(outside)}), \
+                        self.assertRaisesRegex(ToolError, "CUTBRIDGE_OUTPUT_ROOT"):
+                    validate_tool(name, {**base, "output": valid_out})
+
+    def test_contact_sheet_fps_validation(self):
+        for rate in (1, 12, 29.97, 30):
+            with self.subTest(fps=rate):
+                self.assertEqual(validate_tool("cutbridge_contact_sheet", {"path": str(self.clip), "fps": rate})["fps"], rate)
+        for bad in (0, 0.5, 30.1, 60, True, "12"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ToolError, "fps"):
+                validate_tool("cutbridge_contact_sheet", {"path": str(self.clip), "fps": bad})
+        with self.assertRaisesRegex(ToolError, "not both") as caught:
+            validate_tool("cutbridge_contact_sheet", {"path": str(self.clip), "fps": 12, "count": 16})
+        self.assertIn("omit", str(caught.exception))
+
     # PROTO-15
     def test_tool_list_stays_within_its_size_budget(self):
         # Every tools/list turn pays for this in client context. Measured 27557 bytes with vegas_merge_project and
@@ -405,7 +497,13 @@ class SchemaTests(unittest.TestCase):
         # 56484 with list_media pages, audio_levels series and check_render allowed_black, paid for by shorter descriptions.
         # 56469 with list_media match and check_render background, likewise.
         # 56484 with list_media token and a typed sort, paid for by a shorter list_media description.
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 56500)
+        # 57565 with cutbridge_fx_preview output clip, beside, audio and roi (about 1.1 kB; effects engine v2, step 1).
+        # 59262 with cutbridge_direction (about 1.7 kB; art direction D0: its documents are advertised short).
+        # 63532 with cutbridge_profile (1.4 kB, D1), cutbridge_evidence (1.8 kB, D2) and cutbridge_memory (1.1 kB, D3);
+        # 63590 with cutbridge_profile background, paid in part by a shorter description.
+        # 63596 with list_effects inspection, set_effect generator and cutbridge_direction schema, paid in part by shorter
+        # event_id and expected_revision descriptions (repeated 12 and 25 times).
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 63600)
 
 
 if __name__ == "__main__":

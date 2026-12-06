@@ -1,0 +1,208 @@
+"""Evidence packs (art direction, D2): files an evaluator looks at, each frame labelled with its source frame number.
+
+Files only, written to the media cache: nothing is returned inline, and no file path is burned into a picture. Frames are
+counted at the file's nominal rate from its first decoded frame, as in profiles and the effects engine, so a finding can cite
+the number it reads on screen.
+"""
+
+import math
+from fractions import Fraction
+from pathlib import Path
+
+from . import media, profiles
+from .schemas import ToolError
+
+MAX_CLIP_FRAMES = 600
+# An evidence clip is small and short: the processor encoder is fast enough; mpeg4 is built into every FFmpeg.
+ENCODERS = (("libx264", ["-crf", "23", "-preset", "veryfast"]), ("mpeg4", ["-q:v", "3"]))
+SCORE_WIDTH, TRACK_HEIGHT, LOUDNESS_HEIGHT, BEAT_HEIGHT = 1280, 160, 100, 12
+THUMBNAILS, THUMB_SIZE = 16, (80, 45)
+
+
+def _facts(path, cache):
+    meta = media.info(path, cache)
+    video = profiles._video(meta)
+    rate = profiles.nominal_rate(video)
+    return meta, {**video, "lead": profiles.leads(meta)[0]}, rate, media.video_frames(path, cache, video)[0]
+
+
+def _seek(first, rate, video):
+    return profiles.seek(first, rate, video["lead"])
+
+
+def _frames(first, count, rate):
+    """Stamp frames by rank in integer ticks of the exact rate, then keep `count` of them."""
+    return f"settb={rate.denominator}/{rate.numerator},setpts=N,trim=end_frame={count}"
+
+
+def _number(first, size):
+    """The source frame number (first + n) burned at the bottom left."""
+    if not media.FONT.is_file():
+        raise ToolError(f"The font {media.FONT} is missing, so frame numbers cannot be burned; nothing was written.")
+    return (f"drawtext=fontfile='{media._filter_path(media.FONT)}':text='%{{eif\\:n+{first}\\:d}}':x=3:y=h-th-3:fontsize={size}:"
+            "fontcolor=yellow:box=1:boxcolor=black@0.7")
+
+
+def _count(path):
+    done = media._run([media._tool("ffprobe"), "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                       "stream=nb_read_frames", "-of", "csv=p=0", str(path)], 120)
+    return int(done.stdout.decode().strip() or 0)
+
+
+def _inside(first, count, total):
+    if first < 0 or first + count > total:
+        raise ToolError(f"Frames {first} to {first + count - 1} are not all inside the file (frames 0 to {total - 1}).")
+
+
+def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None):
+    """frames frames from start_frame at low resolution, each labelled with its source frame number; sound when asked."""
+    meta, video, rate, total = _facts(path, cache)
+    if frames > MAX_CLIP_FRAMES:
+        raise ToolError(f"An evidence clip holds at most {MAX_CLIP_FRAMES} frames.")
+    _inside(start_frame, frames, total)
+    with_audio = audio and any(stream["type"] == "audio" for stream in meta["streams"])
+
+    def build(base):
+        out = base.with_suffix(".mp4")
+        chain = f"[0:v:0]{_frames(start_frame, frames, rate)}"
+        if crop:
+            chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
+        chain += f",scale={width}:-2,{_number(start_frame, max(12, width // 30))},format=yuv420p[v]"
+        # The sound keeps its place against the picture, a later start included.
+        sound = (["-map", "0:a:0", *profiles.sound_filter(profiles.sound_offset(start_frame, rate, video["lead"])), "-c:a", "aac",
+                  "-b:a", "128k"] if with_audio else ["-an"])
+        errors = []
+        for encoder, options in ENCODERS:
+            try:
+                media._run([media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *_seek(start_frame, rate, video),
+                            "-i", str(path), "-filter_complex", chain, "-map", "[v]", *sound, "-c:v", encoder, *options, "-fps_mode", "cfr",
+                            "-r", f"{rate.numerator}/{rate.denominator}", "-t", f"{float(frames / rate):.6f}", "-movflags", "+faststart",
+                            str(out)], 300)
+                break
+            except ToolError as error:
+                errors.append(f"{encoder}: {error}")
+                out.unlink(missing_ok=True)
+        else:
+            raise ToolError("No encoder worked: " + " | ".join(errors))
+        if _count(out) != frames:
+            raise ToolError(f"The evidence clip does not hold {frames} frames; the file's timestamps are not regular enough.")
+        w, h = media._size(out)
+        return {"kind": "video", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "start_frame": start_frame,
+                "frames": frames, "rate": f"{rate.numerator}/{rate.denominator}", "audio": with_audio,
+                "labels": "each frame shows its source frame number at the bottom left"}
+    # seek=2: the sound of a clip from frame 0 of a picture starting after its sound now starts with the picture.
+    # sync=2 (clips with sound only): a sound that starts after the picture keeps its delay.
+    return media._cached(cache, media._key(path, "evidence_clip", start=start_frame, frames=frames, width=width, audio=with_audio, crop=crop, seek=2,
+                                           **({"sync": 2} if with_audio else {})), build)
+
+
+def cut_rows(path, cache, cuts, around=2, tile_width=192):
+    """One row per cut: the 2 * around + 1 frames around it (moved inside the file near its edges), each labelled."""
+    meta, video, rate, total = _facts(path, cache)
+    count = 2 * around + 1
+    if total < count:
+        raise ToolError(f"The file has fewer than {count} frames.")
+    rows = []
+    for cut in cuts:
+        _inside(cut, 1, total)
+        rows.append({"cut": cut, "first_frame": min(max(0, cut - around), total - count), "frames": count})
+
+    def build(base):
+        out = base.with_suffix(".jpg")
+        command, branches = [media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y"], []
+        for index, row in enumerate(rows):
+            command += [*_seek(row["first_frame"], rate, video), "-i", str(path)]
+            branches.append(f"[{index}:v:0]{_frames(row['first_frame'], count, rate)},{media._width(tile_width)},"
+                            f"{_number(row['first_frame'], 14)},tile={count}x1[r{index}]")
+        stack = "" if len(rows) == 1 else ";" + "".join(f"[r{index}]" for index in range(len(rows))) + f"vstack=inputs={len(rows)}[sheet]"
+        media._run([*command, "-filter_complex", ";".join(branches) + stack, "-map", "[sheet]" if stack else "[r0]",
+                    "-frames:v", "1", "-q:v", "3", str(out)], 300)
+        w, h = media._size(out)
+        return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "rows": rows,
+                "rate": f"{rate.numerator}/{rate.denominator}", "order": "one row per cut, frames left to right, each labelled"}
+    return media._cached(cache, media._key(path, "evidence_cuts", cuts=list(cuts), around=around, tile_width=tile_width, fit=2), build)
+
+
+def _canvas(measured):
+    """The tracks drawn in grey levels on one axis, the picture's own length (frames / rate): loudness bars at the bottom where
+    the series has a value, a lighter band along the top where beats were measured and beat ticks inside it, cuts as
+    full-height lines. Nothing is drawn past what was measured."""
+    width, height = SCORE_WIDTH, TRACK_HEIGHT
+    pixels = bytearray([24]) * (width * height)
+    total, tracks = measured["frames"], measured["tracks"]
+    seconds = total / float(Fraction(measured["rate"]))
+    loudness = tracks.get("loudness", {}).get("momentary_lufs", [])
+    first_end = tracks.get("loudness", {}).get("first_end_seconds", 0.5)
+    for x in range(width):
+        at = x / width * seconds   # value k covers the 400 ms ending at first_end + k * 0.5 s
+        index = math.ceil((at - first_end) / 0.5)
+        bar = round((loudness[index] + 70) / 70 * LOUDNESS_HEIGHT) if 0 <= index < len(loudness) else 0
+        for y in range(height - bar, height):
+            pixels[y * width + x] = 96
+    grid = measured["measures"]["cut_to_beat"]
+    if "bpm" in grid:
+        beat, first = 60 / grid["bpm"], grid["first_beat"]
+        low, high = max(0.0, grid["covered"][0]), min(seconds, grid["covered"][1])
+        for x in range(round(low / seconds * (width - 1)), round(high / seconds * (width - 1)) + 1 if high > low else 0):
+            for y in range(BEAT_HEIGHT):
+                pixels[y * width + x] = 40
+        at = first + math.ceil((low - first) / beat) * beat
+        while at <= high:
+            x = min(width - 1, round(at / seconds * (width - 1)))
+            for y in range(BEAT_HEIGHT):
+                pixels[y * width + x] = 160
+            at += beat
+    for cut in tracks["cuts"]:
+        x = min(width - 1, round(cut / total * (width - 1)))
+        for y in range(height):
+            pixels[y * width + x] = 255
+    return bytes(pixels)
+
+
+def score(path, cache, threshold=None, music=None):
+    """The profile over time (cuts, beats, momentary loudness) above thumbnails of shots, each labelled with its frame."""
+    meta, video, rate, total = _facts(path, cache)
+    measured = profiles.profile(path, cache, threshold, music)
+    cuts = measured["tracks"]["cuts"]
+    bounds = [0, *cuts, measured["frames"]]
+    shots = list(zip(bounds, bounds[1:]))
+    picked = shots if len(shots) <= THUMBNAILS else [shots[round(k * (len(shots) - 1) / (THUMBNAILS - 1))] for k in range(THUMBNAILS)]
+    middles = [(start + end - 1) // 2 for start, end in picked]
+    tile_w, tile_h = THUMB_SIZE
+
+    def build(base):
+        out, canvas = base.with_suffix(".png"), base.with_suffix(".gray")
+        canvas.write_bytes(_canvas(measured))
+        command = [media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                   "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{SCORE_WIDTH}x{TRACK_HEIGHT}", "-i", str(canvas)]
+        branches = []
+        for index, middle in enumerate(middles, 1):
+            command += [*_seek(middle, rate, video), "-i", str(path)]
+            branches.append(f"[{index}:v:0]{_frames(middle, 1, rate)},{media._fit(tile_w, tile_h)},"
+                            f"pad={tile_w}:{tile_h}:(ow-iw)/2:(oh-ih)/2,{_number(middle, 10)},format=rgb24[s{index}]")
+        row = "".join(f"[s{index}]" for index in range(1, len(middles) + 1))
+        joined = f"{row}hstack=inputs={len(middles)}," if len(middles) > 1 else f"{row}"
+        # RGB, not 4:2:0: the 45-pixel row of thumbnails has an odd height.
+        graph = ";".join(branches) + f";{joined}pad={SCORE_WIDTH}:{tile_h}:0:0:color=0x181818[thumbs];[0:v]format=rgb24[tracks];" \
+                                     "[tracks][thumbs]vstack[score]"
+        media._run([*command, "-filter_complex", graph, "-map", "[score]", "-frames:v", "1", str(out)], 300)
+        w, h = media._size(out)
+        return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size,
+                "thumbnail_frames": middles, "rate": measured["rate"],
+                "layout": "top: the picture's length from left to right; cuts as white lines over the whole height; along the top edge, a "
+                          "lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from "
+                          "-70 LUFS (empty) to 0 LUFS where it was measured; bottom: the middle frame of shots, labelled with its frame number"}
+    # shape=2: one time axis (the picture's frames), beats and loudness drawn only where measured. shape=3: decoded frames.
+    # shape=4: the file's own beats read over the sound's interval (profiles shape=4).
+    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=4)
+    return media._cached(cache, key, build)
+
+
+def call(cache, arguments):
+    kind, path = arguments["kind"], Path(arguments["path"])
+    if kind == "clip":
+        return clip(path, cache, arguments["start_frame"], arguments["frames"], arguments.get("width", 480), arguments.get("audio", False),
+                    arguments.get("crop"))
+    if kind == "cuts":
+        return cut_rows(path, cache, arguments["cuts"], arguments.get("around", 2))
+    return score(path, cache, arguments.get("threshold"), arguments.get("music"))

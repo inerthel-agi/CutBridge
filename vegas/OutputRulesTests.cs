@@ -64,6 +64,11 @@ namespace CutBridge.VegasConnector
                 UndoBlocks();
                 Palette();
                 Merge();
+                Containers(directory);
+                SnapshotAndPanelRules();
+                MutationValidationAndRollback();
+                PlacementAndPreflight();
+                RevisionAndPanelLifecycle();
                 Console.WriteLine("OutputRules checks passed: " + checks);
                 return 0;
             }
@@ -250,8 +255,9 @@ namespace CutBridge.VegasConnector
                 Assert(OutputRules.Mp4Problem(mp4, ".MOV") == null, "moov first is fine");
                 File.WriteAllBytes(mp4, new byte[] { 0, 0, 0, 4, 1, 2, 3, 4 });
                 Assert(OutputRules.Mp4Problem(mp4, ".mp4").Contains("atom of 4 bytes"), "malformed atom named");
-                Assert(OutputRules.Mp4Problem(mp4, ".wav") == null && OutputRules.Mp4Problem(mp4, ".avi") == null, "other containers are not judged");
-                Assert(OutputRules.Mp4Problem(mp4 + ".missing", ".mp4") == null, "unreadable file is left to the other checks");
+                Assert(OutputRules.Mp4Problem(mp4, ".wav") == null, "non-video containers are not judged");
+                Assert(OutputRules.Mp4Problem(mp4, ".avi") != null, "corrupt avi is rejected");
+                Assert(OutputRules.Mp4Problem(mp4 + ".missing", ".mp4") != null, "missing file is not reported readable");
             }
             finally { try { File.Delete(mp4); } catch (IOException) { } }
             // CB-03: effect parameter values enter the fingerprint culture-free and unambiguous.
@@ -263,7 +269,15 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.FingerprintValue("a,b") != OutputRules.FingerprintValue("a") + "," + OutputRules.FingerprintValue("b"), "a string cannot imitate two values");
             Assert(OutputRules.FingerprintValue(0.1) != OutputRules.FingerprintValue(0.1000001), "a small parameter change changes the fingerprint");
             Assert(!OutputRules.EnvelopeProblem(1, 0, 2, new List<double[]> { new double[] { 1.5, 6.5 } }).Contains(","), "envelope message under fr-FR");
+            string frSub = OutputRules.SubtitleConflict(new List<double[]> { new double[] { 5.5, 6.5 }, new double[] { 1.25, 2.5 } }, new List<double[]>());
+            Assert(frSub.Contains("1.25 s") && frSub.Contains("5.5 s") && !frSub.Contains("1,25") && !frSub.Contains("5,5"), "subtitle out-of-order message uses invariant decimals under fr-FR");
+            int[] frMatched;
+            Assert(!OutputRules.MatchKeyframeTimes(new[] { 1.25 }, new[] { 0.0 }, 0.0005, out frMatched).Contains(","), "keyframe match message under fr-FR");
             Assert(OutputRules.FrameRateVerdict(59.94, 60) == 1, "frame rate verdict under fr-FR");
+            string frOffGrid = OutputRules.OffGridStartWarning(22.708, 60000.0 / 1001, 0, "baked.mp4");
+            Assert(frOffGrid != null && frOffGrid.Contains("22.708 s") && !frOffGrid.Contains("22,708"), "A1: off-grid warning uses invariant decimals under fr-FR");
+            string frCard = OutputRules.PreflightCardNote(new Dictionary<string, object> { { "problems", 1 }, { "first_problem", "Gap at 1.5 s" } });
+            Assert(frCard != null && frCard.Contains("1 problem."), "B9: approval card preflight note works under fr-FR");
             Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture; Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
         }
 
@@ -351,10 +365,30 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.TitleRtf("one\ntwo", null, 48).Contains("one\\par two"), "line break becomes a paragraph");
             Assert(OutputRules.TitleRtf("a\tb\rc", null, 48).Contains("a\\tab b\\par c"), "tab and a lone CR survive as RTF controls");
             Assert(OutputRules.TitleRtf("x", "Bad{Font};", 48).Contains("BadFont;"), "font name cannot break the font table");
+            string font; double size;
+            Assert(OutputRules.TitleStyle(OutputRules.TitleRtf("one\ntwo {x}", "Arial Black", 30.5), out font, out size) && font == "Arial Black" && size == 30.5,
+                "font and size read back from a title CutBridge wrote");
+            Assert(OutputRules.TitleStyle(plain, out font, out size) && font == "Verdana" && size == 48, "default font and size read back");
+            Assert(!OutputRules.TitleStyle("{\\rtf1\\ansi{\\fonttbl\\f0 Arial;}\\f0\\fs40 hi}", out font, out size) && font == null, "an RTF CutBridge did not write is not read");
+            Assert(!OutputRules.TitleStyle("FRAG 03", out font, out size) && !OutputRules.TitleStyle(null, out font, out size), "plain text or nothing is not a title style");
 
             List<double[]> cues = new List<double[]> { new double[] { 0, 1 }, new double[] { 1, 2.5 } }, free = new List<double[]>();
+            Func<string, double> chars = delegate(string s) { return s.Length; };
+            Equal("A long subtitle line that runs to about", OutputRules.FitLines("A long subtitle line that runs to about", chars, 42), "a line that fits is kept");
+            Equal("A long subtitle\nline that runs to\nabout\nseventy characters", OutputRules.FitLines("A long subtitle line that runs to about\nseventy characters", chars, 18),
+                  "only lines that do not fit are broken further, at spaces, keeping the breaks already there");
+            Equal("extraordinarily\nlong", OutputRules.FitLines("extraordinarily long", chars, 6), "a word wider than the frame stays whole");
+            Equal("", OutputRules.FitLines("", chars, 10), "nothing stays nothing");
+            Assert(OutputRules.KeepInside(0.15, 0.09, 0.02) == 0.15, "a block that fits keeps its place");
+            Assert(Math.Abs(OutputRules.KeepInside(0.15, 0.32, 0.02) - 0.34) < 1e-9, "a tall block near the bottom moves up just enough");
+            Assert(Math.Abs(OutputRules.KeepInside(0.85, 0.32, 0.02) - 0.66) < 1e-9, "a tall block near the top moves down just enough");
+            Assert(OutputRules.KeepInside(0.15, 0.6, 0.02) == 0.5, "a block taller than the frame is centred");
             Assert(OutputRules.SubtitleConflict(cues, free) == null, "touching cues on an empty track pass");
-            Assert(OutputRules.SubtitleConflict(new List<double[]> { new double[] { 0, 1.2 }, new double[] { 1, 2 } }, free).StartsWith("Cue 1"), "overlapping cues are refused");
+            string overlap = OutputRules.SubtitleConflict(new List<double[]> { new double[] { 0, 1.2 }, new double[] { 1, 2 } }, free);
+            Assert(overlap != null && overlap.StartsWith("Cue 1") && overlap.Contains("overlaps"), "overlapping cues are refused with an overlap message");
+            string unordered = OutputRules.SubtitleConflict(new List<double[]> { new double[] { 5, 6 }, new double[] { 1, 2 } }, free);
+            Assert(unordered != null && unordered.StartsWith("Cue 1") && unordered.Contains("out of order") && !unordered.Contains("overlap")
+                && unordered.Contains("1 s") && unordered.Contains("5 s"), "B8: non-overlapping out-of-order cues report out-of-order instead of overlap");
             Assert(OutputRules.SubtitleConflict(cues, new List<double[]> { new double[] { 2, 4 } }).Contains("already on that track"), "a clip under a cue is refused");
             Assert(OutputRules.SubtitleConflict(cues, new List<double[]> { new double[] { 2.5, 4 } }) == null, "an event right after the last cue passes");
         }
@@ -487,7 +521,447 @@ namespace CutBridge.VegasConnector
                 foreach (int mark in Theme.Marks)
                     Assert(Theme.Contrast(mark, back) >= 3, "mark " + mark.ToString("X6") + " on " + back.ToString("X6") + " is below 3:1");
             }
-            Assert(Theme.Contrast(Theme.Base, Theme.Ink) >= 4.5, "text of a checked chip (base on white)");
+            foreach (int[] pair in Theme.FilledPairs)
+                Assert(Theme.Contrast(pair[0], pair[1]) >= 4.5, "text " + pair[0].ToString("X6") + " on its fill " + pair[1].ToString("X6") + " is below 4.5:1");
+        }
+
+        private static byte[] Le32(uint value)
+        {
+            return new byte[] { (byte)(value & 0xFF), (byte)((value >> 8) & 0xFF), (byte)((value >> 16) & 0xFF), (byte)((value >> 24) & 0xFF) };
+        }
+
+        private static void Containers(string directory)
+        {
+            // C4: AVI (RIFF/AVI with hdrl and movi, including odd-sized chunk padding).
+            string avi = Path.Combine(directory, "sample.avi");
+            byte[] hdrl = Encoding.ASCII.GetBytes("LIST").Concat(Le32(13)).Concat(Encoding.ASCII.GetBytes("hdrl123456789")).Concat(new byte[] { 0 }).ToArray();
+            byte[] movi = Encoding.ASCII.GetBytes("LIST").Concat(Le32(8)).Concat(Encoding.ASCII.GetBytes("movi0000")).ToArray();
+            byte[] aviBody = Encoding.ASCII.GetBytes("AVI ").Concat(hdrl).Concat(movi).ToArray();
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("RIFF").Concat(Le32((uint)aviBody.Length)).Concat(aviBody).ToArray());
+            Assert(OutputRules.Mp4Problem(avi, ".avi") == null, "valid AVI passes");
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("RIFF").Concat(Le32((uint)(aviBody.Length + 20))).Concat(aviBody).ToArray());
+            Assert(OutputRules.Mp4Problem(avi, ".avi") != null, "truncated AVI fails");
+            byte[] noMovi = Encoding.ASCII.GetBytes("AVI ").Concat(hdrl).ToArray();
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("RIFF").Concat(Le32((uint)noMovi.Length)).Concat(noMovi).ToArray());
+            Assert(OutputRules.Mp4Problem(avi, ".avi") != null, "AVI without movi fails");
+            File.WriteAllBytes(avi, Encoding.ASCII.GetBytes("NOT_RIFF_DATA_00"));
+            Assert(OutputRules.Mp4Problem(avi, ".avi") != null, "garbage AVI fails");
+
+            // C4: MKV / WebM (EBML header + Matroska Segment).
+            string mkv = Path.Combine(directory, "sample.mkv");
+            byte[] ebml = new byte[] { 0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01 };
+            byte[] segment = new byte[] { 0x18, 0x53, 0x80, 0x67, 0x85, 0x15, 0x49, 0xA9, 0x66, 0x80 };
+            File.WriteAllBytes(mkv, ebml.Concat(segment).ToArray());
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") == null && OutputRules.Mp4Problem(mkv, ".webm") == null, "valid MKV/WebM passes");
+            byte[] voidEl = new byte[] { 0xEC, 0x82, 0x00, 0x00 };
+            byte[] unknownSeg = new byte[] { 0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x15, 0x49, 0xA9, 0x66, 0x80 };
+            File.WriteAllBytes(mkv, ebml.Concat(voidEl).Concat(unknownSeg).ToArray());
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") == null, "MKV with Void and unknown-size Segment passes");
+            File.WriteAllBytes(mkv, ebml);
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") != null, "MKV without Segment fails");
+            File.WriteAllBytes(mkv, new byte[] { 0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01, 0x18, 0x53, 0x80, 0x67, 0x90, 0x00 });
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") != null, "truncated MKV Segment fails");
+            File.WriteAllBytes(mkv, new byte[] { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07 });
+            Assert(OutputRules.Mp4Problem(mkv, ".mkv") != null, "garbage MKV fails");
+
+            // C4: MXF (SMPTE ST 377-1 Header Partition Pack KLV, optional run-in, BER length >= 88).
+            string mxf = Path.Combine(directory, "sample.mxf");
+            byte[] mxfKey = new byte[] { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x02, 0x04, 0x00 };
+            byte[] mxfBody = new byte[88];
+            File.WriteAllBytes(mxf, mxfKey.Concat(new byte[] { 0x81, 88 }).Concat(mxfBody).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") == null, "valid MXF passes");
+            File.WriteAllBytes(mxf, new byte[32].Concat(mxfKey).Concat(new byte[] { 88 }).Concat(mxfBody).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") == null, "valid MXF with run-in and short BER length passes");
+            File.WriteAllBytes(mxf, mxfKey.Concat(new byte[] { 0x81, 88 }).Concat(new byte[20]).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") != null, "truncated MXF Partition Pack fails");
+            File.WriteAllBytes(mxf, mxfKey.Concat(new byte[] { 40 }).Concat(new byte[100]).ToArray());
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf").Contains("too short"), "short MXF Partition Pack (<88 bytes) fails");
+            byte[] mxfFooterKey = new byte[] { 0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01, 0x04, 0x04, 0x00 };
+            byte[] headerWithFooter = new byte[88];
+            headerWithFooter[31] = 106; // FooterPartition offset = 16 + 2 + 88 = 106
+            byte[] completeMxf = mxfKey.Concat(new byte[] { 0x81, 88 }).Concat(headerWithFooter).Concat(mxfFooterKey).Concat(new byte[] { 88 }).Concat(new byte[88]).ToArray();
+            File.WriteAllBytes(mxf, completeMxf);
+            Assert(OutputRules.ContainerProblem(mxf, ".mxf") == null, "valid MXF with Footer Partition Pack passes");
+            File.WriteAllBytes(mxf, completeMxf.Take(120).ToArray());
+            Assert(OutputRules.ContainerProblem(mxf, ".mxf").Contains("Footer"), "MXF truncated before Footer Partition Pack fails");
+            File.WriteAllBytes(mxf, new byte[120]);
+            Assert(OutputRules.Mp4Problem(mxf, ".mxf") != null, "garbage MXF fails");
+
+            // C4: MP4 truncated atom and 64-bit extended size (size == 1).
+            string mp4Edge = Path.Combine(directory, "edge.mp4");
+            byte[] ftyp = new byte[] { 0, 0, 0, 12, (byte)'f', (byte)'t', (byte)'y', (byte)'p', 0, 0, 0, 0 };
+            byte[] moov = new byte[] { 0, 0, 0, 8, (byte)'m', (byte)'o', (byte)'o', (byte)'v' };
+            byte[] mdat64 = new byte[] { 0, 0, 0, 1, (byte)'m', (byte)'d', (byte)'a', (byte)'t', 0, 0, 0, 0, 0, 0, 0, 20, 1, 2, 3, 4 };
+            File.WriteAllBytes(mp4Edge, ftyp.Concat(mdat64).Concat(moov).ToArray());
+            Assert(OutputRules.ContainerProblem(mp4Edge, ".mp4") == null, "valid 64-bit mp4 atom passes");
+            byte[] truncMdat = new byte[] { 0, 0, 0, 99, (byte)'m', (byte)'d', (byte)'a', (byte)'t', 1, 2, 3, 4 };
+            File.WriteAllBytes(mp4Edge, ftyp.Concat(moov).Concat(truncMdat).ToArray());
+            Assert(OutputRules.ContainerProblem(mp4Edge, ".mp4").Contains("truncated"), "truncated mp4 atom after moov fails");
+
+            // C5: a held file is retried; still held, it is not refused (the render path deletes what is refused).
+            string lockedMp4 = Path.Combine(directory, "locked.mp4");
+            byte[] validMp4 = ftyp.Concat(moov).ToArray();
+            File.WriteAllBytes(lockedMp4, validMp4);
+            using (new FileStream(lockedMp4, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                Assert(OutputRules.ContainerProblem(lockedMp4, ".mp4", 2) == null, "a held mp4 is left to the other checks: refusing it would delete a finished render");
+            File.WriteAllBytes(lockedMp4, ftyp);   // no moov: only the retry can see it
+            FileStream transient = new FileStream(lockedMp4, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            Thread releaser = new Thread(delegate() { Thread.Sleep(120); transient.Dispose(); });
+            releaser.Start();
+            try { Assert(OutputRules.ContainerProblem(lockedMp4, ".mp4") != null, "a broken mp4 held for a moment is still refused once released"); }
+            finally { releaser.Join(10000); }
+        }
+
+        private static void SnapshotAndPanelRules()
+        {
+            // C6: flat frame OR non-flat frame matching a previous snapshot batch after a change or at another timestamp triggers retake.
+            Dictionary<string, double> previous = new Dictionary<string, double>(StringComparer.Ordinal) { { "hashA", 5.0 }, { "hashB", 10.0 } };
+            Assert(OutputRules.ShouldRetakeSnapshot(0.5, "hashNew", previous, "rev1", "rev1", 1.0), "flat picture always retaken");
+            Assert(!OutputRules.ShouldRetakeSnapshot(40.0, "hashNew", previous, "rev1", "rev2", 5.0), "new non-flat picture not retaken");
+            Assert(OutputRules.ShouldRetakeSnapshot(40.0, "hashA", previous, "rev1", "rev1", 7.0), "previous batch frame at a different timestamp triggers retake");
+            Assert(OutputRules.ShouldRetakeSnapshot(40.0, "hashA", previous, "rev1", "rev2", 5.0), "previous batch frame after a revision change triggers retake");
+            Assert(!OutputRules.ShouldRetakeSnapshot(40.0, "hashA", previous, "rev1", "rev1", 5.0), "same frame at same timestamp and unchanged revision does not waste a retake");
+            Assert(!OutputRules.ShouldRetakeSnapshot(40.0, "hashA", null, null, "rev1", 5.0), "first batch with no history does not retake non-flat frame");
+
+            // C11: Stop and panel close are allowed while a render waits for approval, blocked only while a command actively runs.
+            Assert(OutputRules.CanStopConnector(false, false, false), "stopped connector can start");
+            Assert(OutputRules.CanStopConnector(true, false, false), "idle running connector can stop");
+            Assert(OutputRules.CanStopConnector(true, true, true), "awaiting-approval render can stop");
+            Assert(!OutputRules.CanStopConnector(true, true, false), "actively executing command blocks stop");
+            Assert(OutputRules.CanClosePanel(false, false), "idle panel can close");
+            Assert(OutputRules.CanClosePanel(true, true), "panel awaiting render approval can close");
+            Assert(!OutputRules.CanClosePanel(true, false), "panel blocks close while a command executes");
+
+            // S1: approval card attention fires once on appearance, stops on clearance, and stays silent in preview.
+            Assert(OutputRules.ApprovalAttentionChange(false, true, false) == 1, "S1: appearing approval card starts taskbar flash and chime");
+            Assert(OutputRules.ApprovalAttentionChange(true, true, false) == 0, "S1: steady waiting approval card does not re-chime");
+            Assert(OutputRules.ApprovalAttentionChange(true, false, false) == -1, "S1: cleared approval card stops taskbar flashing");
+            Assert(OutputRules.ApprovalAttentionChange(false, false, false) == 0, "S1: idle state needs no attention change");
+            Assert(OutputRules.ApprovalAttentionChange(false, true, true) == 0 && OutputRules.ApprovalAttentionChange(true, false, true) == 0,
+                "S1: preview window never flashes or chimes");
+
+            // S2: Keep media open chip refreshes when KeepMediaAlwaysOpen changes even if CloseMediaOnFocusLoss stays null.
+            Assert(OutputRules.ShouldRefreshMediaChip(null, null, true, false),
+                "S2: saved Keep media open loaded on Start refreshes chip even when VEGAS preference is unreadable (null -> null)");
+            Assert(!OutputRules.ShouldRefreshMediaChip(null, null, true, true),
+                "S2: unchanged unreadable preference and toggle skips redundant refresh");
+            Assert(OutputRules.ShouldRefreshMediaChip(null, null, false, null),
+                "S2: invalidated shownKeepMedia forces refresh even when preference stays null");
+            Assert(OutputRules.ShouldRefreshMediaChip(true, false, false, false),
+                "S2: changed VEGAS close-media preference refreshes chip");
+        }
+
+        private static void MutationValidationAndRollback()
+        {
+            // A2: effect parameter batch and keyframe validation runs across all parameters before any write.
+            Assert(OutputRules.ParameterKeyframeTimeProblem(0, -1, 5) == null && OutputRules.ParameterKeyframeTimeProblem(5.0000005, 0, 5) == null,
+                "A2: valid parameter keyframe times pass");
+            Assert(OutputRules.ParameterKeyframeTimeProblem(1, 1, 5).Contains("strictly increasing"), "A2: equal parameter keyframe times refused");
+            Assert(OutputRules.ParameterKeyframeTimeProblem(6, 1, 5).Contains("beyond the target duration (5 s)"), "A2: parameter keyframe beyond duration refused");
+
+            Dictionary<string, OutputRules.EffectParameterInfo> fxParams = new Dictionary<string, OutputRules.EffectParameterInfo>(StringComparer.Ordinal)
+            {
+                { "Brightness", new OutputRules.EffectParameterInfo { Type = "Double", CanAnimate = true } },
+                { "Mode", new OutputRules.EffectParameterInfo { Type = "Choice", CanAnimate = false, Choices = new[] { "Normal", "Vivid" } } },
+                { "Steps", new OutputRules.EffectParameterInfo { Type = "Integer", CanAnimate = false } },
+                { "Color", new OutputRules.EffectParameterInfo { Type = "RGBA", CanAnimate = false } },
+                { "Tint", new OutputRules.EffectParameterInfo { Type = "RGB", CanAnimate = false } },
+                { "Static", new OutputRules.EffectParameterInfo { Type = "Double", CanAnimate = false } },
+                { "Enabled", new OutputRules.EffectParameterInfo { Type = "Boolean", CanAnimate = false } },
+                { "Location", new OutputRules.EffectParameterInfo { Type = "Double2D", CanAnimate = false } },
+                { "Text", new OutputRules.EffectParameterInfo { Type = "String", CanAnimate = false } }
+            };
+            List<OutputRules.EffectParameterRequest> validBatch = new List<OutputRules.EffectParameterRequest>
+            {
+                new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "keyframes", KeyframeTimes = new[] { 0.0, 1.5, 4.0 } },
+                new OutputRules.EffectParameterRequest { Name = "Mode", Field = "choice", Choice = "Vivid" },
+                new OutputRules.EffectParameterRequest { Name = "Steps", Field = "number", Number = 3 },
+                new OutputRules.EffectParameterRequest { Name = "Color", Field = "color", Color = new[] { 1.0, 0.5, 0.0, 1.0 } },
+                new OutputRules.EffectParameterRequest { Name = "Tint", Field = "color", Color = new[] { 0.2, 0.3, 0.4 } },
+                new OutputRules.EffectParameterRequest { Name = "Enabled", Field = "boolean" },
+                new OutputRules.EffectParameterRequest { Name = "Location", Field = "point" },
+                new OutputRules.EffectParameterRequest { Name = "Text", Field = "text" }
+            };
+            Assert(OutputRules.ValidateEffectParameters("Glow", true, fxParams, "Available parameters: Brightness.", validBatch, 4.0) == null,
+                "A2: valid multi-parameter batch passes upfront validation");
+            List<OutputRules.EffectParameterRequest> badThird = new List<OutputRules.EffectParameterRequest>
+            {
+                new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "number", Number = 0.2 },
+                new OutputRules.EffectParameterRequest { Name = "Mode", Field = "choice", Choice = "Normal" },
+                new OutputRules.EffectParameterRequest { Name = "Missing", Field = "number", Number = 1 }
+            };
+            string missingError = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "Available parameters: Brightness, Mode.", badThird, 4.0);
+            Assert(missingError != null && missingError.Contains("no parameter 'Missing'") && missingError.Contains("Available parameters"),
+                "A2: bad third parameter fails whole batch before any write");
+            string badChoice = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Mode", Field = "choice", Choice = "Nope" } }, 4.0);
+            Assert(badChoice != null && badChoice.Contains("no choice 'Nope'"), "A2: unknown choice refused upfront");
+            string badInt = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Steps", Field = "number", Number = 2.5 } }, 4.0);
+            Assert(badInt != null && badInt.Contains("Integer"), "A2: non-integer for Integer parameter refused upfront");
+            string badColor = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Color", Field = "color", Color = new[] { 1.2, 0.0, 0.0 } } }, 4.0);
+            Assert(badColor != null && badColor.Contains("0..1"), "A2: out-of-range color channel refused upfront");
+            string badKeyframe = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "keyframes", KeyframeTimes = new[] { 0.0, 2.0, 5.5 } } }, 4.0);
+            Assert(badKeyframe != null && badKeyframe.Contains("beyond the target duration"), "A2: late out-of-bounds keyframe fails whole batch before first keyframe");
+            string notAnim = OutputRules.ValidateEffectParameters("Glow", true, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Static", Field = "keyframes", KeyframeTimes = new[] { 0.0 } } }, 4.0);
+            Assert(notAnim != null && notAnim.Contains("animatable Double"), "A2: non-animatable Double parameter refuses keyframes upfront");
+            string notOfx = OutputRules.ValidateEffectParameters("Legacy", false, fxParams, "",
+                new List<OutputRules.EffectParameterRequest> { new OutputRules.EffectParameterRequest { Name = "Brightness", Field = "number", Number = 0 } }, 4.0);
+            Assert(notOfx != null && notOfx.Contains("no OFX parameters"), "A2: non-OFX plug-in refused upfront");
+
+            // A4: all requested pan/crop keyframes must match distinct stored VEGAS keyframes before any bounds are mutated.
+            int[] matched;
+            Assert(OutputRules.MatchKeyframeTimes(new[] { 0.0, 2.0, 4.0 }, new[] { 0.0, 2.0001, 4.0 }, 0.0005, out matched) == null
+                && matched[0] == 0 && matched[1] == 1 && matched[2] == 2, "A4: all keyframes within tolerance match distinctly");
+            string unmatched = OutputRules.MatchKeyframeTimes(new[] { 0.0, 1.5, 3.0 }, new[] { 0.0, 1.504, 3.0 }, 0.0005, out matched);
+            Assert(unmatched != null && unmatched.Contains("1.5 s"), "A4: snapped keyframe outside 0.0005 s fails before mutating keyframe 0");
+            string duplicate = OutputRules.MatchKeyframeTimes(new[] { 0.0, 0.0002 }, new[] { 0.0 }, 0.0005, out matched);
+            Assert(duplicate != null && duplicate.Contains("0.0002 s"), "A4: two requested keyframes cannot alias one stored keyframe");
+
+            // A3 / A4 / A5 / B7: rollback errors are appended to the primary error instead of swallowed.
+            Equal("primary", OutputRules.RollbackFailureMessage("primary", new List<string>()), "A5: clean rollback keeps primary error unchanged");
+            string combined = OutputRules.RollbackFailureMessage("audio failed.", new List<string> { "event 42: locked", "event 43: E_FAIL" });
+            Assert(combined.StartsWith("audio failed.") && combined.Contains("Rollback also failed") && combined.Contains("event 42: locked") && combined.Contains("event 43: E_FAIL"),
+                "A5: failed rollback names every target whose rollback threw");
+
+            // A6 / B5: partial progress note appends count and field name only when count > 0.
+            Equal("boom.", OutputRules.PartialProgressMessage("boom.", 0, "event was already added", "events were already added", "added_events"),
+                "A6: zero added events leaves error unchanged");
+            string oneEvent = OutputRules.PartialProgressMessage("boom.", 1, "event was already added", "events were already added", "added_events");
+            Assert(oneEvent.Contains("1 event was already added") && oneEvent.Contains("added_events"), "A6: singular partial event note");
+            string sixEvents = OutputRules.PartialProgressMessage("boom.", 6, "event was already added", "events were already added", "added_events");
+            Assert(sixEvents.Contains("6 events were already added") && sixEvents.Contains("added_events"), "A6: plural partial event note");
+            string twoProxies = OutputRules.PartialProgressMessage("boom.", 2, "proxy was already started", "proxies were already started", "started");
+            Assert(twoProxies.Contains("2 proxies were already started") && twoProxies.Contains("started"), "B5: plural partial proxy note");
+
+            // A7: any length or start drift on PlaybackRate change (even below 0.0005 s) is restored.
+            Assert(!OutputRules.ShouldRestoreTime(4000000000L, 4000000000L), "A7: exact unchanged timecode skips setter");
+            Assert(OutputRules.ShouldRestoreTime(4000400000L, 4000000000L), "A7: 0.4 ms drift (below old 0.5 ms threshold) is restored");
+            Assert(OutputRules.ShouldRestoreTime(4000000001L, 4000000000L), "A7: single-tick drift is restored");
+
+            // B6: generated media pool removal tries KeyString first (then distinct FilePath) and refuses mismatched MediaIDs.
+            List<string> bothKeys = OutputRules.GeneratedMediaKeys("gen-key-1", "Titles & Text");
+            Assert(bothKeys.Count == 2 && bothKeys[0] == "gen-key-1" && bothKeys[1] == "Titles & Text", "B6: KeyString tried before display FilePath");
+            List<string> dedupKeys = OutputRules.GeneratedMediaKeys("same", "same");
+            Assert(dedupKeys.Count == 1 && dedupKeys[0] == "same", "B6: duplicate key is not tried twice");
+            List<string> fallbackKeys = OutputRules.GeneratedMediaKeys("", "C:\\a.png");
+            Assert(fallbackKeys.Count == 1 && fallbackKeys[0] == "C:\\a.png", "B6: falls back to FilePath when KeyString is empty");
+            Assert(OutputRules.GeneratedMediaKeys("", "").Count == 0 && OutputRules.GeneratedMediaKeys(null, null).Count == 0, "B6: empty when neither key exists");
+            Assert(OutputRules.CanRemovePooledMedia(true, "gen-key-1", 42u, 42u), "B6: matching MediaID allows removal");
+            Assert(!OutputRules.CanRemovePooledMedia(true, "gen-key-1", 99u, 42u), "B6: mismatched MediaID refuses removal so another pool entry is untouched");
+            Assert(!OutputRules.CanRemovePooledMedia(true, "gen-key-1", null, 42u), "B6: unresolved pool key refuses removal");
+            Assert(!OutputRules.CanRemovePooledMedia(false, "gen-key-1", 42u, 42u), "B6: invalid media refuses removal");
+
+            // B7: extra takes left by a throwing AddTake are removed back-to-front down to countBefore.
+            List<int> none = OutputRules.ExtraTakeIndices(1, 1);
+            Assert(none.Count == 0, "B7: no extra takes when count unchanged");
+            List<int> oneExtra = OutputRules.ExtraTakeIndices(1, 2);
+            Assert(oneExtra.Count == 1 && oneExtra[0] == 1, "B7: single partly-added take indexed at countBefore");
+            List<int> twoExtra = OutputRules.ExtraTakeIndices(1, 3);
+            Assert(twoExtra.Count == 2 && twoExtra[0] == 2 && twoExtra[1] == 1, "B7: multiple extra takes removed back-to-front");
+            Assert(OutputRules.ExtraTakeIndices(-1, 2).Count == 0 && OutputRules.ExtraTakeIndices(2, 1).Count == 0, "B7: invalid or smaller counts yield no removals");
+        }
+
+        private static void PlacementAndPreflight()
+        {
+            // A1: off-grid video clip starts warn (including 59.94 fps 60000/1001), on-grid starts pass.
+            double fps5994 = 60000.0 / 1001;
+            Assert(OutputRules.OffGridStartWarning(0, fps5994, 0, "a.mp4") == null, "A1: start 0 is on-grid");
+            Assert(OutputRules.OffGridStartWarning(1.001, fps5994, 0, "a.mp4") == null, "A1: exact frame 60 at 59.94 fps is on-grid");
+            Assert(OutputRules.OffGridStartWarning(1361 / fps5994, fps5994, 0, "baked.mp4") == null, "A1: exact frame 1361 at 59.94 fps is on-grid");
+            Assert(OutputRules.OffGridStartWarning(1.5, 30, 0, "a.mp4") == null, "A1: exact frame 45 at 30 fps is on-grid");
+            Assert(OutputRules.OffGridStartWarning(22.708, 0, 0, "a.mp4") == null, "A1: non-positive fps skips grid check");
+            string off5994 = OutputRules.OffGridStartWarning(22.708, fps5994, 0, "baked.mp4");
+            Assert(off5994 != null && off5994.Contains("baked.mp4") && off5994.Contains("22.708 s") && off5994.Contains("1361") && off5994.Contains("frame 1"),
+                "A1: 22.708 s at 59.94 fps warns with nearest frame and frame-1 risk");
+            string off30 = OutputRules.OffGridStartWarning(1.01, 30, 2, null);
+            Assert(off30 != null && off30.StartsWith("Clip 2 ") && off30.Contains("30"), "A1: off-grid at 30 fps warns without label");
+            Assert(OutputRules.MoreOffGridWarning(0) == null && OutputRules.MoreOffGridWarning(OutputRules.OffGridWarningsListed) == null,
+                "A1: no summary line while every off-grid clip is listed");
+            Equal("1 more video clip starts off the frame grid (not listed). Compute start as frame / fps and keep 6 decimals.",
+                OutputRules.MoreOffGridWarning(OutputRules.OffGridWarningsListed + 1), "A1: one clip beyond the listed ones is counted");
+            Assert(OutputRules.MoreOffGridWarning(256).StartsWith("251 more video clips start "), "A1: 256 off-grid clips give five warnings and one count");
+
+            // B1: Track Motion + mismatched template size is a problem; mismatch without Track Motion is a warning.
+            Assert(!OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 0, 0, 1920, 1080, 0 } }, 1920, 1080),
+                "B1: untouched full-frame track has no custom Track Motion");
+            Assert(!OutputRules.HasCustomTrackMotion(false, new List<double[]>(), 1920, 1080), "B1: empty keyframe list with HasMotionData=false is default");
+            Assert(OutputRules.HasCustomTrackMotion(true, new List<double[]> { new double[] { 0, 0, 1920, 1080, 0 } }, 1920, 1080),
+                "B1: HasMotionData=true flags active Track Motion");
+            Assert(OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 500, 250, 640, 360, 0 } }, 1920, 1080),
+                "B1: PiP box detects custom Track Motion");
+            Assert(OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 0, 0, 1920, 1080, 0 }, new double[] { 10, 0, 1920, 1080, 0 } }, 1920, 1080),
+                "B1: multiple keyframes detect custom Track Motion");
+            Assert(OutputRules.HasCustomTrackMotion(false, new List<double[]> { new double[] { 0, 0, 1920, 1080, 15 } }, 1920, 1080),
+                "B1: rotated Track Motion detected");
+            string code, severity;
+            Assert(OutputRules.TemplateSizeFinding(1920, 1080, 1920, 1080, true, out code, out severity) == null && code == null && severity == null,
+                "B1: matching project and template sizes produce no finding");
+            Assert(OutputRules.TemplateSizeFinding(1920, 1080, 0, 0, true, out code, out severity) == null, "B1: unknown template size produces no finding");
+            string pipProblem = OutputRules.TemplateSizeFinding(1920, 1080, 3840, 2160, true, out code, out severity);
+            Assert(pipProblem != null && severity == "problem" && code == "track_motion_template_size" && pipProblem.Contains("3840x2160") && pipProblem.Contains("1920x1080") && pipProblem.Contains("output units"),
+                "B1: Track Motion + larger template is a problem");
+            string plainMismatch = OutputRules.TemplateSizeFinding(1080, 1920, 3840, 2160, false, out code, out severity);
+            Assert(plainMismatch != null && severity == "warning" && code == "template_size_mismatch" && plainMismatch.Contains("3840x2160") && plainMismatch.Contains("1080x1920"),
+                "B1: mismatched template without Track Motion stays a warning (9:16-on-UHD workflow)");
+            string unreadMotion = OutputRules.UnreadableTrackMotionWarning(1920, 1080, 3840, 2160, "E_UNEXPECTED");
+            Assert(unreadMotion.Contains("Track Motion") && unreadMotion.Contains("3840x2160") && unreadMotion.Contains("E_UNEXPECTED"),
+                "B1: unreadable Track Motion produces explicit warning");
+
+            // B2: only SrcAlpha / SrcAlpha3D tracks cover a black backdrop; Multiply track gaps over lower footage are problems.
+            Assert(OutputRules.CoversBackdrop("SrcAlpha") && OutputRules.CoversBackdrop("SrcAlpha3D"), "B2: SrcAlpha modes cover backdrop");
+            foreach (string mode in new[] { "Multiply", "Add", "Subtract", "Screen", "Overlay", "HardLight", "Dodge", "Burn", "Darken", "Lighten", "Difference", "DifferenceSquared", "Cut", "Custom", "Invalid", "", null })
+                Assert(!OutputRules.CoversBackdrop(mode), "B2: " + (mode ?? "<null>") + " does not cover a black backdrop");
+            List<double[]> mGaps = OutputRules.MultiplyGaps(
+                new List<double[]> { new double[] { 2, 4 } },
+                new List<double[]> { new double[] { 0, 5 }, new double[] { 6, 10 } },
+                10, 0.5 / 60);
+            Assert(mGaps.Count == 3
+                && Math.Abs(mGaps[0][0] - 0) < 1e-9 && Math.Abs(mGaps[0][1] - 2) < 1e-9
+                && Math.Abs(mGaps[1][0] - 4) < 1e-9 && Math.Abs(mGaps[1][1] - 5) < 1e-9
+                && Math.Abs(mGaps[2][0] - 6) < 1e-9 && Math.Abs(mGaps[2][1] - 10) < 1e-9,
+                "B2: Multiply gaps intersect with lower covered footage without double-reporting the footage gap [5, 6]");
+            Assert(OutputRules.MultiplyGaps(new List<double[]> { new double[] { 0, 10 } }, new List<double[]> { new double[] { 0, 10 } }, 10, 0.5 / 60).Count == 0,
+                "B2: Multiply track filled with white solids has no multiply_gap");
+            Assert(OutputRules.MultiplyGaps(new List<double[]> { new double[] { 2, 4 } }, new List<double[]>(), 10, 0.5 / 60).Count == 0,
+                "B2: Multiply track with no lower covered footage reports no multiply_gap");
+
+            // B3: unreadable velocity envelope emits a warning instead of skipping silently.
+            string vWarn = OutputRules.UnreadableVelocityWarning("E_FAIL");
+            Assert(vWarn.Contains("Velocity envelope") && vWarn.Contains("E_FAIL") && vWarn.Contains("source overrun"),
+                "B3: unreadable velocity warning names error and unchecked overrun");
+            Assert(OutputRules.UnreadableVelocityWarning(null).Contains("Velocity envelope"), "B3: handles empty error message");
+
+            // B4: track insertion index bounds 0..trackCount.
+            Assert(OutputRules.TrackInsertProblem(0, 0) == null && OutputRules.TrackInsertProblem(0, 3) == null
+                && OutputRules.TrackInsertProblem(1, 3) == null && OutputRules.TrackInsertProblem(3, 3) == null,
+                "B4: insertion indices 0..trackCount are valid");
+            Assert(OutputRules.TrackInsertProblem(-1, 3).Contains("out of range") && OutputRules.TrackInsertProblem(4, 3).Contains("0..3"),
+                "B4: out-of-range insertion indices are refused");
+
+            // B9: PreflightSummary error keeps null counts + error, and ApprovalCard formats it visibly instead of staying silent.
+            Dictionary<string, object> errSummary = OutputRules.PreflightSummaryError("COM failure");
+            Assert(errSummary.ContainsKey("problems") && errSummary["problems"] == null
+                && errSummary.ContainsKey("warnings") && errSummary["warnings"] == null
+                && errSummary.ContainsKey("first_problem") && errSummary["first_problem"] == null
+                && (string)errSummary["error"] == "COM failure",
+                "B9: PreflightSummaryError sets honest null counts and error text");
+            string errCard = OutputRules.PreflightCardNote(errSummary);
+            Assert(errCard != null && errCard.Contains("Preflight failed") && errCard.Contains("COM failure"),
+                "B9: ApprovalCard shows preflight failure warning instead of approving blind");
+            string legacyErrCard = OutputRules.PreflightCardNote(new Dictionary<string, object> { { "error", "boom" } });
+            Assert(legacyErrCard != null && legacyErrCard.Contains("boom"), "B9: error-only dictionary still surfaces warning");
+            string probCard = OutputRules.PreflightCardNote(new Dictionary<string, object> { { "problems", 2 }, { "warnings", 1 }, { "first_problem", "Gap at 1 s" } });
+            Equal("Preflight: 2 problems. Gap at 1 s", probCard, "B9: problem count and first problem formatted");
+            Assert(OutputRules.PreflightCardNote(new Dictionary<string, object> { { "problems", 0 }, { "warnings", 2 }, { "first_problem", null } }) == null,
+                "B9: clean preflight returns null note");
+            Assert(OutputRules.PreflightCardNote(null) == null, "B9: missing preflight returns null note");
+        }
+
+        private sealed class FakePanel
+        {
+            internal bool Disposed;
+            internal int Activated;
+        }
+
+        private static void RevisionAndPanelLifecycle()
+        {
+            // R1: track revision header must distinguish mute and solo on both video and audio tracks.
+            string v00 = OutputRules.TrackHeader(0, true, 3, false, false);
+            string v10 = OutputRules.TrackHeader(0, true, 3, true, false);
+            string v01 = OutputRules.TrackHeader(0, true, 3, false, true);
+            string v11 = OutputRules.TrackHeader(0, true, 3, true, true);
+            HashSet<string> videoStates = new HashSet<string> { v00, v10, v01, v11 };
+            Assert(videoStates.Count == 4, "R1: all four mute/solo states produce distinct video track headers");
+            string a00 = OutputRules.TrackHeader(0, false, 3, false, false);
+            string a10 = OutputRules.TrackHeader(0, false, 3, true, false);
+            string a01 = OutputRules.TrackHeader(0, false, 3, false, true);
+            string a11 = OutputRules.TrackHeader(0, false, 3, true, true);
+            HashSet<string> audioStates = new HashSet<string> { a00, a10, a01, a11 };
+            Assert(audioStates.Count == 4 && !videoStates.Contains(a00), "R1: all four mute/solo states produce distinct audio track headers, distinct from video");
+            Assert(OutputRules.TrackHeader(0, true, 3, false, false) != OutputRules.TrackHeader(1, true, 3, false, false), "R1: track index changes header");
+            Assert(OutputRules.TrackHeader(0, true, 3, false, false) != OutputRules.TrackHeader(0, true, 4, false, false), "R1: event count changes header");
+
+            // W1: failed Show/StartBridge disposes the newly created panel and leaves slot null; failed Activate keeps live panel.
+            FakePanel slot = null;
+            List<FakePanel> created = new List<FakePanel>();
+            bool threw = false;
+            try
+            {
+                OutputRules.OpenPanel(
+                    ref slot,
+                    delegate(FakePanel p) { return p.Disposed; },
+                    delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                    delegate(FakePanel p) { throw new InvalidOperationException("show failed"); },
+                    delegate(FakePanel p) { p.Activated++; },
+                    delegate(FakePanel p) { p.Disposed = true; });
+            }
+            catch (InvalidOperationException error) { threw = error.Message == "show failed"; }
+            Assert(threw && slot == null && created.Count == 1 && created[0].Disposed,
+                "W1: failed open disposes created panel, keeps slot null, and rethrows original error");
+
+            // Dispose throwing must not mask the primary open error.
+            threw = false;
+            try
+            {
+                OutputRules.OpenPanel(
+                    ref slot,
+                    delegate(FakePanel p) { return p.Disposed; },
+                    delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                    delegate(FakePanel p) { throw new InvalidOperationException("primary open error"); },
+                    delegate(FakePanel p) { p.Activated++; },
+                    delegate(FakePanel p) { p.Disposed = true; throw new ObjectDisposedException("secondary"); });
+            }
+            catch (InvalidOperationException error) { threw = error.Message == "primary open error"; }
+            Assert(threw && slot == null && created.Count == 2 && created[1].Disposed,
+                "W1: dispose error does not mask primary open failure");
+
+            // Subsequent open succeeds and commits the slot; second call activates instead of creating a duplicate.
+            OutputRules.OpenPanel(
+                ref slot,
+                delegate(FakePanel p) { return p.Disposed; },
+                delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                delegate(FakePanel p) { },
+                delegate(FakePanel p) { p.Activated++; },
+                delegate(FakePanel p) { p.Disposed = true; });
+            Assert(slot != null && slot == created[2] && !slot.Disposed && slot.Activated == 0, "W1: successful open commits slot");
+            OutputRules.OpenPanel(
+                ref slot,
+                delegate(FakePanel p) { return p.Disposed; },
+                delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                delegate(FakePanel p) { },
+                delegate(FakePanel p) { p.Activated++; },
+                delegate(FakePanel p) { p.Disposed = true; });
+            Assert(created.Count == 3 && slot.Activated == 1, "W1: existing live panel is activated rather than duplicated");
+
+            // A failing Activate on an already-live panel does not clear or dispose the live panel.
+            threw = false;
+            try
+            {
+                OutputRules.OpenPanel(
+                    ref slot,
+                    delegate(FakePanel p) { return p.Disposed; },
+                    delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                    delegate(FakePanel p) { },
+                    delegate(FakePanel p) { throw new InvalidOperationException("activate failed"); },
+                    delegate(FakePanel p) { p.Disposed = true; });
+            }
+            catch (InvalidOperationException error) { threw = error.Message == "activate failed"; }
+            Assert(threw && slot == created[2] && !slot.Disposed, "W1: failed Activate preserves live panel slot");
+
+            // Once the panel is disposed (user closed it), a later open creates a replacement.
+            slot.Disposed = true;
+            OutputRules.OpenPanel(
+                ref slot,
+                delegate(FakePanel p) { return p.Disposed; },
+                delegate { FakePanel p = new FakePanel(); created.Add(p); return p; },
+                delegate(FakePanel p) { },
+                delegate(FakePanel p) { p.Activated++; },
+                delegate(FakePanel p) { p.Disposed = true; });
+            Assert(created.Count == 4 && slot == created[3] && !slot.Disposed, "W1: disposed panel is replaced on next open");
         }
     }
 }

@@ -92,6 +92,58 @@ namespace CutBridge.VegasConnector
                     { "last_activity_utc", now.ToString("o") }, { "state", "connected" }, { "model", "" }, { "model_source", "not_reported" } });
                 File.SetLastWriteTimeUtc(stalePath, now.AddMinutes(-10));
                 Check(AgentSessions.Read(home, now).Count == 1, "A session file older than the display window is not read");
+
+                // S9: 160-unit truncation must not split a UTF-16 surrogate pair.
+                string emoji = "\uD83C\uDFAC"; // U+1F3AC CLAPPER BOARD (2 UTF-16 code units)
+                string cutPairId = Guid.NewGuid().ToString("N");
+                Dictionary<string, object> pairData = new Dictionary<string, object> {
+                    { "id", cutPairId }, { "client_name", "custom-client" }, { "client_title", new string('a', 159) + emoji },
+                    { "client_version", "t" }, { "updated_utc", now.ToString("o") }, { "last_activity_utc", now.ToString("o") },
+                    { "state", "connected" }, { "model", new string('b', 158) + emoji + "z" }, { "model_source", "agent_reported" } };
+                AgentSession pairParsed = AgentSessions.Parse(pairData, Path.Combine(home, "sessions", cutPairId + ".json"), now);
+                Check(pairParsed.Client.Length == 159 && !Char.IsHighSurrogate(pairParsed.Client[pairParsed.Client.Length - 1]),
+                    "S9: truncation at 160 backs off instead of leaving an unpaired high surrogate");
+                Check(pairParsed.Model.Length == 160 && pairParsed.Model.EndsWith(emoji),
+                    "S9: surrogate pair that fits within 160 code units is preserved intact");
+
+                // S10: Detail notes that client names and marks are self-declared (not verified), and BrandMark ignores client_label.
+                string spoofId = Guid.NewGuid().ToString("N");
+                Dictionary<string, object> spoofData = new Dictionary<string, object> {
+                    { "id", spoofId }, { "client_name", "custom-client" }, { "client_label", "Claude Code" },
+                    { "client_version", "t" }, { "updated_utc", now.ToString("o") }, { "last_activity_utc", now.ToString("o") },
+                    { "state", "connected" }, { "model", "" }, { "model_source", "not_reported" } };
+                AgentSession spoofed = AgentSessions.Parse(spoofData, Path.Combine(home, "sessions", spoofId + ".json"), now);
+                Check(spoofed.Client == "Claude Code (declared)", "S10: declared client label keeps its (declared) suffix");
+                Check(AgentSessions.BrandMark(spoofed) == null, "S10: agent-declared client_label cannot claim another vendor's SVG mark");
+                Check(spoofed.Detail.Contains("Client names, marks and model labels are self-declared"),
+                    "S10: tooltip detail qualifies client names and marks as self-declared");
+                Check(AgentSessions.BrandMark(first) == SvgIcons.Claude, "S10: MCP client_name still resolves its SVG mark");
+                Check(AgentSessions.BrandMark(null) == null, "S10: null session yields no SVG mark");
+
+                // S8: stray non-session or oversized files must not count toward the 256-session cap.
+                string strayHome = Path.Combine(home, "stray-check");
+                string strayDir = Path.Combine(strayHome, "sessions");
+                Directory.CreateDirectory(strayDir);
+                string realId = Guid.NewGuid().ToString("N");
+                string realPath = Path.Combine(strayDir, realId + ".json");
+                Protocol.WriteAtomic(realPath, new Dictionary<string, object> {
+                    { "id", realId }, { "client_name", "claude-code" }, { "client_version", "t" }, { "updated_utc", now.ToString("o") },
+                    { "last_activity_utc", now.ToString("o") }, { "state", "connected" }, { "model", "" }, { "model_source", "not_reported" } });
+                File.SetLastWriteTimeUtc(realPath, now.AddSeconds(-5));
+                for (int i = 0; i < 260; i++)
+                {
+                    string stray = Path.Combine(strayDir, "stray-" + i.ToString("D3") + ".tmp");
+                    File.WriteAllText(stray, "not a session");
+                    File.SetLastWriteTimeUtc(stray, now);
+                }
+                string hugeId = Guid.NewGuid().ToString("N");
+                string hugePath = Path.Combine(strayDir, hugeId + ".json");
+                File.WriteAllText(hugePath, new string('x', 20000));
+                File.SetLastWriteTimeUtc(hugePath, now);
+                List<AgentSession> readWithStrays = AgentSessions.Read(strayHome, now);
+                Check(readWithStrays.Count == 1 && readWithStrays[0].Id == realId,
+                    "S8: 260+ newer stray and oversized files do not hide a valid session");
+
                 Console.WriteLine("PASS: " + checks + " agent session checks.");
                 return 0;
             }
