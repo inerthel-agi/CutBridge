@@ -173,6 +173,11 @@ namespace CutBridge.VegasConnector
             Directory.CreateDirectory(folder);
             string file = Path.Combine(folder, "Kill01 Clip.mp4");
             File.WriteAllText(file, "x");
+            // Live check 4 (2026-12-06): a read-only target is refused before any write; a writable or missing one is not.
+            Assert(OutputRules.ReadOnlyProblem(file) == null && OutputRules.ReadOnlyProblem(Path.Combine(folder, "missing.mp4")) == null, "writable or missing output: no read-only problem");
+            File.SetAttributes(file, FileAttributes.ReadOnly);
+            try { Assert((OutputRules.ReadOnlyProblem(file) ?? "").Contains("read-only"), "read-only output refused"); }
+            finally { File.SetAttributes(file, FileAttributes.Normal); }
             Assert(OutputRules.SamePath(file, file.ToUpperInvariant()), "case");
             Assert(OutputRules.SamePath(file, file.ToLowerInvariant()), "lower case");
             Assert(OutputRules.SamePath(file, Path.Combine(folder, "sub", "..", "Kill01 Clip.mp4")), "dot-dot");

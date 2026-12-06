@@ -128,6 +128,21 @@ what a check shows.
 | High contrast | The user turns Windows high contrast on, opens the window, then turns it off. | System colours; focus ring visible; record any text that disappears. |
 | A baked clip in VEGAS | Import an `identity` bake of an SDR source and of a PQ-tagged source (8-bit test pictures); `vegas_probe_media`, a snapshot of each. | Record what VEGAS reports for each and the snapshot's `frame_stats` against the source's. Tags alone prove no HDR fidelity. |
 
+## Checks for connector 1.0.0 (tally panel)
+
+Seen only in the design-preview build so far (the window drawn outside VEGAS
+with sample data). Install the 1.0.0 connector with VEGAS closed and restart
+the MCP server first: a 0.8.0 connector and a 1.0.0 server report a version
+mismatch.
+
+| Check | How | Expected |
+|---|---|---|
+| Band states | Open the window; press Stop, then Start; let an agent connect; run a 20 s render with Auto export off, then approve it. | Grey "Stopped" with a faded rail and "not linked"; green "Ready" with a dashed rail and "No agent", then a solid rail with the agent's name and model; an amber band with the file, four facts, Export and Refuse; a blue band that fills as the render advances, with the clock running. |
+| VEGAS dialog | Open File > Open in VEGAS and leave the dialog open. | An amber band that names the dialog on the rail; green again once it is closed. |
+| Jobs tape and log | Run one job that fails and one refused render; hover a long log line; double-click it. | A full-height red tick, a hollow orange tick; counts under the tape match. The tooltip shows the whole line; double-click copies it. |
+| Settings | The user switches Auto export, Encoder, Frame rate and Keep media open, each once and back. | The heartbeat carries each change; the note under Renders follows (RIFE, media closing). |
+| Keyboard and scaling | Tab through the window; Windows display scale 125 % and 150 %; high contrast on, then off. | Order: band button, Export, Refuse, log filters, render settings, agents, Open folder; a visible focus ring. No clipped text at either scale. System colours in high contrast. |
+
 ## After the session
 
 - Reset VEGAS to File > New; do not leave the test project saved.

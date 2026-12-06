@@ -3646,7 +3646,7 @@ namespace CutBridge.VegasConnector
                     foreach (string source in session.MergedSources)
                         if (OutputRules.SamePath(source, candidate)) return true;
                     return false;
-                }, project.FilePath);
+                }, project.FilePath) ?? OutputRules.ReadOnlyProblem(path);
             if (problem != null) throw new ArgumentException(problem);
             return path;
         }

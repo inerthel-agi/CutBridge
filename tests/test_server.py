@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from datetime import timedelta
@@ -726,6 +727,35 @@ class ServerTests(unittest.TestCase):
             self.bridge.call("vegas_get_project", {})
         self.assertIn("its own render or operation", str(refused_plain.exception))
         self.assertIn("peaks", str(refused_plain.exception).lower())
+
+    def test_a_dialog_blocking_vegas_is_named_and_not_waited_for(self):
+        # Live check 8 (2026-12-06): Missing Media kept the title at "100% - Untitled"; the connector reports an operation and the dialog.
+        write_json(self.home / "heartbeat.json", {
+            "connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+            "busy": True, "state": "busy", "action": "vegas_operation", "modal_dialogs": ["Missing Media"],
+            "external_title": "100% - Untitled - VEGAS Pro 23.0", "process_id": 123,
+        })
+        status = self.bridge.status()
+        self.assertEqual((status["state"], status["modal_dialogs"]), ("busy", ["Missing Media"]))
+        started = time.monotonic()
+        with self.assertRaises(ToolError) as refused:
+            self.bridge.submit("get_project", {}, busy_wait=30.0)
+        self.assertLess(time.monotonic() - started, 5)
+        for fragment in ("open dialog: Missing Media", "Ask the user", "Nothing was queued"):
+            self.assertIn(fragment, str(refused.exception))
+        self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+
+    def test_modal_dialog_rule_matches_the_connector(self):
+        wpf = "HwndWrapper[VEGAS Domain;;e777fd68"
+        blocked, free = ("Vegas.Class.Frame", "100% - Untitled - VEGAS Pro 23.0", False), ("Vegas.Class.Frame", "Untitled - VEGAS Pro 23.0", True)
+        cases = [([blocked, (wpf, "Missing Media", True), ("WindowsForms10.Window.8", "CutBridge", False)], ["Missing Media"]),
+                 ([free, (wpf, "Missing Media", True)], []),                    # main window not blocked: a plain WPF window
+                 ([blocked, (wpf, "Missing Media", False)], []),                # itself blocked by another dialog
+                 ([blocked, (wpf, "Writing MP4 File: 36%", True), (wpf, "", True)], []),   # render progress, WPF popup
+                 ([free, ("#32770", "Open", True), ("#32770", "", True)], ["Open", "(untitled dialog)"])]
+        for windows, expected in cases:
+            with self.subTest(windows=windows):
+                self.assertEqual(Bridge._modal_dialog_titles(windows), expected)
 
     def test_failed_reply_preserves_partial_added_events_and_started_proxies(self):
         clips_job = uuid.uuid4().hex

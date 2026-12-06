@@ -217,6 +217,25 @@ namespace CutBridge.VegasConnector
                     Assert(accepted == (row[2] != null), "main-window rule: " + row[0] + " / " + row[1]);
                     if (accepted) Assert(percent == Double.Parse(row[2], System.Globalization.CultureInfo.InvariantCulture) && loading == (row[3] == "loading"), "main-window percent/kind: " + row[1]);
                 }
+                // Check 8 (2026-12-06): which windows count as a dialog blocking VEGAS. Columns: class, title, enabled, main enabled, expected.
+                string wpf = "HwndWrapper[VEGAS Domain;;e777fd68-b682-48c0-acdf-85356ca19e4f]";
+                object[][] dialogs = new object[][]
+                {
+                    new object[] { "#32770", "Open", true, false, true },
+                    new object[] { "#32770", "Preferences", true, true, true },
+                    new object[] { "#32770", "", true, true, true },
+                    new object[] { wpf, "Missing Media", true, false, true },
+                    new object[] { wpf, "Missing Media", true, true, false },          // main window not blocked: a plain WPF window
+                    new object[] { wpf, "Missing Media", false, false, false },        // itself blocked by another dialog
+                    new object[] { wpf, "Writing MP4 File: 36%", true, false, false }, // render progress
+                    new object[] { wpf, "Writing MP4 File: 100 %", true, false, false },
+                    new object[] { wpf, "", true, false, false },                      // WPF popup
+                    new object[] { "WindowsForms10.Window.8.app.0.c940ee_r173_ad2", "CutBridge", true, false, false },
+                    new object[] { "Vegas.Class.Frame", "Untitled - VEGAS Pro 23.0", true, false, false },
+                    new object[] { null, "Missing Media", true, false, false }
+                };
+                foreach (object[] row in dialogs)
+                    Assert(Protocol.IsModalDialogWindow((string)row[0], (string)row[1], (bool)row[2], (bool)row[3]) == (bool)row[4], "dialog rule: " + row[0] + " / " + row[1] + " / " + row[2] + " / " + row[3]);
                 Console.WriteLine("PASS: " + checks + " protocol checks."); return 0;
             }
             catch (Exception error) { Console.Error.WriteLine(error); return 1; }

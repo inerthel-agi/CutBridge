@@ -404,6 +404,16 @@ namespace CutBridge.VegasConnector
                 beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
                 Assert(Protocol.String(beat, "state") == "busy" && Protocol.String(beat, "action") == "vegas_operation" && Protocol.String(beat, "external_title") == uiTitle && executed == 0,
                     "building peaks: classified as vegas_operation with external_title");
+                // Check 8 (2026-12-06): under Missing Media the title stays "100% - ..."; that is an operation waiting on a dialog, not a render.
+                uiTitle = "100% - Untitled - VEGAS Pro 23.0";
+                bridge.ModalDialogReader = delegate { return new string[] { "Missing Media" }; };
+                bridge.Tick();
+                beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));
+                object[] waitingOn = beat["modal_dialogs"] as object[];
+                Assert(Protocol.String(beat, "state") == "busy" && Protocol.String(beat, "action") == "vegas_operation" && beat["render_percent"] == null
+                    && waitingOn != null && waitingOn.Length == 1 && (string)waitingOn[0] == "Missing Media" && executed == 0 && Count(home, "requests") == 1,
+                    "percent title under a dialog: busy, vegas_operation, the dialog named, nothing claimed");
+                bridge.ModalDialogReader = null;
                 uiTitle = "lot3-test.veg - VEGAS Pro 23.0";
                 bridge.Tick();
                 beat = Protocol.ReadObject(Path.Combine(home, "heartbeat.json"));

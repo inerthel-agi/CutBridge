@@ -11,7 +11,7 @@ namespace CutBridge.VegasConnector
 {
     internal static class Protocol
     {
-        internal const string Version = "0.8.0";
+        internal const string Version = "1.0.0";
         internal const int MaxJsonBytes = 1048576;
         internal static readonly Regex IdPattern = new Regex("^[0-9a-f]{32}$", RegexOptions.CultureInvariant);
 
@@ -41,6 +41,19 @@ namespace CutBridge.VegasConnector
             percent = Double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
             loading = match.Groups[2].Success || IsExternalOperationTitle(title.Substring(match.Length));
             return true;
+        }
+
+        private static readonly Regex ProgressWindowTitle = new Regex(@"\d\s?%\s*$", RegexOptions.CultureInvariant);
+
+        // Is this top-level VEGAS window a dialog that blocks the main window? A Win32 dialog (#32770: Open, Preferences,
+        // Low on Memory) always counts. VEGAS 23 shows Missing Media as a WPF window (class "HwndWrapper[VEGAS Domain;;<guid>]",
+        // measured 2026-12-06): it counts while it is enabled and the main window is disabled. The render progress window has
+        // the same class ("Writing MP4 File: 36%") and is no dialog; WPF popups have no title.
+        internal static bool IsModalDialogWindow(string className, string title, bool enabled, bool mainEnabled)
+        {
+            if (className == "#32770") return true;
+            if (className == null || !className.StartsWith("HwndWrapper[", StringComparison.Ordinal) || !enabled || mainEnabled) return false;
+            return !System.String.IsNullOrWhiteSpace(title) && !ProgressWindowTitle.IsMatch(title);
         }
 
         internal static string Home()

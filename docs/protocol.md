@@ -200,10 +200,10 @@ again at every start). Its caption is orange while the preference is on. The
 heartbeat reports the toggle as `keep_media_open`.
 
 For the agent these endings are ordinary `failed` replies (the `approval` field
-says which); the panel's job track counts them apart, as **declined** (a hollow
-orange clip with a dash), and keeps **failed** for real errors.
+says which); the panel's job tape counts them apart, as **declined** (a hollow
+orange tick), and keeps **failed** (a full-height red tick) for real errors.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "0.8.0", "updated_utc":
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.0.0", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
@@ -221,10 +221,10 @@ can fail transiently while a reader is open.
 | State | Meaning |
 |---|---|
 | `ready` | Fresh heartbeat, no job. |
-| `busy` | Fresh heartbeat, a job is queued or running, or VEGAS is loading a project, building audio peaks, or running its own operation (heartbeat `action: vegas_operation`, `external_title` holds the main window title). While VEGAS is busy outside CutBridge the connector claims nothing: queued requests wait, and new submissions are refused with "VEGAS is busy with its own render or operation". |
-| `rendering` | A render runs: a CutBridge job, or one started from the VEGAS UI (heartbeat `action: vegas_ui`, `render_percent` and `external_title` read from the VEGAS title bar, no `job_id`). A stale heartbeat here is not evidence of failure; if VEGAS still holds `connector.lock`, `modal_dialogs` reports any visible `#32770` dialogs on `process_id`. |
+| `busy` | Fresh heartbeat, a job is queued or running, or VEGAS is loading a project, building audio peaks, or running its own operation (heartbeat `action: vegas_operation`, `external_title` holds the main window title). While VEGAS is busy outside CutBridge the connector claims nothing: queued requests wait, and new submissions are refused with "VEGAS is busy with its own render or operation". A title bar that keeps a percent while a dialog blocks VEGAS (`100% - Untitled` under Missing Media) is this state, not `rendering`: `modal_dialogs` names the dialog and the refusal asks for the user to answer it. |
+| `rendering` | A render runs: a CutBridge job, or one started from the VEGAS UI (heartbeat `action: vegas_ui`, `render_percent` and `external_title` read from the VEGAS title bar, no `job_id`). A stale heartbeat here is not evidence of failure; if VEGAS still holds `connector.lock`, `modal_dialogs` reports any visible dialogs on `process_id`. |
 | `awaiting_approval` | A render job waits for the user to press Export or Refuse in the CutBridge panel; `approval` holds its card. Nothing has been rendered. |
-| `uncertain` | Stale heartbeat while VEGAS still holds `connector.lock` (modal dialog, freeze, long operation), or an unreadable heartbeat or undeterminable lock. When `connector.lock` is held, Python probes visible `#32770` dialogs on `process_id` and reports them in `modal_dialogs` and `detail`. Do not resubmit. |
+| `uncertain` | Stale heartbeat while VEGAS still holds `connector.lock` (modal dialog, freeze, long operation), or an unreadable heartbeat or undeterminable lock. When `connector.lock` is held, Python probes visible dialogs on `process_id` and reports them in `modal_dialogs` and `detail`. Do not resubmit. |
 | `interrupted` | The connector stopped (lock free or heartbeat removed) with a job queued or running. |
 | `disconnected` | No connector. |
 
@@ -236,7 +236,11 @@ remains authoritative. Live heartbeat fields (`connector`, `busy`, `project_toke
 when it is stale, `connector` is `null`, `busy` is `false`, those fields are omitted
 and `heartbeat_age_seconds` reports its age (`modal_dialogs` comes from the fresh
 heartbeat when online, or from a live Win32 window probe of `process_id` when stale
-while `connector.lock` is held).
+while `connector.lock` is held). A dialog is a visible top-level window of VEGAS
+that is a Win32 `#32770` dialog (Open, Preferences, Low on Memory), or a WPF
+window (`HwndWrapper[...]`: Missing Media in VEGAS 23) that is enabled and titled
+while the VEGAS main window is disabled; the WPF render progress window
+("Writing MP4 File: 36%") is not one.
 
 `cutbridge_status` also reports `server`: its `version`, the connector version
 it expects, `root` (the project folder) and `restart_needed` when the package
