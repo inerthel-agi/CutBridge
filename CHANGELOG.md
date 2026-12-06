@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fixed: on a dense timeline every VEGAS command froze VEGAS for seconds
+  (about 4 ms per event: 19 s at 5000 events) while the connector computed the
+  timeline revision. `Take.Media` and `Take.MediaPath` cost about 1.4 ms per
+  call in VEGAS 23 and the revision made three such calls per event. It now
+  reads a take's media only for a generated take (its generator settings are
+  still read every time) and keeps each event's media path while the take is
+  unchanged and VEGAS reports no media pool change. The revision covers the
+  same data as before.
 - Fixed: `cutbridge_profile` and `cutbridge_evidence` read the beats of a sound
   that starts after its file's start (the file's own sound or a supplied
   `music`) from the file's second 0: a late sound was cut short or read before

@@ -742,6 +742,27 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.ShouldRestoreTime(4000400000L, 4000000000L), "A7: 0.4 ms drift (below old 0.5 ms threshold) is restored");
             Assert(OutputRules.ShouldRestoreTime(4000000001L, 4000000000L), "A7: single-tick drift is restored");
 
+            // Revision take-path cache: reused only for the same event and take signature, read again otherwise.
+            int reads = 0;
+            Func<string> readA = delegate { reads++; return @"C:\a.mp4"; };
+            Dictionary<long, string[]> cache = new Dictionary<long, string[]>();
+            string sigA = OutputRules.TakeSignature("a.mp4", 0, false);
+            cache[7] = OutputRules.TakePath(cache, 7, sigA, readA);
+            Assert(reads == 1 && cache[7][1] == @"C:\a.mp4", "take path read once for an unknown event");
+            Assert(OutputRules.TakePath(cache, 7, sigA, readA)[1] == @"C:\a.mp4" && reads == 1, "same event and signature reuse the path");
+            OutputRules.TakePath(cache, 8, sigA, readA);
+            Assert(reads == 2, "another event reads its own path");
+            foreach (string changed in new string[] { OutputRules.TakeSignature("b.mp4", 0, false), OutputRules.TakeSignature("a.mp4", 1, false),
+                OutputRules.TakeSignature("a.mp4", 0, true), OutputRules.TakeSignature(null, 0, false) })
+            {
+                int before = reads;
+                OutputRules.TakePath(cache, 7, changed, readA);
+                Assert(reads == before + 1, "a changed take signature reads the path again: " + changed);
+            }
+            Assert(OutputRules.TakeSignature("a:1", 0, false) != OutputRules.TakeSignature("a", 10, false), "take signature is length-prefixed");
+            OutputRules.TakePath(null, 7, sigA, readA);
+            Assert(reads == 7, "no cache reads every path");
+
             // B6: generated media pool removal tries KeyString first (then distinct FilePath) and refuses mismatched MediaIDs.
             List<string> bothKeys = OutputRules.GeneratedMediaKeys("gen-key-1", "Titles & Text");
             Assert(bothKeys.Count == 2 && bothKeys[0] == "gen-key-1" && bothKeys[1] == "Titles & Text", "B6: KeyString tried before display FilePath");

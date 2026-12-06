@@ -1071,6 +1071,21 @@ namespace CutBridge.VegasConnector
             return currentNanos != expectedNanos;
         }
 
+        // What must hold for a cached take path to be reused: a switched or added take differs in name, stream or kind.
+        internal static string TakeSignature(string name, int streamIndex, bool generated)
+        {
+            return (name == null ? -1 : name.Length) + ":" + name + "/" + streamIndex + (generated ? "g" : "f");
+        }
+
+        // Revision(): an event's take path as {signature, path}, read again (read is Take.MediaPath) only when the
+        // event is not in known or its take signature changed.
+        internal static string[] TakePath(Dictionary<long, string[]> known, long eventId, string signature, Func<string> read)
+        {
+            string[] entry;
+            if (known != null && known.TryGetValue(eventId, out entry) && entry[0] == signature) return entry;
+            return new string[] { signature, read() };
+        }
+
         // Candidate keys for removing a generated Media from VEGAS's MediaPool: try KeyString first, then FilePath if distinct.
         internal static List<string> GeneratedMediaKeys(string keyString, string filePath)
         {

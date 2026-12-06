@@ -34,10 +34,15 @@ namespace CutBridge.VegasConnector
         // Grid signatures of the previous snapshot batch, to detect non-flat stale preview frames (reset on ProjectChanged).
         internal string LastSnapshotRevision;
         internal readonly Dictionary<string, double> LastSnapshotFrames = new Dictionary<string, double>(StringComparer.Ordinal);
+        // Take media paths by event id, with the take signature they were read under (Actions.Revision). Stale after a
+        // VEGAS media pool change, a project change, or while host changes were not watched.
+        internal Dictionary<long, string[]> TakePaths = new Dictionary<long, string[]>();
+        internal volatile bool TakePathsStale = true;
 
         internal void ProjectChanged()
         {
             ProjectToken = Guid.NewGuid().ToString("N"); ProjectChangedUtc = DateTime.UtcNow;
+            TakePathsStale = true;
             LastJobId = LastAction = LastRevisionBefore = LastRevisionAfter = null;
             LastSnapshotRevision = null; LastSnapshotFrames.Clear();
             MergedSources.Clear();
@@ -387,19 +392,28 @@ namespace CutBridge.VegasConnector
         // host's only evidence that something besides the recorded CutBridge job reached the undo stack.
         private void WatchHostChanges(bool on)
         {
-            EventHandler handler = OnHostChange;
+            EventHandler handler = OnHostChange, pool = OnMediaPoolChanged;
+            session.TakePathsStale = true;   // changes made while nothing watched are unknown
             if (on)
             {
                 vegas.TrackCountChanged += handler; vegas.TrackStateChanged += handler; vegas.TrackEventCountChanged += handler;
                 vegas.TrackEventStateChanged += handler; vegas.TrackEventTimeChanged += handler; vegas.TrackEventDataChanged += handler;
                 vegas.ProjectPropsChanged += handler; vegas.MarkersChanged += handler; vegas.MediaPoolChanged += handler;
+                vegas.MediaPoolChanged += pool;
             }
             else
             {
                 vegas.TrackCountChanged -= handler; vegas.TrackStateChanged -= handler; vegas.TrackEventCountChanged -= handler;
                 vegas.TrackEventStateChanged -= handler; vegas.TrackEventTimeChanged -= handler; vegas.TrackEventDataChanged -= handler;
                 vegas.ProjectPropsChanged -= handler; vegas.MarkersChanged -= handler; vegas.MediaPoolChanged -= handler;
+                vegas.MediaPoolChanged -= pool;
             }
+        }
+
+        // A replaced or relinked file can change a take's media path without changing the take, so the cached paths go.
+        private void OnMediaPoolChanged(object sender, EventArgs args)
+        {
+            session.TakePathsStale = true;
         }
 
         // A notification raised while a CutBridge mutation runs is its own, and so is one delivered after it ends but before

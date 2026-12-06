@@ -182,8 +182,13 @@ namespace CutBridge.VegasConnector
         }
 
         // Read-only fingerprint of everything an edit plan depends on. It never writes project data.
+        // Take.Media and Take.MediaPath cost about 1.4 ms per call in VEGAS 23, the other reads here microseconds (measured
+        // 2026-12-06 at 5000 events): a take's path is reused while its signature holds and VEGAS reports no media pool
+        // change, and only a generated take's media is read, for its generator.
         internal string Revision()
         {
+            if (session.TakePathsStale) { session.TakePathsStale = false; session.TakePaths.Clear(); }
+            Dictionary<long, string[]> paths = new Dictionary<long, string[]>();
             System.Text.StringBuilder text = new System.Text.StringBuilder();
             text.Append(project.Video.Width).Append('x').Append(project.Video.Height).Append('@')
                 .Append(project.Video.FrameRate.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append('|');
@@ -253,16 +258,26 @@ namespace CutBridge.VegasConnector
                     text.Append('F').Append(ev.FadeIn.Curve).Append('/').Append(ev.FadeOut.Curve).Append('G')
                         .Append(ev.FadeIn.Gain.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
                     Take take = ev.ActiveTake;
+                    bool generated = take != null && take.IsGenerator;
                     // A title's text and style live on its generated media, not on the event.
-                    if (take != null && take.Media != null && take.Media.Generator != null) AppendEffect(text, take.Media.Generator);
+                    Media media = generated ? take.Media : null;
+                    if (media != null && media.Generator != null) AppendEffect(text, media.Generator);
                     AppendName(text, ev.Name);
+                    string path = null;
+                    if (take != null)
+                    {
+                        string[] known = OutputRules.TakePath(session.TakePaths, ev.EventID, OutputRules.TakeSignature(take.Name, take.StreamIndex, generated),
+                            delegate { return take.MediaPath; });
+                        paths[ev.EventID] = known; path = known[1];
+                    }
                     text.Append(ev.EventID).Append(',').Append(ev.Start.Nanos).Append(',').Append(ev.Length.Nanos).Append(',')
                         .Append(take == null ? "" : take.Offset.Nanos.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(',')
-                        .Append(take == null ? "" : take.MediaPath).Append(',').Append(ev.Mute ? 1 : 0).Append(',')
+                        .Append(take == null ? "" : path).Append(',').Append(ev.Mute ? 1 : 0).Append(',')
                         .Append(ev.FadeIn.Length.Nanos).Append(',').Append(ev.FadeOut.Length.Nanos).Append(',')
                         .Append(ev.PlaybackRate.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(';');
                 }
             }
+            session.TakePaths = paths;   // only the events still on the timeline
             return Protocol.Fingerprint(text.ToString());
         }
 
@@ -279,8 +294,8 @@ namespace CutBridge.VegasConnector
 
         // Plug-in, bypass and OFX parameter values, with the keyframes of animated Double parameters. Measured on 2026-10-17:
         // a Brightness change in the Video FX window raised no VEGAS change event, so this fingerprint is its only trace (CB-03).
-        // Secret parameters are plug-in state, not settings. ponytail: every parameter is read on each revision; measure on a
-        // dense timeline (live check 13) before adding a cache.
+        // Secret parameters are plug-in state, not settings. Every parameter is read on each revision: these reads cost
+        // microseconds (live check 13, 2026-12-06), and no change event would invalidate a cache of them.
         private static void AppendEffect(System.Text.StringBuilder text, Effect fx)
         {
             text.Append('X').Append(fx.PlugIn == null ? "" : fx.PlugIn.UniqueID).Append(fx.Bypass ? 'b' : 'a');
@@ -367,7 +382,7 @@ namespace CutBridge.VegasConnector
                         item["transition_in"] = TransitionInfo(ev.FadeIn);
                         item["transition_out"] = TransitionInfo(ev.FadeOut);
                         item["velocity"] = VelocityInfo(videoEvent);
-                        Media generated = take == null ? null : take.Media;
+                        Media generated = take == null || !take.IsGenerator ? null : take.Media;   // Take.Media costs about 1.4 ms
                         if (generated != null && generated.Generator != null)
                             item["generator"] = new Dictionary<string, object> { { "plugin", generated.Generator.PlugIn == null ? null : generated.Generator.PlugIn.Name }, { "preset", PresetOf(generated.Generator) } };
                     }
@@ -1460,7 +1475,7 @@ namespace CutBridge.VegasConnector
             internal UndoGuard(Actions owner, string name)
             {
                 // Bridge read RevisionBefore just before this job and no action changes the project before its guard,
-                // so it is reused: Revision() walks every event (about 2 ms each, measured 2026-10-18).
+                // so it is reused: Revision() walks every event.
                 this.owner = owner; before = owner.session.RevisionBefore ?? owner.Revision(); block = new UndoBlock(owner.project, name); openBlocks++;
             }
             internal void Commit() { committed = true; }
