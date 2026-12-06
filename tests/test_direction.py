@@ -217,7 +217,9 @@ class DirectionTests(unittest.TestCase):
         self.assertEqual(coherence["budget"], {"directions": {"declared": 2, "recorded": 1}, "sketches": {"declared": 1, "recorded": 2}})
         from test_profiles import VERDICT
         import re
-        self.assertEqual(set(re.findall(r"[a-z]+", json.dumps(coherence).lower())) & VERDICT, set())
+        # Paths and hex ids are random: a run such as "bad" inside one is not a word the report chose.
+        text = re.sub(r"[0-9a-f]{16,}", "", re.sub(r'"[^"]*(?:\\|/)[^"]*"', '""', json.dumps(coherence).lower()))
+        self.assertEqual(set(re.findall(r"[a-z]+", text)) & VERDICT, set())
 
     def test_workspace_stays_inside_the_output_root(self):
         allowed = self.root / "allowed"

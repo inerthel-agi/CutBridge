@@ -108,16 +108,18 @@ def _beats(path, cache, music, meta, video_lead, audio_lead):
         return (shift + Fraction(grid["first_beat"]), Fraction(grid["beat_seconds"]),
                 (shift + Fraction(grid["start"]), shift + Fraction(grid["end"])), "music")
     audio = next((stream for stream in meta["streams"] if stream["type"] == "audio"), None)
-    sound = min(meta["duration"], audio.get("duration") or meta["duration"]) if audio else 0   # the sound's own length when ffprobe gives it
+    # The sound's own length when ffprobe gives it, and never past the file's end from where the sound starts.
+    sound = min(meta["duration"] - float(audio_lead), audio.get("duration") or meta["duration"]) if audio else 0
     if sound < 10:
         return None, "no music given and the file has no sound or under 10 s of it"
     if video_lead:
         # beat_grid seeks to 0, which drops the start of the sound when the picture starts later (measured: 0.28 s of 0.3 s).
         return None, f"the picture starts {float(video_lead)} s after the sound, so the file's own beats are not placed exactly; pass music"
-    grid = media.beat_grid(path, cache, end=min(sound, media.MAX_BEAT_SECONDS))
-    shift = audio_lead   # the PCM beat_grid reads starts at the first audio sample
-    return (shift + Fraction(grid["first_beat"]), Fraction(grid["beat_seconds"]),
-            (shift, shift + Fraction(grid["end"])), "file")
+    # beat_grid's start and end are file times, as an input -ss counts them: read the sound where it lies, so a sound that
+    # starts late is neither cut short nor read before it exists. With the picture first, file time is picture time.
+    start = float(audio_lead)
+    grid = media.beat_grid(path, cache, start=start, end=start + min(sound, media.MAX_BEAT_SECONDS))
+    return (Fraction(grid["first_beat"]), Fraction(grid["beat_seconds"]), (audio_lead, Fraction(grid["end"])), "file")
 
 
 def _spread(values):
@@ -188,8 +190,8 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
                 "tracks": tracks, "measures": measures}
 
     # shape=2: frames counted, never estimated from the duration (frames_source), and the beat grid's covered span.
-    # shape=3: decoded frames, not packets.
-    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=3)
+    # shape=3: decoded frames, not packets. shape=4: the file's own beats read over the sound's interval.
+    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=4)
     result = {key: value for key, value in media._cached(cache, key, build).items() if key not in ("kind", "cached")}
     tracks = result["tracks"]
     offsets, loudness = tracks.get("cut_to_beat", []), tracks.get("loudness", {}).get("momentary_lufs", [])

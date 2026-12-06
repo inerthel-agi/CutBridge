@@ -193,7 +193,8 @@ def score(path, cache, threshold=None, music=None):
                           "lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from "
                           "-70 LUFS (empty) to 0 LUFS where it was measured; bottom: the middle frame of shots, labelled with its frame number"}
     # shape=2: one time axis (the picture's frames), beats and loudness drawn only where measured. shape=3: decoded frames.
-    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=3)
+    # shape=4: the file's own beats read over the sound's interval (profiles shape=4).
+    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=4)
     return media._cached(cache, key, build)
 
 

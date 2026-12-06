@@ -134,6 +134,26 @@ class ProfileArithmeticTests(unittest.TestCase):
         self.assertNotIn("momentary_lufs", profiles._summary(0, 60, Fraction(30), [], [], loudness["momentary_lufs"], Fraction(5, 2)))
         self.assertIn("momentary_lufs", profiles._summary(90, 150, Fraction(30), [], [], loudness["momentary_lufs"], Fraction(5, 2)))
 
+    def test_the_file_beats_are_read_where_its_sound_lies(self):
+        # 30 s of picture and 10 s of sound from 20 s: the grid is read over file seconds 20-30, not 0-10 (before any sound).
+        info = {"duration": 30.0, "streams": [{"type": "video", "fps": 30.0, "nominal_fps": 30.0, "variable_rate": False, "frames": 900,
+                                               "start_time": 0.0}, {"type": "audio", "start_time": 20.0, "duration": 10.0}]}
+
+        def grid(path, cache, start=0.0, end=None):
+            return {"first_beat": start + 0.25, "beat_seconds": 0.5, "start": start, "end": end}
+        with patch("cutbridge.media.info", return_value=info), patch("cutbridge.media.beat_grid", side_effect=grid) as beats:
+            result = self.bridge.call("cutbridge_profile", {"path": str(self.clip)})
+        self.assertEqual(beats.call_args.kwargs, {"start": 20.0, "end": 30.0})
+        measure = result["measures"]["cut_to_beat"]
+        self.assertEqual((measure["covered"], measure["first_beat"]), ([20.0, 30.0], 20.25))
+        self.assertEqual(result["tracks"]["cut_to_beat"], [])   # both cuts lie before the sound: no offset is measured
+        # A sound shorter than 10 s once its late start is counted gives no grid.
+        info["streams"][1]["start_time"] = 21.0
+        with patch("cutbridge.media.info", return_value=info), patch("cutbridge.media.beat_grid", side_effect=grid) as beats:
+            result = self.bridge.call("cutbridge_profile", {"path": str(self.clip)})
+        beats.assert_not_called()
+        self.assertIn("under 10 s", result["measures"]["cut_to_beat"]["absent"])
+
     def test_a_sound_without_a_full_window_has_no_loudness(self):
         result = self.late_sound(23)   # 0.3 s of sound: no window was full
         self.assertNotIn("loudness", result["tracks"])
