@@ -26,6 +26,13 @@ VERDICT = {"good", "bad", "weak", "strong", "poor", "error", "defect", "problem"
            "better", "worse", "should", "must", "late", "early", "sloppy", "clean"}
 
 
+def words(value):
+    """The words of a result as JSON, without its paths and hex ids: those are random, and a run such as "bad" inside one is no
+    word the result chose."""
+    text = re.sub(r"[0-9a-f]{16,}", "", re.sub(r'"[^"]*(?:\\|/)[^"]*"', '""', json.dumps(value).lower()))
+    return set(re.findall(r"[a-z]+", text))
+
+
 def cuts_at(rate):
     return [round(Fraction(seconds) * Fraction(rate)) for seconds in CUT_SECONDS]
 
@@ -153,6 +160,29 @@ class ProfileArithmeticTests(unittest.TestCase):
             result = self.bridge.call("cutbridge_profile", {"path": str(self.clip)})
         beats.assert_not_called()
         self.assertIn("under 10 s", result["measures"]["cut_to_beat"]["absent"])
+
+    def test_a_music_whose_sound_starts_late_is_read_where_its_sound_lies(self):
+        # A 30 s music file whose 10 s of sound start at 20 s, its 0 s playing 1 s into the profiled file.
+        late = {"duration": 30.0, "streams": [{"type": "video", "start_time": 0.0}, {"type": "audio", "start_time": 20.0, "duration": 10.0}]}
+        music = Path(self.temp.name) / "music.mov"
+        music.write_bytes(b"stubbed")
+        own = media.info(self.clip, None)
+
+        def info(path, cache):
+            return late if Path(path) == music else own
+
+        def grid(path, cache, start=0.0, end=None):
+            return {"first_beat": start + 0.25, "beat_seconds": 0.5, "start": start, "end": end}
+        with patch("cutbridge.media.info", side_effect=info), patch("cutbridge.media.beat_grid", side_effect=grid) as beats:
+            result = self.bridge.call("cutbridge_profile", {"path": str(self.clip), "music": {"path": str(music), "start": 1}})
+        self.assertEqual((Path(beats.call_args.args[0]), beats.call_args.kwargs), (music, {"start": 20.0, "end": 30.0}))
+        measure = result["measures"]["cut_to_beat"]
+        self.assertEqual((measure["beats"], measure["covered"], measure["first_beat"]), ("music", [21.0, 31.0], 21.25))
+        late["streams"][1]["duration"] = 9.0   # a 30 s container holding 9 s of sound gives no grid
+        with patch("cutbridge.media.info", side_effect=info), patch("cutbridge.media.beat_grid", side_effect=grid) as beats:
+            result = self.bridge.call("cutbridge_profile", {"path": str(self.clip), "music": {"path": str(music)}})
+        beats.assert_not_called()
+        self.assertEqual(result["measures"]["cut_to_beat"]["absent"], "the music lasts 9.0 s; a beat grid needs at least 10 s")
 
     def test_a_sound_without_a_full_window_has_no_loudness(self):
         result = self.late_sound(23)   # 0.3 s of sound: no window was full
@@ -303,9 +333,7 @@ class ProfileTests(unittest.TestCase):
                          {key: second[key] for key in ("rate", "frames", "tracks", "summaries", "measures")})
 
     def test_no_field_or_word_expresses_a_verdict(self):
-        text = json.dumps(self.profile(self.clips["30"]))
-        words = set(re.findall(r"[a-z]+", text.lower()))
-        self.assertEqual(words & VERDICT, set())
+        self.assertEqual(words(self.profile(self.clips["30"])) & VERDICT, set())
 
     def test_music_gives_the_beats_and_a_silent_file_has_no_loudness(self):
         alone = self.profile(self.mute)
@@ -316,6 +344,10 @@ class ProfileTests(unittest.TestCase):
         result = self.profile(self.mute, music={"path": str(self.music), "start": 0.1})
         self.assertEqual(result["measures"]["cut_to_beat"]["beats"], "music")
         self.assertAlmostEqual(result["tracks"]["cut_to_beat"][0]["ms"], -83.3, delta=12)
+        # A music whose sound starts 0.2 s into it, its 0 s at this file's 0 s: beats at 0.45 + 0.5 k s, read where the sound lies.
+        late = self.profile(self.mute, music={"path": str(self.late_sound)})
+        self.assertAlmostEqual(late["tracks"]["cut_to_beat"][0]["ms"], -183.3, delta=12)
+        self.assertAlmostEqual(late["measures"]["cut_to_beat"]["covered"][0], 0.2, delta=0.001)
 
     def test_mixed_rate_sequences_and_stored_profile(self):
         folder = self.root / f"direction-{os.getpid()}"

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: `cutbridge_profile` and `cutbridge_evidence` read the beats of a sound
+  that starts after its file's start (the file's own sound or a supplied
+  `music`) from the file's second 0: a late sound was cut short or read before
+  it existed, its beats were placed early and `covered` claimed seconds without
+  sound. The beat grid is now read where the sound lies, and the 10 s minimum
+  counts the sound, not the container. Profiles and evidence scores cached
+  before are measured again.
 - Fixed: effects previews, `beside` ranges, bakes and interpolation blocks of a
   file whose start is not 0 (every stream starting after 0, as in some Matroska
   files) showed frames later than their `start_frame` (15 frames at 30 fps for
