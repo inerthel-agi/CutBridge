@@ -4,8 +4,9 @@ These instructions apply to Codex, Claude Code, and Gemini CLI. CutBridge
 provides editor tools; the agent remains responsible for interpreting the brief
 and planning the montage. It does not import models or store API keys.
 If you actually know your current model identity, call `cutbridge_report_session`
-to label the session. Update after a model switch; clear with `model: ""` when
-unknown. Never guess a model from an application name or subscription.
+at the start of the session and again after every model switch (such as
+`/model`), so the VEGAS window shows the model in use; clear with `model: ""`
+when unknown. Never guess a model from an application name or subscription.
 
 ## Workflow
 

@@ -151,6 +151,19 @@ namespace CutBridge.VegasConnector
             return null;
         }
 
+        // A read-only target fails only when the finished file is moved onto it, after the whole render (live check 4,
+        // 2026-12-06), so it is refused first. Reads the disk; an unreadable attribute is left to the write itself.
+        internal static string ReadOnlyProblem(string path)
+        {
+            try
+            {
+                return File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0
+                    ? "Output file is read-only: " + path + ". Nothing was written; clear its read-only attribute or choose a new name." : null;
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
         // ---- Keyframes and envelopes ---------------------------------------------------------------------
 
         // Keyframe time rules (seconds from the event start). `count` is the number of keyframes already accepted.
@@ -1071,6 +1084,21 @@ namespace CutBridge.VegasConnector
             return currentNanos != expectedNanos;
         }
 
+        // What must hold for a cached take path to be reused: a switched or added take differs in name, stream or kind.
+        internal static string TakeSignature(string name, int streamIndex, bool generated)
+        {
+            return (name == null ? -1 : name.Length) + ":" + name + "/" + streamIndex + (generated ? "g" : "f");
+        }
+
+        // Revision(): an event's take path as {signature, path}, read again (read is Take.MediaPath) only when the
+        // event is not in known or its take signature changed.
+        internal static string[] TakePath(Dictionary<long, string[]> known, long eventId, string signature, Func<string> read)
+        {
+            string[] entry;
+            if (known != null && known.TryGetValue(eventId, out entry) && entry[0] == signature) return entry;
+            return new string[] { signature, read() };
+        }
+
         // Candidate keys for removing a generated Media from VEGAS's MediaPool: try KeyString first, then FilePath if distinct.
         internal static List<string> GeneratedMediaKeys(string keyString, string filePath)
         {
@@ -1294,19 +1322,23 @@ namespace CutBridge.VegasConnector
         }
     }
 
-    // The window palette (0xRRGGBB): Apple's dark system colours over graphite. It lives here, without drawing types,
-    // so a test can prove that every text colour reaches 4.5:1 and every state mark 3:1 on each surface.
+    // The window palette (0xRRGGBB): quiet slate surfaces, and a tally band that takes the state's colour. It lives here,
+    // without drawing types, so a test can prove that every text colour reaches 4.5:1 and every state mark 3:1 on each surface.
     internal static class Theme
     {
-        internal const int Base = 0x1C1C1E, Chrome = 0x2A2A2D, ChromeLow = 0x222225, CardTop = 0x2C2C2E, Card = 0x242426,
-            Hover = 0x313133, Well = 0x161618, Hair = 0x3A3A3C, Ink = 0xFFFFFF, Muted = 0xAEAEB2, Faint = 0x7C7C80,
-            Blue = 0x0A84FF, BlueText = 0x409CFF, Green = 0x30D158, Orange = 0xFF9F0A, Red = 0xFF453A, RedText = 0xFF6961;
+        internal const int Base = 0x24272C, Card = 0x30343B, Hover = 0x3A3F47, Well = 0x1B1D21, Hair = 0x3D424A,
+            Ink = 0xF1EFE9, Muted = 0xA6ABB3, Faint = 0x868C95,
+            Blue = 0x8C9BFF, BlueText = 0xAAB4FF, Green = 0x45C08F, Orange = 0xF0B23A, Red = 0xF0706A, RedText = 0xFF9E99;
+        // The tally band: its fill in each state (WorkRest is the part of a render not yet done) and the ink drawn on it.
+        internal const int ReadyBand = 0x1F7A5A, WorkBand = 0x4353C9, WorkRest = 0x2E3A94, AskBand = 0xF0B23A, OffBand = 0x3B4048,
+            FailBand = 0xB93A36, BandInk = 0xFFFFFF, AskInk = 0x1C1A14;
 
-        internal static readonly int[] Surfaces = { Base, Chrome, ChromeLow, CardTop, Card, Hover, Well };
+        internal static readonly int[] Surfaces = { Base, Card, Hover, Well };
         internal static readonly int[] Texts = { Ink, Muted, BlueText, Green, Orange, RedText };
         internal static readonly int[] Marks = { Blue, Green, Orange, Red, Faint };
-        // Text drawn on a filled background, {text, fill}: the primary button at rest and hovered, a checked chip.
-        internal static readonly int[][] FilledPairs = { new[] { Base, Blue }, new[] { Base, BlueText }, new[] { Base, Ink } };
+        // Text drawn on a filled background, {text, fill}: the tally band in each state (its buttons use the same pair, inverted).
+        internal static readonly int[][] FilledPairs = { new[] { BandInk, ReadyBand }, new[] { BandInk, WorkBand }, new[] { BandInk, WorkRest },
+            new[] { AskInk, AskBand }, new[] { Ink, OffBand }, new[] { BandInk, FailBand } };
 
         // WCAG 2 contrast ratio of two sRGB colours.
         internal static double Contrast(int a, int b)

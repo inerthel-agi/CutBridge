@@ -5,7 +5,8 @@
 | Symptom | Likely cause | What to do |
 |---|---|---|
 | `disconnected` | The CutBridge window is not open in VEGAS. | In VEGAS: Tools > Extensions > CutBridge, or run `scripts/Start-Vegas.ps1` (exits non-zero if VEGAS does not start or publish a fresh heartbeat within `-WaitSeconds`). If the entry is missing, run `scripts/Install-Vegas.ps1`. |
-| `uncertain` | Stale heartbeat while VEGAS still holds the lock: modal dialog, freeze or a long operation. `cutbridge_status` lists visible `#32770` dialogs in `modal_dialogs` and `detail` when detectable. | Look for the named dialog in VEGAS (Missing Media, codec error, low on memory) and close it. Do not resubmit the job. |
+| `uncertain` | Stale heartbeat while VEGAS still holds the lock: modal dialog, freeze or a long operation. `cutbridge_status` lists visible dialogs in `modal_dialogs` and `detail` when detectable. | Look for the named dialog in VEGAS (Missing Media, codec error, low on memory) and close it. Do not resubmit the job. |
+| `busy` with `modal_dialogs`, submissions refused with "has an open dialog" | VEGAS waits for the user's answer to a dialog (Missing Media while a project opens); the connector keeps running and claims nothing. | Answer the dialog in VEGAS, then submit again. |
 | `interrupted` | The connector stopped with a job queued or running. | Stop polling. Reopen the CutBridge window, read the project, compare `revision` with the failed job's `revision_before`. Nothing is replayed. |
 | `cutbridge_interpolate` says it needs RIFE | RIFE (`rife-ncnn-vulkan`) is not installed where CutBridge looks. | Unpack the Windows release of nihui/rife-ncnn-vulkan, then set `CUTBRIDGE_RIFE` to its `.exe` or unpack it under `work/tools/rife` (docs/agent-usage.md, Setup). |
 | Interpolation report warns "Encoded on the processor" | No NVENC encoder worked in FFmpeg (old driver, no NVIDIA card, or the frame rate exceeds the encoder's level). | Update the NVIDIA driver, or set `CUTBRIDGE_INTERPOLATION_ENCODER` to `h264_nvenc`; the result is valid but slower to make and heavier to play. |
@@ -19,7 +20,7 @@
 | Render fails at once with a VEGAS dialog "The system is low on memory" | Seen with the XAVC S Long and MAGIX HEVC 1920x1080-23.976p templates, also right after a VEGAS restart: an encoder failure, not memory. | Click OK in VEGAS (the job then fails with nothing written), pick another template: `Internet HD 1080p 59.94 fps (NVENC)` and the FFmpeg recipe in agent-usage.md for 23.976. |
 | "mailbox is not configured" | `CUTBRIDGE_HOME` or `CutBridge.home` is missing. | Run `scripts/Install-Vegas.ps1`. |
 | `ffprobe` or `ffmpeg` not found | FFmpeg is not on PATH. | Install FFmpeg, put both programs on PATH, restart your agent client. Only the media tools need it. |
-| Registration refused: "different server named cutbridge" | An older entry points to another folder. | Remove it first: `codex mcp remove cutbridge`, `claude mcp remove cutbridge -s project`, `gemini mcp remove cutbridge -s project`, then run `Connect-Agents.ps1 -Apply` again. |
+| Registration refused: "different server named cutbridge" | An older entry points to another folder. | Remove it first: `codex mcp remove cutbridge`, `claude mcp remove cutbridge -s project`, `gemini mcp remove cutbridge -s project`, `agy mcp remove cutbridge`, then run `Connect-Agents.ps1 -Apply` again. |
 
 Run `python -m cutbridge --diagnose` for a report with paths replaced by
 placeholders. Paste that into an issue, not `--status` output or mailbox files.

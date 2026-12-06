@@ -23,7 +23,7 @@ from . import __version__
 from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
-EXPECTED_CONNECTOR = "0.8.0"
+EXPECTED_CONNECTOR = "1.0.0"
 # Oldest connector allowed to run mutations, saves and renders. Not an equality check: a documentation
 # bump of EXPECTED_CONNECTOR must not lock everyone out. One place for every action (cancel_render too).
 MIN_CONNECTOR = (0, 5, 0)
@@ -472,8 +472,25 @@ class Bridge:
         return [item.strip() for item in raw if isinstance(item, str) and item.strip()][:8]
 
     @staticmethod
+    def _modal_dialog_titles(windows):
+        """Titles of the dialogs that block VEGAS among its visible top-level windows (class, title, enabled).
+
+        Same rule as the connector's Protocol.IsModalDialogWindow: a Win32 #32770 dialog always counts; a WPF window
+        (Missing Media in VEGAS 23) counts while it is enabled, titled, not a progress window ("Writing MP4 File: 36%")
+        and the VEGAS main window is disabled.
+        """
+        main_enabled = all(enabled for cls, _title, enabled in windows if cls.startswith("Vegas.Class"))
+        found = []
+        for cls, title, enabled in windows:
+            if cls == "#32770":
+                found.append(title or "(untitled dialog)")
+            elif cls.startswith("HwndWrapper[") and enabled and not main_enabled and title and not re.search(r"\d\s?%$", title):
+                found.append(title)
+        return found[:8]
+
+    @staticmethod
     def _process_modal_dialogs(pid):
-        """Return titles of visible Win32 #32770 dialogs owned by pid without sending cross-thread messages."""
+        """Return titles of the visible dialogs that block VEGAS (process pid) without sending cross-thread messages."""
         if os.name != "nt" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             return []
         try:
@@ -491,28 +508,28 @@ class Bridge:
             user32.GetClassNameW.restype = ctypes.c_int
             user32.InternalGetWindowText.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
             user32.InternalGetWindowText.restype = ctypes.c_int
-            found = []
+            user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+            user32.IsWindowEnabled.restype = wintypes.BOOL
+            windows = []
 
             def callback(hwnd, _lparam):
-                if len(found) >= 8:
-                    return False
-                if not user32.IsWindowVisible(hwnd):
-                    return True
+                if len(windows) >= 64 or not user32.IsWindowVisible(hwnd):
+                    return len(windows) < 64
                 owner = wintypes.DWORD(0)
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
                 if owner.value != pid:
                     return True
                 cls_buf = ctypes.create_unicode_buffer(32)
-                if not user32.GetClassNameW(hwnd, cls_buf, 32) or cls_buf.value != "#32770":
+                if not user32.GetClassNameW(hwnd, cls_buf, 32):
                     return True
                 title_buf = ctypes.create_unicode_buffer(128)
                 length = user32.InternalGetWindowText(hwnd, title_buf, 128)
                 title = title_buf.value[:length].strip() if length > 0 else ""
-                found.append(title or "(untitled dialog)")
+                windows.append((cls_buf.value, title, bool(user32.IsWindowEnabled(hwnd))))
                 return True
 
             user32.EnumWindows(WNDENUMPROC(callback), 0)
-            return found
+            return Bridge._modal_dialog_titles(windows)
         except Exception:
             return []
 
@@ -627,6 +644,8 @@ class Bridge:
             status = self.status()
             if not status["online"] or not status["busy"] or "active_job" in status:   # a CutBridge job is never waited for here
                 break
+            if status.get("modal_dialogs"):   # VEGAS waits for the user's answer, which no wait here brings
+                break
             time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
         with self._submit_lock, queue_lock(self.home):
             status = self.status()
@@ -649,6 +668,10 @@ class Bridge:
                     ext_title = connector.get("external_title")
                     extra = (f" ({ext_title.strip()})" if isinstance(ext_title, str) and ext_title.strip()
                              else " (for example, rendering, opening a project, or building audio peaks)")
+                    dialogs = status.get("modal_dialogs")
+                    if dialogs:   # VEGAS waits for the user: no amount of waiting ends it
+                        raise ToolError(f"VEGAS is busy with its own render or operation{extra} (not a CutBridge job) and has an open dialog: "
+                                        f"{', '.join(dialogs)}. Ask the user to answer it in VEGAS, then submit again. Nothing was queued.")
                     raise ToolError(f"VEGAS is busy with its own render or operation{extra} (not a CutBridge job). Wait for it to finish, then submit again. Nothing was queued.")
                 raise ToolError("VEGAS connector is busy. Poll the current job before submitting another.")
             active = self._active_vegas_job()

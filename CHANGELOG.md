@@ -1,7 +1,57 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 (2026-12-06)
 
+The server and the connector must both be 1.0.0: install the connector again
+(`scripts/Install-Vegas.ps1`, VEGAS closed) and restart the MCP connection.
+
+- Changed: the CutBridge window is redesigned. A band across the top takes the
+  state's colour and says the state in large type: green Ready, blue while a
+  command runs (during a render the band fills as the progress bar), amber
+  when the next move is yours (a render waiting for approval, or a dialog
+  open in VEGAS, named in the band), grey Stopped, red when it could not
+  start. Under the state, a rail links the connected agent to the open
+  project: solid when work can pass, dashed with no agent, cut when stopped.
+  The render approval (file, four facts, Export and Refuse) now sits in the
+  band. Below, jobs and the activity log are on the left, the render settings
+  and the agents on the right. Auto export, the encoder and the frame rate
+  are labelled choices; Keep media open is a switch. A log line too long for
+  its column is shown in full in its tooltip. The window also says when VEGAS
+  is busy with its own render or operation. The glass (Acrylic) header is
+  gone; high contrast still uses the system colours. Checked in the design
+  preview build; in VEGAS only the idle window was seen (by the user), not a
+  render, an approval or an open dialog.
+- Fixed: on a dense timeline every VEGAS command froze VEGAS for seconds
+  (about 4 ms per event: 19 s at 5000 events) while the connector computed the
+  timeline revision. `Take.Media` and `Take.MediaPath` cost about 1.4 ms per
+  call in VEGAS 23 and the revision made three such calls per event. It now
+  reads a take's media only for a generated take (its generator settings are
+  still read every time) and keeps each event's media path while the take is
+  unchanged and VEGAS reports no media pool change. The revision covers the
+  same data as before.
+- Fixed: `vegas_render` with `overwrite=true` onto a read-only file rendered in
+  full, then failed to replace the file and left the finished render beside it
+  as a `.partial` file. `vegas_render` and `vegas_save_project` now refuse a
+  read-only target before any job is queued; the connector refuses it too,
+  for a request that did not come through the Python server.
+- Fixed: while VEGAS waited on its Missing Media dialog, `cutbridge_status`
+  said `rendering` at 100 % (the title bar keeps "100% - Untitled") and
+  `modal_dialogs` was empty, because VEGAS 23 shows that dialog as a WPF
+  window, not a Win32 `#32770` one. The connector and the stale-heartbeat
+  probe now also list an enabled, titled WPF window while the VEGAS main
+  window is disabled (the render progress window is left out); a percent in
+  the title with a dialog open is reported as `busy` (`vegas_operation`), and
+  a submission is refused at once with the dialog's name instead of waiting.
+- Changed: the failed reply of a read over 1 MiB now says that
+  `get_project detail=false` leaves out markers, regions and captions, which
+  are not paged (a smaller `limit` cannot shrink them).
+- Fixed: `cutbridge_profile` and `cutbridge_evidence` read the beats of a sound
+  that starts after its file's start (the file's own sound or a supplied
+  `music`) from the file's second 0: a late sound was cut short or read before
+  it existed, its beats were placed early and `covered` claimed seconds without
+  sound. The beat grid is now read where the sound lies, and the 10 s minimum
+  counts the sound, not the container. Profiles and evidence scores cached
+  before are measured again.
 - Fixed: effects previews, `beside` ranges, bakes and interpolation blocks of a
   file whose start is not 0 (every stream starting after 0, as in some Matroska
   files) showed frames later than their `start_frame` (15 frames at 30 fps for

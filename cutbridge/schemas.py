@@ -110,7 +110,7 @@ def tool(name, description, schema):
 
 
 TOOLS = [
-    tool("cutbridge_report_session", "Declare this session's model or client label for the VEGAS window. Only report an identity you actually know; clear with an empty string after an unknown model switch. Declarations are not verification.",
+    tool("cutbridge_report_session", "Declare this session's model or client label for the VEGAS window. Call again after each model switch. Only report an identity you actually know; clear with an empty string after an unknown model switch. Declarations are not verification.",
          obj({"model": {"type": "string", "maxLength": 160},
               "client_label": {"type": "string", "maxLength": 160}}, minProperties=1)),
     tool("cutbridge_status", "Check VEGAS connector (live fields only online).", obj({})),
@@ -535,6 +535,9 @@ def output_path(value, overwrite=False, *, veg=False, label="path"):
         raise ToolError(f"{label}: output path is a directory; give a file name: {path}")
     if path.exists() and not overwrite:
         raise ToolError(f"{label}: file exists: {path}. Pass overwrite=true only if the user asked to replace it; otherwise choose a new name.")
+    # Refused before the work: VEGAS would render in full, then fail to move the result onto it (live check 4, 2026-12-06).
+    if path.is_file() and not os.access(path, os.W_OK):
+        raise ToolError(f"{label}: file is read-only: {path}. Nothing was written; ask the user to clear its read-only attribute, or choose a new name.")
     if path.is_symlink():
         raise ToolError(f"{label}: output cannot be a symbolic link")
     return path

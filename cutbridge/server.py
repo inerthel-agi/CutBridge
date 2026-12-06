@@ -16,7 +16,7 @@ IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 IMAGE_TOOLS = ("cutbridge_extract_frame", "cutbridge_contact_sheet", "cutbridge_fx_preview")
 WITHHELD = ("not returned inline: media_transfer is none (the user's setting). The file is at path; opening it with your own "
             "tools sends it to your model, so ask the user first.")
-INSTRUCTIONS = ("Inspect VEGAS before editing. If you know your current model identity, call cutbridge_report_session to label this session, and update it when switching models; never guess. "
+INSTRUCTIONS = ("Inspect VEGAS before editing. If you know your current model identity, call cutbridge_report_session at the start and again after every model switch (such as /model), so the VEGAS window shows the model in use; never guess. "
                 "One VEGAS job at a time. A VEGAS tool waits a short time for its job and returns the job's reply with job_id in the same call; "
                 "if state is still pending or running, poll cutbridge_job_status (wait_seconds up to 50) until terminal, then continue.If a job reports connector_state interrupted, stop polling and ask the user to restart VEGAS. "
                 "Target events by event_id and pass project_token and expected_revision from your latest get_project so stale commands are refused. "

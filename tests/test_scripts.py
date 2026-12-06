@@ -58,6 +58,14 @@ elif client == "claude" and args[:2] == ["mcp", "add"]:
 elif client == "gemini" and args[:2] == ["mcp", "add"]:
     command = args[args.index("cutbridge") + 1:]
     write(Path(".gemini") / "settings.json", command[0], command[1:])
+elif client == "agy" and args[:2] == ["mcp", "add"]:
+    # Like the real agy: add or update one entry of the user's global config, keeping the others.
+    command = args[args.index("--") + 1:]
+    path = Path(os.environ["USERPROFILE"]) / ".gemini" / "config" / "mcp_config.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    data.setdefault("mcpServers", {})["cutbridge"] = {"command": command[0], "args": command[1:]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 else:
     raise SystemExit(3)
 '''
@@ -145,10 +153,45 @@ class ScriptHarness(unittest.TestCase):
         self.assertEqual(second.text.count("already registered"), 3, second.text)
         self.assertEqual(len(self.registrations()), 3)
 
+    def antigravity_env(self):
+        # A temporary profile: the real ~/.gemini/config/mcp_config.json is never read or written.
+        profile = self.temp / "profile"
+        env = self.env()
+        env["USERPROFILE"] = str(profile)
+        return env, profile / ".gemini" / "config" / "mcp_config.json"
+
+    def test_antigravity_registers_through_agy_and_keeps_other_servers(self):
+        self.shim("agy")
+        env, config = self.antigravity_env()
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"mcpServers": {"other": {"command": "other.exe"}}}), encoding="utf-8")
+        first = self.ps("Connect-Agents.ps1", "-Apply", "-Agents", "antigravity", env=env)
+        self.assertEqual(first.returncode, 0, first.text)
+        self.assertEqual([call[0] for call in self.registrations()], ["agy"])
+        servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
+        self.assertEqual(set(servers), {"other", "cutbridge"})
+        self.assertEqual(servers["cutbridge"]["args"], [str(self.project / "cutbridge" / "__main__.py")])
+        second = self.ps("Connect-Agents.ps1", "-Apply", "-Agents", "antigravity", env=env)
+        self.assertEqual(second.returncode, 0, second.text)
+        self.assertIn("antigravity already registered", second.text)
+        self.assertEqual(len(self.registrations()), 1)
+
+    def test_antigravity_refuses_a_different_cutbridge_entry(self):
+        self.shim("agy")
+        env, config = self.antigravity_env()
+        config.parent.mkdir(parents=True)
+        stored = json.dumps({"mcpServers": {"cutbridge": {"command": "python.exe", "args": [r"C:\elsewhere\__main__.py"]}}})
+        config.write_text(stored, encoding="utf-8")
+        done = self.ps("Connect-Agents.ps1", "-Apply", "-Agents", "antigravity", env=env)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("different server named cutbridge", done.text)
+        self.assertEqual(self.registrations(), [])
+        self.assertEqual(config.read_text(encoding="utf-8"), stored)
+
     def test_no_client_found_names_the_clis(self):
         done = self.ps("Connect-Agents.ps1")
         self.assertNotEqual(done.returncode, 0)
-        for name in ("codex", "claude", "gemini"):
+        for name in ("codex", "claude", "gemini", "antigravity"):
             self.assertIn(name, done.text)
         self.assertEqual(self.calls(), [])
 

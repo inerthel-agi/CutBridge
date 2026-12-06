@@ -34,10 +34,15 @@ namespace CutBridge.VegasConnector
         // Grid signatures of the previous snapshot batch, to detect non-flat stale preview frames (reset on ProjectChanged).
         internal string LastSnapshotRevision;
         internal readonly Dictionary<string, double> LastSnapshotFrames = new Dictionary<string, double>(StringComparer.Ordinal);
+        // Take media paths by event id, with the take signature they were read under (Actions.Revision). Stale after a
+        // VEGAS media pool change, a project change, or while host changes were not watched.
+        internal Dictionary<long, string[]> TakePaths = new Dictionary<long, string[]>();
+        internal volatile bool TakePathsStale = true;
 
         internal void ProjectChanged()
         {
             ProjectToken = Guid.NewGuid().ToString("N"); ProjectChangedUtc = DateTime.UtcNow;
+            TakePathsStale = true;
             LastJobId = LastAction = LastRevisionBefore = LastRevisionAfter = null;
             LastSnapshotRevision = null; LastSnapshotFrames.Clear();
             MergedSources.Clear();
@@ -116,6 +121,9 @@ namespace CutBridge.VegasConnector
         internal string CurrentAction { get { lock (stateLock) return isBusy ? session.Action : null; } }
         internal DateTime JobStartedUtc { get { lock (stateLock) return jobStartedUtc; } }
         internal double RenderPercent { get { lock (stateLock) return isBusy && session.Action == "render" ? renderPercent : -1; } }
+        // VEGAS's own state, for the window: the first open dialog (or ""), and whether VEGAS renders or loads by itself.
+        internal string OpenDialog { get { lock (stateLock) return modalDialogs.Length > 0 ? modalDialogs[0] : ""; } }
+        internal bool ExternalBusy { get { lock (stateLock) return externalKind != null; } }
         internal readonly List<JobRecord> History = new List<JobRecord>();
         internal int CompletedJobs { get; private set; }
         internal int FailedJobs { get; private set; }
@@ -387,19 +395,28 @@ namespace CutBridge.VegasConnector
         // host's only evidence that something besides the recorded CutBridge job reached the undo stack.
         private void WatchHostChanges(bool on)
         {
-            EventHandler handler = OnHostChange;
+            EventHandler handler = OnHostChange, pool = OnMediaPoolChanged;
+            session.TakePathsStale = true;   // changes made while nothing watched are unknown
             if (on)
             {
                 vegas.TrackCountChanged += handler; vegas.TrackStateChanged += handler; vegas.TrackEventCountChanged += handler;
                 vegas.TrackEventStateChanged += handler; vegas.TrackEventTimeChanged += handler; vegas.TrackEventDataChanged += handler;
                 vegas.ProjectPropsChanged += handler; vegas.MarkersChanged += handler; vegas.MediaPoolChanged += handler;
+                vegas.MediaPoolChanged += pool;
             }
             else
             {
                 vegas.TrackCountChanged -= handler; vegas.TrackStateChanged -= handler; vegas.TrackEventCountChanged -= handler;
                 vegas.TrackEventStateChanged -= handler; vegas.TrackEventTimeChanged -= handler; vegas.TrackEventDataChanged -= handler;
                 vegas.ProjectPropsChanged -= handler; vegas.MarkersChanged -= handler; vegas.MediaPoolChanged -= handler;
+                vegas.MediaPoolChanged -= pool;
             }
+        }
+
+        // A replaced or relinked file can change a take's media path without changing the take, so the cached paths go.
+        private void OnMediaPoolChanged(object sender, EventArgs args)
+        {
+            session.TakePathsStale = true;
         }
 
         // A notification raised while a CutBridge mutation runs is its own, and so is one delivered after it ends but before
@@ -532,6 +549,9 @@ namespace CutBridge.VegasConnector
             bool kindChanged, forceUpdate;
             lock (stateLock)
             {
+                // The title keeps its percent while a load waits on a dialog ("100% - Untitled" under Missing Media, measured
+                // 2026-12-06): VEGAS is then waiting for the user, not rendering.
+                if (kind == "render" && modalDialogs.Length > 0) kind = "operation";
                 kindChanged = kind != externalKind;
                 forceUpdate = kindChanged || (kind == "operation" && !String.Equals(title, externalTitle, StringComparison.Ordinal));
                 externalKind = kind; externalPercent = kind == "render" ? percent : -1;
@@ -541,13 +561,15 @@ namespace CutBridge.VegasConnector
             return forceUpdate;
         }
 
-        // UI thread: visible Win32 #32770 dialogs owned by VEGAS (Missing Media, Low on Memory, Preferences...).
+        // UI thread: visible dialogs of VEGAS that block its main window (Protocol.IsModalDialogWindow): Win32 #32770
+        // (Open, Low on Memory, Preferences...) and WPF ones (Missing Media in VEGAS 23).
         private string[] ReadModalDialogs()
         {
             if (ModalDialogReader != null) return ModalDialogReader() ?? new string[0];
             if (vegas == null) return new string[0];
             uint self = (uint)Process.GetCurrentProcess().Id;
             IntPtr main = mainWindow;
+            bool mainEnabled = main == IntPtr.Zero || IsWindowEnabled(main);
             List<string> found = new List<string>();
             EnumWindows(delegate(IntPtr top, IntPtr unused)
             {
@@ -557,8 +579,10 @@ namespace CutBridge.VegasConnector
                 if (owner != self) return true;
                 StringBuilder cls = new StringBuilder(32);
                 GetClassName(top, cls, 32);
-                if (!String.Equals(cls.ToString(), "#32770", StringComparison.Ordinal)) return true;
+                string name = cls.ToString();
+                if (name != "#32770" && mainEnabled) return true;   // no title read for the windows of an unblocked VEGAS
                 string text = WindowText(top, 128);
+                if (!Protocol.IsModalDialogWindow(name, text, IsWindowEnabled(top), mainEnabled)) return true;
                 found.Add(String.IsNullOrWhiteSpace(text) ? "(untitled dialog)" : text.Trim());
                 return true;
             }, IntPtr.Zero);
@@ -611,6 +635,7 @@ namespace CutBridge.VegasConnector
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int max);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr window);
         [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr window);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] // SendMessageTimeoutW: WM_GETTEXT writes UTF-16
         private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeoutMs, out IntPtr result);
@@ -820,7 +845,7 @@ namespace CutBridge.VegasConnector
                 bool edit = action != null && Actions.Writes(action);
                 string message = state == "completed"
                     ? (edit ? "The command WAS applied, but its receipt exceeded 1 MiB and was not stored. Inspect the timeline with get_project and compare revision_before with revision; do not repeat the command."
-                            : "The command ran, but its result exceeded 1 MiB and was not stored. Ask again for less data (a smaller limit or offset).")
+                            : "The command ran, but its result exceeded 1 MiB and was not stored. Ask again for less data: a smaller limit, or for get_project detail=false (markers, regions and captions are not paged).")
                     : "The reply exceeded 1 MiB and was cut. " + (error == null ? "" : error.Length > 400 ? error.Substring(0, 400) : error);
                 return Protocol.Encode(Protocol.Reply(id, "failed", small, message));
             }
@@ -981,6 +1006,9 @@ namespace CutBridge.VegasConnector
             ReadCloseMedia(false);
             bool sidecarChanged = RefreshSidecar();
             bool dialogsChanged = PollModalDialogs();
+            // A dialog can turn the title's percent into an operation: decided before this heartbeat, so that it never says
+            // "ready" with the dialog open (live 2026-12-06: a request was queued in that half second).
+            if (dialogsChanged && !IsBusy) PollExternalBusy();
             if (sidecarChanged || dialogsChanged) Heartbeat(true);
             if (IsBusy && CurrentAction == "render" && AwaitingRender == null) ServiceRender(false);
             PendingReply currentPending;

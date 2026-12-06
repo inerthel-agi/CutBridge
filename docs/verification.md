@@ -1,5 +1,27 @@
 # Verification record
 
+## Tally panel, connector 1.0.0, design-preview build 2026-12-06 (not in VEGAS)
+
+The CutBridge window was redrawn (state band, agent-to-project rail, two-column body). Not installed and not seen in
+VEGAS: every observation below comes from the same `BridgeWindow` class hosted outside VEGAS in its design-preview mode
+(`new BridgeWindow(null, mailbox, true)`, sample data, no `Bridge`), captured with `DrawToBitmap` at 100 % scale.
+
+- Seven captures read: rendering 62 %, ready, awaiting approval, VEGAS dialog open, stopped, could not start, and ready
+  in high contrast. Band colour, state word, rail, approval facts, jobs tape, log, settings and agent list matched the
+  HTML mock the user approved, with these differences: the setting reads "Auto export: Off, ask me | On", the jobs line
+  says "declined", and during a render the part still to do is the darker one (contrast of the white text).
+- Simulated tests: `scripts/Test-Vegas.ps1` passed (the theme's contrast pairs are part of the rules tests),
+  `python -m unittest discover -s tests` 490 OK.
+
+Installed afterwards (`scripts/Install-Vegas.ps1`, VEGAS closed, exit 0; installed SHA-256 equals the build,
+`292fd310…e430`). VEGAS then opened by the user with the panel open: the heartbeat reports version 1.0.0, that
+`build_sha256`, `ready`, export mode approval; `python -m cutbridge --status` reports online. No job was sent. The
+window itself was not looked at by the agent. Asked whether the panel displays correctly in VEGAS, the user answered
+that it conforms; which of the suggested points they tried (Stop and Start, Tab order, clipped text) was not said.
+
+Not checked: in VEGAS, the rendering, approval, dialog and failed states; the real title bar, Tab order and focus rings with a keyboard, tooltips, 125 % and
+150 % scaling, a screen reader. `docs/live-checks.md` has the checks to run after an install.
+
 ## Connector hardening and passage sheets, live check 2026-12-06 (connector 069dab81, VEGAS Pro 23)
 
 Sources at `4d6cbcb`, CutBridge 0.8.0. `scripts/Install-Vegas.ps1` with VEGAS closed: exit 0, the installed
