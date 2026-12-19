@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from cutbridge import media
 from cutbridge.bridge import Bridge
 from cutbridge.schemas import ToolError
 from cutbridge.server import MCPServer
@@ -104,6 +105,62 @@ class EvidenceTests(unittest.TestCase):
         self.assertLess(min(corner), 60)
         self.assertGreater(max(corner), 170)
         self.assertTrue(self.evidence(kind="clip", path=str(self.ramp), start_frame=100, frames=40, width=320, audio=True)["cached"])
+
+    def test_one_minute_review_keeps_the_sound_in_place(self):
+        source = delayed_sound(self.root / "minute.mov", delay=59.5, picture=61)
+        clip = self.evidence(kind="clip", path=str(source), start_frame=30, frames=600, fps=10, width=160, audio=True)
+        self.assertEqual((clip["rate"], clip["source_rate"], clip["frames"]), ("10/1", "30/1", 600))
+        streams = media.info(Path(clip["path"]), self.bridge.media_cache())["streams"]
+        video = next(stream for stream in streams if stream["type"] == "video")
+        self.assertEqual((video["frames"], video["fps"]), (600, 10))
+        self.assertAlmostEqual(first_loud(clip["path"], 0.05), 58.5, delta=0.02)
+
+    def test_review_samples_and_labels_the_source_frame_at_each_tick(self):
+        args = dict(kind="clip", path=str(self.ramp), start_frame=70, frames=6, width=320)
+        review = self.evidence(**args, fps=8)
+        native = self.evidence(**args)
+        key = media._key(self.ramp, "evidence_clip", start=70, frames=6, width=320, audio=False, crop=None, seek=2)
+        self.assertEqual(Path(native["path"]).stem, key)
+        self.assertNotIn("source_rate", native)
+        self.assertEqual(len({native["path"], review["path"], self.evidence(**args, fps=10)["path"]}), 3)
+        self.assertTrue(self.evidence(**args, fps=8)["cached"])
+
+        # Match both the flat ramp and the actual digits against a full-rate clip.
+        reference = self.evidence(**{**args, "frames": 20})
+
+        def labels(path):
+            data = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-vf", "crop=24:16:0:ih-16,format=gray",
+                                   "-f", "rawvideo", "-"], check=True, capture_output=True, timeout=30).stdout
+            # Only the bright digits, so a matching background cannot hide a wrong number.
+            return [{j for j, value in enumerate(data[i:i + 384]) if value > 140} for i in range(0, len(data), 384)]
+
+        digits = labels(reference["path"])
+        shown = labels(review["path"])
+        levels = gray(review["path"], "crop=iw:ih/2:0:0", 8, 4)
+        source = gray(reference["path"], "crop=iw:ih/2:0:0", 8, 4)
+        self.assertEqual((len(shown), len(levels)), (6, 6))
+        for k, index in enumerate((0, 3, 7, 11, 15, 18)):
+            self.assertAlmostEqual(levels[k], source[index], delta=2)
+            closest = min(range(20), key=lambda j: len(shown[k] ^ digits[j]))
+            self.assertEqual(closest, index)
+
+    def test_fractional_source_rate_does_not_round_to_a_fixed_stride(self):
+        source = make(self.root / "ntsc.mov", "60000/1001", [6, 12], seconds=1, audio=False)
+        clip = self.evidence(kind="clip", path=str(source), start_frame=0, frames=4, fps=10, width=160)
+        self.assertEqual(clip["source_rate"], "60000/1001")
+        # Frames 0, 5, 11, 17. Rounding the stride to 6 would cross both cuts early.
+        self.assertEqual([v > 120 for v in gray(clip["path"], "crop=iw:ih/2:0:0", 8, 4)], [False, False, True, False])
+
+    def test_review_refuses_invalid_rates_and_ranges(self):
+        for options in ({"fps": 0}, {"fps": 1.5}, {"fps": True}, {"fps": 31}, {"fps": 10, "frames": 601},
+                        {"fps": 10, "frames": 61}, {"fps": 8, "frames": 3, "start_frame": 169}):
+            with self.subTest(options=options), self.assertRaises(ToolError):
+                self.evidence(kind="clip", path=str(self.ramp), **{"start_frame": 0, "frames": 1, **options})
+        with self.assertRaisesRegex(ToolError, "source rate"):
+            self.evidence(kind="clip", path=str(make(self.root / "slow.mov", "24", [30])), start_frame=0, frames=1, fps=25)
+        for args in (dict(kind="cuts", cuts=[10]), dict(kind="score")):
+            with self.assertRaisesRegex(ToolError, "got fps"):
+                self.evidence(path=str(self.ramp), fps=10, **args)
 
     def test_clip_from_the_first_frame_and_refusals(self):
         clip = self.evidence(kind="clip", path=str(self.ramp), start_frame=0, frames=5)

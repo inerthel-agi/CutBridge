@@ -35,11 +35,12 @@ def _frames(first, count, rate):
     return f"settb={rate.denominator}/{rate.numerator},setpts=N,trim=end_frame={count}"
 
 
-def _number(first, size):
-    """The source frame number (first + n) burned at the bottom left."""
+def _number(first, size, step=1):
+    """The source frame number burned at the bottom left."""
     if not media.FONT.is_file():
         raise ToolError(f"The font {media.FONT} is missing, so frame numbers cannot be burned; nothing was written.")
-    return (f"drawtext=fontfile='{media._filter_path(media.FONT)}':text='%{{eif\\:n+{first}\\:d}}':x=3:y=h-th-3:fontsize={size}:"
+    index = "n" if step == 1 else f"floor(n*{step})"
+    return (f"drawtext=fontfile='{media._filter_path(media.FONT)}':text='%{{eif\\:{index}+{first}\\:d}}':x=3:y=h-th-3:fontsize={size}:"
             "fontcolor=yellow:box=1:boxcolor=black@0.7")
 
 
@@ -54,20 +55,27 @@ def _inside(first, count, total):
         raise ToolError(f"Frames {first} to {first + count - 1} are not all inside the file (frames 0 to {total - 1}).")
 
 
-def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None):
-    """frames frames from start_frame at low resolution, each labelled with its source frame number; sound when asked."""
+def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None, fps=None):
+    """Sample frames at the review rate from a source frame, keeping the sound at its original speed."""
     meta, video, rate, total = _facts(path, cache)
     if frames > MAX_CLIP_FRAMES:
         raise ToolError(f"An evidence clip holds at most {MAX_CLIP_FRAMES} frames.")
-    _inside(start_frame, frames, total)
+    if fps is not None and not 1 <= fps <= rate:
+        raise ToolError(f"Review fps must be at least 1 and at most the source rate ({rate} fps).")
+    output_rate = Fraction(fps) if fps is not None else rate
+    rate_text = f"{output_rate.numerator}/{output_rate.denominator}"
+    step = rate / output_rate
+    _inside(start_frame, math.ceil(frames * step), total)
     with_audio = audio and any(stream["type"] == "audio" for stream in meta["streams"])
 
     def build(base):
         out = base.with_suffix(".mp4")
-        chain = f"[0:v:0]{_frames(start_frame, frames, rate)}"
+        # Pick the source frame on screen at each output time before scaling. Keep the ratio exact for NTSC rates.
+        select = f"select='eq(n,floor(selected_n*{step}))'," if step != 1 else ""
+        chain = f"[0:v:0]{select}{_frames(start_frame, frames, output_rate)}"
         if crop:
             chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
-        chain += f",scale={width}:-2,{_number(start_frame, max(12, width // 30))},format=yuv420p[v]"
+        chain += f",scale={width}:-2,{_number(start_frame, max(12, width // 30), step)},format=yuv420p[v]"
         # The sound keeps its place against the picture, a later start included.
         sound = (["-map", "0:a:0", *profiles.sound_filter(profiles.sound_offset(start_frame, rate, video["lead"])), "-c:a", "aac",
                   "-b:a", "128k"] if with_audio else ["-an"])
@@ -76,7 +84,7 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None):
             try:
                 media._run([media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *_seek(start_frame, rate, video),
                             "-i", str(path), "-filter_complex", chain, "-map", "[v]", *sound, "-c:v", encoder, *options, "-fps_mode", "cfr",
-                            "-r", f"{rate.numerator}/{rate.denominator}", "-t", f"{float(frames / rate):.6f}", "-movflags", "+faststart",
+                            "-r", rate_text, "-t", f"{float(frames / output_rate):.6f}", "-movflags", "+faststart",
                             str(out)], 300)
                 break
             except ToolError as error:
@@ -88,12 +96,13 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None):
             raise ToolError(f"The evidence clip does not hold {frames} frames; the file's timestamps are not regular enough.")
         w, h = media._size(out)
         return {"kind": "video", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "start_frame": start_frame,
-                "frames": frames, "rate": f"{rate.numerator}/{rate.denominator}", "audio": with_audio,
+                "frames": frames, "rate": rate_text, "audio": with_audio,
+                **({"source_rate": f"{rate.numerator}/{rate.denominator}"} if fps is not None else {}),
                 "labels": "each frame shows its source frame number at the bottom left"}
     # seek=2: the sound of a clip from frame 0 of a picture starting after its sound now starts with the picture.
     # sync=2 (clips with sound only): a sound that starts after the picture keeps its delay.
     return media._cached(cache, media._key(path, "evidence_clip", start=start_frame, frames=frames, width=width, audio=with_audio, crop=crop, seek=2,
-                                           **({"sync": 2} if with_audio else {})), build)
+                                           **({"sync": 2} if with_audio else {}), **({"fps": fps} if fps is not None else {})), build)
 
 
 def cut_rows(path, cache, cuts, around=2, tile_width=192):
@@ -202,7 +211,7 @@ def call(cache, arguments):
     kind, path = arguments["kind"], Path(arguments["path"])
     if kind == "clip":
         return clip(path, cache, arguments["start_frame"], arguments["frames"], arguments.get("width", 480), arguments.get("audio", False),
-                    arguments.get("crop"))
+                    arguments.get("crop"), arguments.get("fps"))
     if kind == "cuts":
         return cut_rows(path, cache, arguments["cuts"], arguments.get("around", 2))
     return score(path, cache, arguments.get("threshold"), arguments.get("music"))
