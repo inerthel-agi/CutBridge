@@ -15,6 +15,14 @@ def load():
 
 
 class PublicationCheckTests(unittest.TestCase):
+    def test_worktree_pointer_is_skipped_but_neighbouring_files_are_scanned(self):
+        with tempfile.TemporaryDirectory() as temp:
+            check = load()
+            check.ROOT = Path(temp)
+            (check.ROOT / ".git").write_text(f"gitdir: {PROFILE}/repo/.git/worktrees/review\n", encoding="utf-8")
+            (check.ROOT / "leak.md").write_text(f"see {PROFILE}\n", encoding="utf-8")
+            self.assertEqual([finding[0] for finding in check.scan()], ["leak.md"])
+
     def test_a_folder_that_ignores_itself_is_not_scanned(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
