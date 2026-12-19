@@ -1,0 +1,18 @@
+{
+  "cutbridge_effect": 1,
+  "name": "exposure_bump",
+  "version": 1,
+  "engine": "shader",
+  "description": "Raise exposure across the frame for one or two frames on a beat.",
+  "replaces": ["exposure flash"],
+  "window": {"pre_frames": 0, "post_frames": 1},
+  "params": {
+    "stops": {"type": "number", "min": 0, "max": 3, "default": 1, "curve": true},
+    "duration_frames": {"type": "integer", "min": 1, "max": 2, "default": 1}
+  },
+  "levels": {
+    "light": {"stops": 0.5},
+    "medium": {},
+    "strong": {"stops": [[0, 2], [1, 0.75]], "duration_frames": 2}
+  }
+}

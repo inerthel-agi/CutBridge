@@ -1,0 +1,10 @@
+//!HOOK MAIN
+//!BIND HOOKED
+//!DESC exposure_bump: linear light gain for duration_frames from the anchor
+// One stop doubles linear light. With gamma 2.2 the equivalent display gain is 2^(stops/2.2).
+vec4 hook() {
+    vec4 base = HOOKED_tex(HOOKED_pos);
+    if (CB_REL < 0.0 || CB_REL >= float(P_DURATION_FRAMES)) return base;
+    base.rgb = min(base.rgb * exp2(P_STOPS(CB_REL) / 2.2), 1.0);
+    return base;
+}

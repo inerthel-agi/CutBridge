@@ -170,7 +170,10 @@ class ScriptHarness(unittest.TestCase):
         self.assertEqual([call[0] for call in self.registrations()], ["agy"])
         servers = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]
         self.assertEqual(set(servers), {"other", "cutbridge"})
-        self.assertEqual(servers["cutbridge"]["args"], [str(self.project / "cutbridge" / "__main__.py")])
+        args = servers["cutbridge"]["args"]
+        self.assertEqual(len(args), 1)
+        # PowerShell can expand the Windows runner's short (8.3) temp path.
+        self.assertTrue(Path(args[0]).samefile(self.project / "cutbridge" / "__main__.py"), args)
         second = self.ps("Connect-Agents.ps1", "-Apply", "-Agents", "antigravity", env=env)
         self.assertEqual(second.returncode, 0, second.text)
         self.assertIn("antigravity already registered", second.text)

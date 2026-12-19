@@ -260,9 +260,20 @@ the bottom left; no file path is burned in.
 
 | `kind` | Arguments | File |
 |---|---|---|
-| `clip` | `start_frame`, `frames` (≤ 600), `width`? (160 to 960, default 480), `audio`?, `crop`? | An MP4 of exactly those frames at the file's rate; with `audio`, the sound in its place against them (a later start keeps its delay) |
+| `clip` | `start_frame`, `frames` (≤ 600), `fps`?, `width`? (160 to 960, default 480), `audio`?, `crop`? | An MP4 at the source rate by default. With `audio`, sound keeps its timing, including a delayed start. |
 | `cuts` | `cuts` (≤ 12 frame numbers), `around`? (1 to 4, default 2) | A JPEG, one row per cut: the cut frame in the middle, moved inside the file near its edges |
 | `score` | `threshold`?, `music`? | A PNG of the profile over the picture's length (frames / rate): cuts as white lines; along the top, a lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from -70 to 0 LUFS where it was measured; above the middle frame of up to 16 shots |
+
+For a longer review, set `fps` to a whole number from 1 to 30 at or below
+the source rate. `start_frame` always counts source frames. `frames` counts
+output frames. For example, on a 30 fps source, `start_frame: 90, frames: 600,
+fps: 10, audio: true` covers 60 seconds from second 3, labelled 90, 93, 96
+and so on. The whole interval must fit in the video. The reply gives the
+output `rate` and, when `fps` is set, the original `source_rate`.
+
+Output frame `k` shows source frame `start_frame + floor(k * source_rate / fps)`.
+Short flashes and cuts can fall between samples. Omit `fps` to check the
+surrounding frames at the source rate.
 
 A finding cites what an evaluator reads on screen: `{kind: "frame", ref:
 "frame 930"}`.

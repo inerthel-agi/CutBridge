@@ -25,7 +25,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKIP_DIRS = {".git", "work", "bin", "notes", ".claude", ".gemini", "__pycache__", "build", "dist"}
-SKIP_FILES = {".mcp.json", ".publication-denylist", "PUBLICATION-PLAN.md"}
+SKIP_FILES = {".git", ".mcp.json", ".publication-denylist", "PUBLICATION-PLAN.md"}
 BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".zip", ".pyc"}
 FORBIDDEN_SUFFIXES = {".dll", ".exe", ".pdb", ".veg", ".bak", ".sfk", ".mp4", ".mov", ".wav"}
 ALLOWED_FILES = {"assets/cutbridge-mark.png"}

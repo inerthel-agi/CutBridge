@@ -224,11 +224,12 @@ TOOLS = [
          obj({"path": PATH, "threshold": {"type": "number", "minimum": 0, "maximum": 100}, "music": obj({"path": PATH, "start": TIME}, ("path",)),
               "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "background": BOOL}, ("path",))),
     tool("cutbridge_evidence", "Files to look at, every frame labelled with its source frame number (nominal rate, first decoded frame = 0), "
-         "written to the media cache and never returned inline: kind clip (frames from start_frame, at most 600, low resolution, audio?, "
-         "crop?), cuts (a row of 2*around+1 frames at each cut frame, at most 12 cuts) or score (cuts, beats and loudness of the profile "
+         "in the media cache only: clip (up to 600 output frames from source start_frame, optional fps up to source rate, audio?, "
+         "crop?), cuts (2*around+1 frames per cut, up to 12 cuts) or score (cuts, beats and loudness of the profile "
          "over time, above shot thumbnails).",
          obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score"]}, "path": PATH,
               "start_frame": {"type": "integer", "minimum": 0, "maximum": 2147483647}, "frames": {"type": "integer", "minimum": 1, "maximum": 600},
+              "fps": {"type": "integer", "minimum": 1, "maximum": 30},
               "width": {"type": "integer", "minimum": 160, "maximum": 960}, "audio": BOOL, "crop": CROP,
               "cuts": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "integer", "minimum": 0, "maximum": 2147483647}},
               "around": {"type": "integer", "minimum": 1, "maximum": 4}, "threshold": {"type": "number", "minimum": 0, "maximum": 100},
@@ -646,7 +647,7 @@ def validate_tool(name, arguments):
             raise ToolError("arguments.region_start places the intention's sequences; pass intention too")
     elif name == "cutbridge_evidence":
         absolute_path(arguments["path"], file=True, label="arguments.path")
-        allowed = {"clip": {"start_frame", "frames", "width", "audio", "crop"}, "cuts": {"cuts", "around"},
+        allowed = {"clip": {"start_frame", "frames", "fps", "width", "audio", "crop"}, "cuts": {"cuts", "around"},
                    "score": {"threshold", "music"}}[arguments["kind"]]
         needed = {"clip": {"start_frame", "frames"}, "cuts": {"cuts"}, "score": set()}[arguments["kind"]]
         extra, missing = arguments.keys() - allowed - {"kind", "path"}, needed - arguments.keys()
