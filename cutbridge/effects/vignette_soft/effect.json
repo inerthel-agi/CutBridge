@@ -1,0 +1,18 @@
+{
+  "cutbridge_effect": 1,
+  "name": "vignette_soft",
+  "version": 1,
+  "engine": "shader",
+  "description": "Hold the centre at its original brightness and gradually shade the corners from the anchor onward.",
+  "replaces": ["soft vignette"],
+  "window": {"pre_frames": 0, "post_frames": 3599},
+  "params": {
+    "amount": {"type": "number", "min": 0, "max": 0.6, "default": 0.3, "curve": true},
+    "radius": {"type": "number", "min": 0, "max": 0.9, "default": 0.3}
+  },
+  "levels": {
+    "light": {"amount": 0.15},
+    "medium": {},
+    "strong": {"amount": 0.5}
+  }
+}

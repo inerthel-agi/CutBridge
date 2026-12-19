@@ -6,7 +6,7 @@ can be written as GLSL shaders and run on the graphics card by FFmpeg's
 `libplacebo` and a Vulkan device.
 
 Built so far: the effect format, `cutbridge_fx_preview`, which renders a strip of
-frames to look at, `cutbridge_fx_bake`, which writes a clip, and four effects
+frames to look at, `cutbridge_fx_bake`, which writes a clip, and six effects
 (below). Nothing here runs in VEGAS, and a baked clip has not been opened in
 VEGAS yet.
 
@@ -18,6 +18,8 @@ VEGAS yet.
 | `chroma_zoom` | Red, green and blue are scaled apart around a centre and smeared into a rainbow streak that fades after the anchor frame. | `light`, `medium`, `strong` | S_WarpChroma, Uni.RGB Separation |
 | `transform_blur` | Zoom, rotation, shift and shake with the motion blur of that movement; edges are mirrored. | `punch`, `shake`, `whip_out`, `whip_in`, `whip_out_v`, `whip_in_v` | S_BlurMoCurves, S_Shake |
 | `impact_bloom` | On the anchor frame the bright parts glow in an accent colour and a soft flash opens around a centre, fading within a few frames. | `light`, `medium`, `strong` | impact flash, a one-frame glow |
+| `exposure_bump` | Raises exposure across the picture for one or two frames from the anchor. | `light`, `medium`, `strong` | exposure flash |
+| `vignette_soft` | Keeps the centre unchanged and shades the corners with a smooth falloff. | `light`, `medium`, `strong` | soft vignette |
 
 Call `cutbridge_fx_preview` without arguments for every parameter with its
 bounds; each `shader.hook` starts with what its parameters mean.
@@ -33,6 +35,14 @@ bounds; each `shader.hook` starts with what its parameters mean.
   pair.
 - `chroma_zoom` and `impact_bloom` with `decay_frames: 0` follow their curves
   only (`amount`; `intensity` and `flash`).
+- `exposure_bump` adds 0.5 or 1 stop for one frame at `light` or `medium`.
+  `strong` adds 2 stops, then 0.75 on the next frame. One stop doubles
+  linear light using a gamma of 2.2. Whites can clip. Set `duration_frames`
+  to 1 or 2 and use a `stops` curve for a custom hit.
+- `vignette_soft` runs for up to 3,600 frames from the anchor, covering a
+  full bake at anchor 0. `radius` sets the untouched fraction of the distance
+  from centre to corner. `amount` reduces RGB at the corners by 15%, 30%
+  or 50% across the three levels. Animate it to fade the shading in or out.
 - A curve keeps its first value before its first point and its last after its
   last. A move that must start from the untouched picture starts with a point at
   the neutral value (0, or 1 for `zoom`).

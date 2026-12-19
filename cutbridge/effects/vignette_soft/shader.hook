@@ -1,0 +1,11 @@
+//!HOOK MAIN
+//!BIND HOOKED
+//!DESC vignette_soft: shade the corners for up to one full bake
+// radius protects a fraction of the centre-to-corner distance. amount is the display gain lost at the corners.
+vec4 hook() {
+    vec4 base = HOOKED_tex(HOOKED_pos);
+    if (CB_REL < 0.0 || CB_REL >= 3600.0) return base;
+    float radial = length(HOOKED_pos - vec2(0.5)) * sqrt(2.0);
+    base.rgb *= 1.0 - P_AMOUNT(CB_REL) * smoothstep(P_RADIUS, 1.0, radial);
+    return base;
+}

@@ -79,7 +79,7 @@ def cell_psnr(image, other, index, columns):
     return 99.0 if value == "inf" else float(value)
 
 
-BUILT_IN = ("chroma_zoom", "identity", "impact_bloom", "transform_blur")
+BUILT_IN = ("chroma_zoom", "exposure_bump", "identity", "impact_bloom", "transform_blur", "vignette_soft")
 
 
 class EffectFileTests(unittest.TestCase):
@@ -913,6 +913,26 @@ class RenderTests(unittest.TestCase):
                 item = {"effect": name, "anchor_frame": 1, **({"level": level} if level else {})}
                 strip = self.preview(self.pattern, chain=[item], frames=2)
                 self.assertEqual((strip["width"], strip["height"]), (320, 90), (name, level))
+
+    def test_exposure_bump_adds_stops_only_on_the_hit_and_optional_tail(self):
+        for level, stops in (("light", (0.5, 0)), ("medium", (1, 0)), ("strong", (2, 0.75))):
+            strip = self.preview(self.grey, chain=[{"effect": "exposure_bump", "level": level, "anchor_frame": 1}], frames=4)
+            self.assertTrue(strip["checks"]["edges"]["ok"] and strip["checks"]["outside_window"]["ok"], strip["checks"])
+            for k, gain in enumerate((0, *stops, 0)):
+                self.assertAlmostEqual(cell_luma(strip["path"], k, 4), 128 * 2 ** (gain / 2.2), delta=5, msg=(level, k))
+
+    def test_vignette_keeps_the_centre_and_falls_off_to_the_corners_only_in_its_window(self):
+        for level, amount in (("light", 0.15), ("medium", 0.3), ("strong", 0.5)):
+            for anchor in (1, -3599):  # cross the start and end of the window in two short strips
+                strip = self.preview(self.grey, chain=[{"effect": "vignette_soft", "level": level, "anchor_frame": anchor}], frames=2)
+                self.assertTrue(strip["checks"]["edges"]["ok"] and strip["checks"]["outside_window"]["ok"], strip["checks"])
+                x = 160 if anchor == 1 else 0
+                centre = self.frame_luma(strip["path"], 0, f"crop=8:8:{x + 76}:40")
+                side = self.frame_luma(strip["path"], 0, f"crop=8:8:{x}:40")
+                corner = self.frame_luma(strip["path"], 0, f"crop=8:8:{x}:0")
+                self.assertAlmostEqual(centre, 128, delta=4)
+                self.assertTrue(centre > side > corner, (level, centre, side, corner))
+                self.assertAlmostEqual(corner, 128 * (1 - amount), delta=5)
 
     def test_an_effect_that_is_over_or_not_started_leaves_the_frame_alone(self):
         plain = self.preview(self.pattern, start=0.5, chain=[{"effect": "identity"}], frames=4)
