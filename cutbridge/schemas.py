@@ -216,17 +216,14 @@ TOOLS = [
               "timeline": obj({"rate": {"type": "string", "pattern": "^[1-9][0-9]{0,6}/[1-9][0-9]{0,6}$"},
                                "length": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
                               ("rate", "length"))}, ("action", "workspace"))),
-    tool("cutbridge_profile", "Measure an edit in time (a constant-rate video): cuts by scene change, in frames at the file's "
-         "nominal rate; shot durations; signed cut-to-beat offsets (beats of music {path, start: when its 0 s plays in this file}, else "
-         "of the file's sound); momentary loudness every 0.5 s. Measurements, not verdicts. With workspace, stored as a profile; "
-         "intention (sealed with a timeline) adds per-sequence summaries, region_start being the timeline second of the file's first frame. "
-         "background: a job to poll (long files).",
+    tool("cutbridge_profile", "Constant-rate video: scene cuts in frames, shot lengths, signed beat offsets and loudness every 0.5 s. "
+         "Beats use file audio or music (start places music zero in file seconds). workspace saves the profile. A sealed timeline "
+         "intention adds sequence summaries. region_start places frame 0 in timeline seconds. Poll background jobs.",
          obj({"path": PATH, "threshold": {"type": "number", "minimum": 0, "maximum": 100}, "music": obj({"path": PATH, "start": TIME}, ("path",)),
               "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "background": BOOL}, ("path",))),
-    tool("cutbridge_evidence", "Files to look at, every frame labelled with its source frame number (nominal rate, first decoded frame = 0), "
-         "in the media cache only: clip (up to 600 output frames from source start_frame, optional fps up to source rate, audio?, "
-         "crop?), cuts (2*around+1 frames per cut, up to 12 cuts) or score (cuts, beats and loudness of the profile "
-         "over time, above shot thumbnails).",
+    tool("cutbridge_evidence", "Cache files only, labelled by source frame (first decoded = 0). clip: up to 600 output frames from "
+         "start_frame, optional fps up to source rate, audio and crop. cuts: 2*around+1 frames per cut, up to 12 cuts. "
+         "score: cuts, beats and loudness above shot thumbnails.",
          obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score"]}, "path": PATH,
               "start_frame": {"type": "integer", "minimum": 0, "maximum": 2147483647}, "frames": {"type": "integer", "minimum": 1, "maximum": 600},
               "fps": {"type": "integer", "minimum": 1, "maximum": 30},
@@ -250,10 +247,11 @@ TOOLS = [
          obj({"path": PATH, "model": PATH, "language": {"type": "string", "pattern": "^(auto|[a-z]{2,3})$", "default": "auto"},
               "start": TIME, "end": DURATION, "max_len": {"type": "integer", "minimum": 0, "maximum": 200, "default": 42},
               "use_gpu": {**BOOL, "default": True}}, ("path", "model"))),
-    tool("cutbridge_beat_grid","Constant-tempo beat grid of music in [start, end): bpm, first_beat, beats, score per third and half/double tempo scores. snap: times to place on the nearest beat.",
+    tool("cutbridge_beat_grid", "Constant tempo over 10+ s of audio. File-time beats, BPM, scores and nearest-beat snap. "
+         "energy adds four-beat bars (full/low RMS dBFS) and shifts of at least 6 dB in either band.",
          obj({"path": PATH, "start": TIME, "end": DURATION, "bpm_min": {"type": "number", "minimum": 40, "maximum": 300, "default": 70},
               "bpm_max": {"type": "number", "minimum": 40, "maximum": 300, "default": 200},
-              "snap": {"type": "array", "items": TIME, "maxItems": 200}}, ("path",))),
+              "snap": {"type": "array", "items": TIME, "maxItems": 200}, "energy": {**BOOL, "default": False}}, ("path",))),
     tool("cutbridge_compare", "Find which frame of path near time (within search s) matches the nearest frame of reference to reference_time (SSIM per frame): best_time, reference_observed_time, offset, margin; weak when another frame nearly ties.",
          obj({"path": PATH, "time": TIME, "reference": PATH, "reference_time": TIME,
               "search": {"type": "number", "minimum": 0.02, "maximum": 5, "default": 0.5}}, ("path", "time", "reference", "reference_time"))),

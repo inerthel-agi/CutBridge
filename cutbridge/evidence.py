@@ -203,7 +203,8 @@ def score(path, cache, threshold=None, music=None):
                           "-70 LUFS (empty) to 0 LUFS where it was measured; bottom: the middle frame of shots, labelled with its frame number"}
     # shape=2: one time axis (the picture's frames), beats and loudness drawn only where measured. shape=3: decoded frames.
     # shape=4: the file's own beats read over the sound's interval (profiles shape=4).
-    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=4)
+    # shape=5: only draw beats over decoded audio (profiles shape=5).
+    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=5)
     return media._cached(cache, key, build)
 
 

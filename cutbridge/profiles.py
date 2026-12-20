@@ -127,7 +127,7 @@ def _beats(path, cache, music, meta, video_lead, audio_lead):
     if sound < 10:
         return None, "no music given and the file has no sound or under 10 s of it"
     if video_lead:
-        # beat_grid seeks to 0, which drops the start of the sound when the picture starts later (measured: 0.28 s of 0.3 s).
+        # A profile with a late picture does not map its own audio grid to video time.
         return None, f"the picture starts {float(video_lead)} s after the sound, so the file's own beats are not placed exactly; pass music"
     grid = _grid(path, cache, audio_lead, sound)   # with the picture first, file time is picture time
     return (Fraction(grid["first_beat"]), Fraction(grid["beat_seconds"]), (audio_lead, Fraction(grid["end"])), "file")
@@ -170,7 +170,10 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
         cuts = [cut for cut in cuts if 0 < cut < total]
         bounds = [0, *cuts, total]
         tracks = {"cuts": cuts, "shot_durations": [b - a for a, b in zip(bounds, bounds[1:])]}
-        grid = _beats(path, cache, music, meta, video_lead, audio_lead)
+        try:
+            grid = _beats(path, cache, music, meta, video_lead, audio_lead)
+        except media.BeatGridTooShort as error:
+            grid = None, str(error)
         measures = {key: dict(value) for key, value in MEASURES.items()}
         if len(grid) == 4:
             first, beat, (low, high), source = grid
@@ -202,7 +205,8 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
 
     # shape=2: frames counted, never estimated from the duration (frames_source), and the beat grid's covered span.
     # shape=3: decoded frames, not packets. shape=4: the file's own beats read over the sound's interval.
-    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=4)
+    # shape=5: beat coverage ends with the decoded audio even when stream duration is unknown.
+    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=5)
     result = {key: value for key, value in media._cached(cache, key, build).items() if key not in ("kind", "cached")}
     tracks = result["tracks"]
     offsets, loudness = tracks.get("cut_to_beat", []), tracks.get("loudness", {}).get("momentary_lufs", [])

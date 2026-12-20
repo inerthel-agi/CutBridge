@@ -378,6 +378,11 @@ class SchemaTests(unittest.TestCase):
             validate_tool("cutbridge_detect", {"path": here, "kind": "silence", "threshold": 0})
         with self.assertRaisesRegex(ToolError, "bpm_max"):
             validate_tool("cutbridge_beat_grid", {"path": here, "bpm_min": 120, "bpm_max": 100})
+        for energy in (True, False):
+            self.assertIs(validate_tool("cutbridge_beat_grid", {"path": here, "energy": energy})["energy"], energy)
+        for invalid in (1, "true"):
+            with self.assertRaisesRegex(ToolError, "boolean"):
+                validate_tool("cutbridge_beat_grid", {"path": here, "energy": invalid})
         with self.assertRaisesRegex(ToolError, "reference"):
             validate_tool("cutbridge_compare", {"path": here, "time": 0, "reference": here + ".missing", "reference_time": 0})
 

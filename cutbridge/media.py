@@ -618,8 +618,10 @@ def _loudness(path, start=None, length=None, timeout=900):
 
 
 def _need_audio(meta):
-    if not any(stream["type"] == "audio" for stream in meta["streams"]) or meta["duration"] is None:
+    audio = next((stream for stream in meta["streams"] if stream["type"] == "audio"), None)
+    if audio is None or meta["duration"] is None:
         raise ToolError("The file has no audio stream or no known duration")
+    return audio
 
 
 def loudness(path, cache, ranges=None):
@@ -845,6 +847,10 @@ MAX_BEATS = 4000
 MAX_BEAT_SECONDS = 1800  # 30 min: the 8 kHz signal of both bands is held in memory (about 58 MB at that length)
 
 
+class BeatGridTooShort(ToolError):
+    """Profiles can still report cuts and loudness when the decoded audio is too short."""
+
+
 def _onsets(samples):
     """Positive change of log energy in 40 ms windows every 5 ms, scaled to a peak of 1. A window shorter than the bass
     period would follow the bass waveform itself rather than its attacks."""
@@ -873,29 +879,70 @@ def _fold(envelope, period, lo=0, hi=None):
     return (best + 0.5) * period / bins, (sums[best] / counts[best] if counts[best] else 0.0)
 
 
-def beat_grid(path, cache, start=0.0, end=None, bpm_min=70.0, bpm_max=200.0, snap=None):
+def _bar_energy(pcm, start, end, first, beat):
+    """Measure complete four-beat groups from the grid phase, without assuming a musical downbeat."""
+    def db(samples):
+        power = sum(map(operator.mul, samples, samples)) / len(samples) / 32768**2
+        return 10 * math.log10(max(power, 10 ** (-96 / 10)))
+
+    bars, shifts = [], []
+    low_band, full_band = pcm[0::2], pcm[1::2]
+    length = 4 * beat
+    limit = min(len(full_band), round((end - start) * BEAT_RATE))
+    left = round((first - start) * BEAT_RATE)
+    while left < limit:
+        i = len(bars)
+        right = round((first - start + (i + 1) * length) * BEAT_RATE)
+        if right > limit:
+            break
+        at = round(first + i * length, 3)
+        low = db(low_band[left:right])
+        full = db(full_band[left:right])
+        if bars:
+            full_delta, low_delta = full - previous_full, low - previous_low
+            if max(abs(full_delta), abs(low_delta)) >= 6:
+                shifts.append({"start": at, "full_delta_db": round(full_delta, 1), "low_delta_db": round(low_delta, 1)})
+        previous_full, previous_low = full, low
+        bars.append({"start": at, "full_db": round(full, 1), "low_db": round(low, 1)})
+        left = right
+    return bars, shifts
+
+
+def beat_grid(path, cache, start=0.0, end=None, bpm_min=70.0, bpm_max=200.0, snap=None, energy=False):
     """Constant-tempo beat grid of a music file (port of the montage scripts' beat_grid.py, standard library only).
 
     FFmpeg gives a mono 8 kHz signal split in two bands, 40-160 Hz (kick) and 40-4000 Hz; Python takes the onsets every 5 ms
     (0.6 low + 0.4 full, as the old script), finds the period by autocorrelation in [bpm_min, bpm_max], refines it by folding
     the onsets on candidate periods (best phase = comb with the most onset energy), and scores each third of the range and
     the half and double tempos so a wrong octave or a tempo change shows."""
+    from .profiles import leads
     meta = info(path, cache)
-    _need_audio(meta)
+    audio = _need_audio(meta)
     end = _span(meta, start, end)
-    if end - start < 10:
-        raise ToolError("beat_grid needs at least 10 s of music")
     if end - start > MAX_BEAT_SECONDS:
         raise ToolError(f"beat_grid analyses at most {MAX_BEAT_SECONDS // 60} min at a time; pass start and end")
+    # Raw PCM has no timestamps. Its first sample can be later than the requested start.
+    video_lead, audio_lead = leads(meta)
+    start = max(start, float(audio_lead))
+    if audio.get("duration") is not None:
+        end = min(end, float(audio_lead) + audio["duration"])
+    if round((end - start) * BEAT_RATE) < 10 * BEAT_RATE:
+        raise BeatGridTooShort("beat_grid needs at least 10 s of audio in the requested range")
     if bpm_max <= bpm_min:
         raise ToolError("bpm_max must be greater than bpm_min")
 
     def build(_):
         graph = (f"[0:a:0]aresample={BEAT_RATE},aformat=channel_layouts=mono,asplit=2[a][b];[a]highpass=f=40,lowpass=f=160[low];"
                  f"[b]highpass=f=40,lowpass=f=4000[full];[low][full]amerge=inputs=2[both]")
-        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+        seek = ["-ss", f"{start:.6f}"] if start else []
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", *seek, "-t", f"{end - start:.6f}",
                      "-i", str(path), "-filter_complex", graph, "-map", "[both]", "-f", "s16le", "-acodec", "pcm_s16le", "-"], 600)
         pcm = memoryview(done.stdout).cast("h")
+        # A container can outlast an audio stream whose duration ffprobe could not determine.
+        samples = len(pcm) // 2
+        if samples < 10 * BEAT_RATE:
+            raise BeatGridTooShort("beat_grid needs at least 10 s of decoded audio in the requested range")
+        covered_end = min(end, start + samples / BEAT_RATE)
         low, full = _onsets(pcm[0::2]), _onsets(pcm[1::2])
         raw = [0.6 * a + 0.4 * b for a, b in zip(low, full)]
         envelope = [(raw[max(0, n - 1)] + raw[n] + raw[min(len(raw) - 1, n + 1)]) / 3 for n in range(len(raw))]
@@ -920,8 +967,8 @@ def beat_grid(path, cache, start=0.0, end=None, bpm_min=70.0, bpm_max=200.0, sna
         # Step k's window starts at k * 5 ms and an attack enters it at its far end: without this shift every beat read
         # 33 ms early on synthetic kicks and noise hits (measured). Wrapped so the first beat is the earliest one.
         first = start + (phase * step + (BEAT_WINDOW - BEAT_HOP) / BEAT_RATE) % beat
-        beats = [round(first + k * beat, 3) for k in range(int((end - first) / beat) + 1)]
-        result = {"kind": "beat_grid", "path": str(path), "start": start, "end": round(end, 3), "bpm": round(bpm, 3),
+        beats = [round(first + k * beat, 3) for k in range(int((covered_end - first) / beat) + 1)]
+        result = {"kind": "beat_grid", "path": str(path), "start": start, "end": round(covered_end, 3), "bpm": round(bpm, 3),
                   "beat_seconds": round(beat, 5), "first_beat": round(first, 3), "beat_count": len(beats),
                   "beats": beats[:MAX_BEATS], "beats_truncated": len(beats) > MAX_BEATS,
                   "score": round(score, 4), "baseline": round(mean, 4), "thirds": [round(value, 4) for value in thirds],
@@ -932,8 +979,16 @@ def beat_grid(path, cache, start=0.0, end=None, bpm_min=70.0, bpm_max=200.0, sna
                            "ranges (random pulses: 2.4x on 10 s, 1.2x on 10 min), so judge a grid by thirds that agree and "
                            "by alternatives. A third far below the others suggests a tempo change there; a double score close "
                            "to the chosen one suggests the double tempo."}
+        if energy:
+            result["bars"], result["shifts"] = _bar_energy(pcm, start, covered_end, first, beat)
         return result
-    result = _cached(cache, _key(path, "beat_grid", start=start, end=end, bpm_min=bpm_min, bpm_max=bpm_max), build)
+    params = dict(start=start, end=end, bpm_min=bpm_min, bpm_max=bpm_max)
+    # Keep default keys for aligned streams with known duration. Old energy and uncertain timing entries need remeasurement.
+    if energy or audio_lead or video_lead or audio.get("duration") is None:
+        params["shape"] = 2
+    if energy:
+        params["energy"] = True
+    result = _cached(cache, _key(path, "beat_grid", **params), build)
     if snap:
         result["snapped"] = [_snap(at, result["first_beat"], result["beat_seconds"]) for at in snap]
     return result

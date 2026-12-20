@@ -1013,6 +1013,56 @@ class ListMediaTests(unittest.TestCase):
 
 
 class WindowTests(unittest.TestCase):
+    def test_bar_energy_includes_an_exact_final_sample_boundary(self):
+        # At 75 BPM (19.21 - 0.01) / 3.2 is just below 6 in floating point.
+        pcm = [1000, 1000] * 153680
+        bars, shifts = media._bar_energy(pcm, start=0, end=19.21, first=0.01, beat=0.8)
+        self.assertEqual([bar["start"] for bar in bars], [0.01, 3.21, 6.41, 9.61, 12.81, 16.01])
+        self.assertEqual(shifts, [])
+        self.assertEqual(len(media._bar_energy(pcm[:-2], 0, 19.21, 0.01, 0.8)[0]), 5)
+        self.assertEqual(len(media._bar_energy(pcm, 0, 19.21 - 1 / media.BEAT_RATE, 0.01, 0.8)[0]), 5)
+
+    def test_energy_threshold_uses_unrounded_levels_in_both_directions(self):
+        # 5018 -> 10000 is 5.989 dB, 5000 -> 10000 is 6.021 dB. Both display as 6.0 dB.
+        pcm = [0, 5018] * 16000 + [0, 10000] * 16000 + [0, 5018] * 16000
+        pcm += [0, 10000] * 16000 + [0, 5000] * 16000 + [0, 10000] * 16000
+        bars, shifts = media._bar_energy(pcm, 0, 12, 0, 0.5)
+        self.assertEqual(len(bars), 6)
+        self.assertEqual([(row["start"], row["full_delta_db"]) for row in shifts], [(8, -6.0), (10, 6.0)])
+
+    def test_beat_grid_rejects_short_decodes_when_stream_duration_is_unknown(self):
+        meta = {"duration": 25, "streams": [{"type": "video"}, {"type": "audio"}]}
+        with tempfile.TemporaryDirectory() as folder, patch.object(media, "info", return_value=meta), \
+                patch.object(media, "_tool", return_value="ffmpeg"), patch.object(media, "_run") as run:
+            for samples in (0, 4400, 10 * media.BEAT_RATE - 1):
+                run.return_value.stdout = bytes(samples * 4)
+                with self.subTest(samples=samples), self.assertRaisesRegex(ToolError, "at least 10 s"):
+                    media.beat_grid(Path(__file__), Path(folder), energy=True)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_beat_grid_uses_decoded_duration_and_ignores_stale_timing_cache(self):
+        meta = {"duration": 25, "streams": [{"type": "video"}, {"type": "audio"}]}
+        source = Path(__file__)
+        with tempfile.TemporaryDirectory() as folder, patch.object(media, "info", return_value=meta), \
+                patch.object(media, "_tool", return_value="ffmpeg"), patch.object(media, "_run") as run:
+            cache = Path(folder)
+            run.return_value.stdout = bytes(10 * media.BEAT_RATE * 4)
+            key = media._key(source, "beat_grid", start=0.0, end=25, bpm_min=70.0, bpm_max=200.0)
+            write_json(cache / (key + ".json"), {"kind": "beat_grid", "end": 25})
+            grid = media.beat_grid(source, cache)
+            self.assertEqual(grid["end"], 10)
+            self.assertLessEqual(grid["beats"][-1], 10)
+            self.assertTrue(media.beat_grid(source, cache)["cached"])
+            self.assertEqual(run.call_count, 1)
+
+    def test_bar_energy_floors_silence_and_flags_a_low_only_shift(self):
+        # Two complete bars and half a bar of audio in a longer container.
+        pcm = [0, 16384] * 16000 + [8192, 16384] * 16000 + [0, 0] * 8000
+        bars, shifts = media._bar_energy(pcm, start=0, end=8, first=0, beat=0.5)
+        self.assertEqual(bars, [{"start": 0, "full_db": -6.0, "low_db": -96.0},
+                                {"start": 2, "full_db": -6.0, "low_db": -12.0}])
+        self.assertEqual(shifts, [{"start": 2, "full_delta_db": 0.0, "low_delta_db": 84.0}])
+
     def test_default_window_keeps_long_files_within_the_cap_and_is_reported(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "long.wav"
@@ -1140,6 +1190,92 @@ class AnalysisToolTests(unittest.TestCase):
         self.assertAlmostEqual(grid["snapped"][0]["offset"], 10.0 - (grid["first_beat"] + 21 * grid["beat_seconds"]), delta=0.002)
         with self.assertRaisesRegex(ToolError, "at least 10 s"):
             self.bridge.call("cutbridge_beat_grid", {"path": str(self.kicks), "start": 35})
+
+    def test_beat_grid_clips_to_late_audio_and_keeps_file_times(self):
+        path = self.kicks.with_name("delayed-grid.mov")
+        ffmpeg("-f", "lavfi", "-i", "color=s=64x36:r=10:d=25", "-itsoffset", "2", "-f", "lavfi", "-i",
+               "aevalsrc='0.1*sin(2*PI*60*t)*exp(-20*mod(t+0.25,0.5))*gte(t,0.25)*(1+3*between(t,8.25,14.25))':s=48000:d=21.5",
+               "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(path))
+        args = {"path": str(path), "bpm_min": 110, "bpm_max": 130, "snap": [10.25]}
+        plain = self.bridge.call("cutbridge_beat_grid", args)
+        grid = self.bridge.call("cutbridge_beat_grid", {**args, "start": 1, "energy": True})
+        for result in (plain, grid):
+            self.assertEqual((result["start"], result["end"]), (2, 23.5))
+            self.assertAlmostEqual(result["first_beat"], 2.25, delta=0.01)
+            self.assertEqual(result["snapped"][0]["beat_index"], 16)
+            self.assertLess(result["beats"][-1], 23.5)
+        self.assertAlmostEqual(grid["bars"][0]["start"], 2.25, delta=0.01)
+        self.assertEqual(len(grid["shifts"]), 2)
+        for shift, expected in zip(grid["shifts"], (10.25, 16.25)):
+            self.assertAlmostEqual(shift["start"], expected, delta=0.01)
+        inside = self.bridge.call("cutbridge_beat_grid", {**args, "start": 4, "end": 18, "energy": True})
+        self.assertAlmostEqual(inside["bars"][0]["start"], 4.25, delta=0.01)
+        self.assertEqual(inside["end"], 18)
+        for span in ({"end": 11}, {"start": 14}):
+            with self.assertRaisesRegex(ToolError, "at least 10 s"):
+                self.bridge.call("cutbridge_beat_grid", {**args, **span})
+
+    def test_short_audio_in_a_long_video_returns_a_tool_error(self):
+        path = self.kicks.with_name("short-audio.mov")
+        ffmpeg("-f", "lavfi", "-i", "color=s=64x36:r=10:d=12", "-f", "lavfi", "-i", "sine=d=0.55:r=48000",
+               "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(path))
+        with self.assertRaisesRegex(ToolError, "at least 10 s"):
+            self.bridge.call("cutbridge_beat_grid", {"path": str(path)})
+
+    def test_profile_keeps_other_tracks_when_audio_decodes_short(self):
+        path = self.kicks.with_name("short-unknown.mkv")
+        ffmpeg("-f", "lavfi", "-i", "color=s=64x36:r=10:d=12", "-f", "lavfi", "-i", "sine=d=0.55:r=48000",
+               "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(path))
+        meta = media.info(path, self.bridge.media_cache())
+        next(s for s in meta["streams"] if s["type"] == "audio")["duration"] = None
+        with patch.object(media, "info", return_value=meta):
+            profile = self.bridge.call("cutbridge_profile", {"path": str(path)})
+        self.assertIn("at least 10 s", profile["measures"]["cut_to_beat"]["absent"])
+        self.assertNotIn("cut_to_beat", profile["tracks"])
+        self.assertEqual(profile["tracks"]["shot_durations"], [120])
+
+    def test_beat_grid_energy_follows_four_beat_bars_in_file_time(self):
+        track = self.kicks.with_name("sections.wav")
+        # 120 BPM from 0.25 s. Four times the amplitude for three bars, then back down.
+        ffmpeg("-f", "lavfi", "-i", "aevalsrc='(0.1*sin(2*PI*60*t)+0.12*sin(2*PI*1000*t))"
+               "*exp(-20*mod(t+0.25,0.5))*gte(t,0.25)*(1+3*between(t,8.25,14.25))':s=48000:d=21.5", str(track))
+        grid = self.bridge.call("cutbridge_beat_grid", {"path": str(track), "start": 2.0, "bpm_min": 110,
+                                                        "bpm_max": 130, "energy": True})
+        bars, shifts = grid["bars"], grid["shifts"]
+        self.assertEqual(len(bars), 9)  # omit the partial last bar
+        for i, bar in enumerate(bars):
+            self.assertAlmostEqual(bar["start"], 2.25 + 2 * i, delta=0.01)
+            self.assertGreater(bar["full_db"], bar["low_db"] + 2)
+        for band in ("full_db", "low_db"):
+            self.assertAlmostEqual(bars[4][band] - bars[1][band], 12, delta=0.5)
+            self.assertAlmostEqual(bars[7][band], bars[1][band], delta=0.5)
+        self.assertEqual(len(shifts), 2)
+        for shift, i, sign in zip(shifts, (3, 6), (1, -1)):
+            self.assertEqual(shift["start"], bars[i]["start"])
+            for band in ("full", "low"):
+                delta = shift[f"{band}_delta_db"]
+                # The two displayed levels and the measured delta are rounded independently.
+                self.assertAlmostEqual(delta, bars[i][f"{band}_db"] - bars[i - 1][f"{band}_db"], delta=0.100001)
+                self.assertGreater(sign * delta, 9)  # a few ms of the louder kick can fall in the preceding bar
+
+    def test_beat_grid_energy_uses_one_decode_and_preserves_default_cache(self):
+        args = {"path": str(self.kicks), "start": 2.0, "end": 20.0}
+        plain = self.bridge.call("cutbridge_beat_grid", args)
+        self.assertNotIn("bars", plain)
+        self.assertNotIn("shifts", plain)
+        key = media._key(self.kicks, "beat_grid", start=2.0, end=20.0, bpm_min=70.0, bpm_max=200.0)
+        self.assertTrue((self.bridge.media_cache() / f"{key}.json").is_file())
+        with patch.object(media, "_run", wraps=media._run) as run:
+            grid = self.bridge.call("cutbridge_beat_grid", {**args, "energy": True})
+            again = self.bridge.call("cutbridge_beat_grid", {**args, "energy": True, "snap": [10.0]})
+            default = self.bridge.call("cutbridge_beat_grid", {**args, "energy": False})
+        self.assertEqual(run.call_count, 1)  # metadata warm, one decode for both bands and no work on hits
+        self.assertEqual(default, {**plain, "cached": True})
+        self.assertEqual(again.pop("snapped")[0]["time"], 10.0)
+        self.assertEqual(again, {**grid, "cached": True})
+        self.assertEqual(grid.pop("shifts"), [])
+        self.assertTrue(grid.pop("bars"))
+        self.assertEqual(grid, plain)
 
     def test_compare_finds_the_matching_frame_and_flags_static_shots(self):
         moving = self.bridge.call("cutbridge_compare", {"path": str(self.pattern), "time": 1.4, "reference": str(self.pattern),
