@@ -327,7 +327,7 @@ namespace CutBridge.VegasConnector
                 "a change outside the fingerprint that VEGAS reported refuses the undo instead of consuming another entry");
         }
 
-        // Preflight rules: black gaps, source overrun, blended frames, boxes sized for another source.
+        // Preflight rules: black gaps, source overrun, blending risks, boxes sized for another source.
         private static void Preflight()
         {
             List<double[]> gaps = OutputRules.Gaps(new List<double[]> { new double[] { 2, 5 }, new double[] { 0, 2 }, new double[] { 5.5, 9 } }, 10, 0.5 / 30);
@@ -338,10 +338,25 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.SourceOverrun(10, 5, 1, 20, 0.02) == null && OutputRules.SourceOverrun(10, 10, 1, 20, 0.02) == null, "inside the source");
             string overrun = OutputRules.SourceOverrun(16, 4, 2, 20, 0.02);
             Assert(overrun != null && overrun.Contains("24") && overrun.Contains("20") && overrun.Contains(" 2 s"), "2x speed needs 8 s of source from 16 s: 2 s of the event past the end");
-            Assert(OutputRules.BlendedFramesWarning("smart", 59.94, 59.94, 1) == null && OutputRules.BlendedFramesWarning("disable", 30, 60, 0.5) == null, "aligned frames or disabled resampling");
-            Assert(OutputRules.BlendedFramesWarning("project", 59.94, 59.94, 0.5).Contains("speed 0.5x"), "slow motion under the project setting blends");
-            Assert(OutputRules.BlendedFramesWarning("smart", 30, 59.94, 1).Contains("30 fps source"), "another source frame rate blends");
+            string inherited = OutputRules.BlendedFramesWarning("project", 60, 24000.0 / 1001, 1);
+            Assert(inherited != null && inherited.Contains("inherits") && inherited.Contains("60 fps source") && inherited.Contains("23.976")
+                && inherited.Contains("Project Properties") && !inherited.Contains("VEGAS blends"), "inherited resampling needs verification at 60 to 23.976 fps");
+            string slow = OutputRules.BlendedFramesWarning("project", 59.94, 59.94, 0.5);
+            Assert(slow.Contains("speed 0.5x") && slow.Contains("inherits"), "slow motion can also inherit an unknown mode");
+            foreach (string mode in new[] { "smart", "force" })
+            {
+                string warning = OutputRules.BlendedFramesWarning(mode, 30, 59.94, 1);
+                Assert(warning.Contains(mode) && warning.Contains("30 fps source") && warning.Contains("may blend"), mode + " reports a risk");
+                Assert(OutputRules.BlendedFramesWarning(mode, 59.94, 59.94, 1) == null, mode + " at matching rates");
+            }
+            foreach (string mode in new[] { "disable", "optical_flow", "unknown" })
+                Assert(OutputRules.BlendedFramesWarning(mode, 30, 60, 0.5) == null, mode + " does not imply frame blending");
+            Assert(OutputRules.BlendedFramesWarning("project", 60, 59.94, 1) == null, "inherited mode keeps the frame rate tolerance");
+            Assert(OutputRules.BlendedFramesWarning("smart", 30, 30, 1.0004) == null && OutputRules.BlendedFramesWarning("smart", 30, 30, 1.0006) != null,
+                "playback speed tolerance is unchanged");
             Assert(OutputRules.BlendedFramesWarning("smart", 60.0001, 59.94, 1) == null, "60 fps footage in a 59.94 project is close enough");
+            Assert(OutputRules.BlendedFramesWarning("project", 60, 24, 1, trackVisible: false) == null, "invisible track skips the blending warning");
+            Assert(OutputRules.BlendedFramesWarning("force", 30, 60, 0.5, eventMuted: true) == null, "muted event skips the blending warning");
             double[] reach = OutputRules.VelocityReach(new double[] { 1, 1, 1, 1, 1 }, 0.5);
             Assert(Math.Abs(reach[2] - 2) < 1e-9 && reach[0] == 0 && Math.Abs(reach[1] - 2) < 1e-9, "constant speed 1 for 2 s uses 2 s of source");
             reach = OutputRules.VelocityReach(new double[] { 1, 0.25, -1, -1 }, 1);

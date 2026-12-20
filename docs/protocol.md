@@ -572,14 +572,18 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   `template_size_mismatch` (render template size differs from project size without custom Track Motion),
   `unreadable_track_motion` (Track Motion could not be read while checking a mismatched template size),
   `transition_without_overlap` (the phase 0 rule, for every fade with a transition), `blended_frames`
-  (resample mode project, smart or force with a speed other than 1 or a source frame rate more than 0.2 % from the
-  project's; 60 fps footage in a 59.94 fps project is not flagged), `foreign_size_box`
+  (possible blending on an unmuted video event on an unmuted, non-adjustment track with positive composite level),
+  `foreign_size_box`
   (a pan/crop keyframe box anchored at 0,0 of exactly 1280x720, 1920x1080, 2560x1440, 3840x2160 or 7680x4320 on a source
   of another size: the full frame of another source, the signature of keyframes written for another file; a centred box
   of a standard size is a chosen zoom and is not reported), `heavy_effect`, `close_media_preference`. The approval
   card runs preflight with the render template's dimensions and shows the problem count and first problem (or an orange
   error warning when preflight fails, with `render.preflight` carrying `problems: null, warnings: null, first_problem: null, error`);
   the waiting `render` reply carries the same summary under `render.preflight`. Audio is not checked.
+  The `blended_frames` warning applies to `project`, `smart` and `force` when playback rate differs from 1 by more than
+  0.0005 or the source frame rate differs from the project rate by more than 0.2 % (60 vs 59.94 fps is within tolerance).
+  The rule uses the project rate even when a render template is supplied. For `project`, the effective inherited setting
+  is unknown. The warning does not measure rendered frames or make `ok` false.
 - `preview_effect`: `{event_id|indices, plugin, presets?, parameters?, times, paths}` (server side: 1 to 3 times inside
   the event, at most 6 presets, one new `.png` path per time for the reference and then for each preset, or once for the
   plug-in's defaults without presets). Reference snapshots first; then, for each preset, the plug-in is added at the end

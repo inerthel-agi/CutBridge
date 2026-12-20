@@ -12,8 +12,11 @@ Record failures as `evaluation` findings with `register: "technical"`.
 - **Pre-render**: run `vegas_preflight` with the chosen `renderer` and
   `template`. Fix all reported problems (black gaps, `Multiply` track gaps,
   offline media, events past source end, Track Motion mismatched to template
-  size). Review every warning (blended slow-mo frames, unreadable velocity
+  size). Review every warning (possible frame blending, unreadable velocity
   ramps, transitions over black, stale pan/crop boxes).
+  For `blended_frames`, check the inherited project setting or inspect a
+  short render at the delivery cadence. Record ghosting as confirmed only
+  when observed. Leave the event unchanged on the warning alone.
 - **Render verification**: run `cutbridge_check_render` (`background: true` for
   long renders) with explicit `expect`:
   - `lufs_min` / `lufs_max` around target (typically -14 LUFS for web),

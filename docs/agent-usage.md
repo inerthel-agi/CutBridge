@@ -140,7 +140,11 @@ when unknown. Never guess a model from an application name or subscription.
    it checks template size against Track Motion) and fix its problems (black gaps,
    gaps on `Multiply` tracks, offline media, events past their source, Track Motion
    on a mismatched template size); read its warnings (unreadable velocity ramps,
-   blended frames, transitions over black, pan/crop boxes sized for another source).
+   possible frame blending, transitions over black, pan/crop boxes sized for another source).
+   Treat `blended_frames` as a risk. If the event inherits its mode, check
+   **Project Properties > Video > Resample mode**. Inspect fast motion in a
+   short render before changing settings. Never disable resampling solely
+   because preflight flagged an event.
 9. Run `cutbridge_check_render` on the output: black intervals, loudness and
    true peak, decoded duration, decode errors, size and frame rate. Pass `expect`
    with the plan's values: `lufs_min`/`lufs_max` around the target, `true_peak_max`,

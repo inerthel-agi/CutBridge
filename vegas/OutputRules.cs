@@ -782,19 +782,21 @@ namespace CutBridge.VegasConnector
                 + N((need - sourceLength) / rate) + " s repeat the start of the file (VEGAS loops events) or show nothing. Shorten it with edit_event.";
         }
 
-        // VEGAS blends neighbouring source frames (ghosting) when an event's frames do not line up with the project's: a rate other
-        // than 1 or another source frame rate, under smart, force, or project (the project setting, Smart unless the user changed it).
-        internal static string BlendedFramesWarning(string mode, double sourceFps, double projectFps, double rate)
+        // ProjectLevel tells us the event inherits its setting. The VEGAS 23 API does not expose the effective project mode.
+        internal static string BlendedFramesWarning(string mode, double sourceFps, double projectFps, double rate,
+            bool trackVisible = true, bool eventMuted = false)
         {
+            if (!trackVisible || eventMuted) return null;
             if (mode != "project" && mode != "smart" && mode != "force") return null;
             bool rateDiffers = Math.Abs(rate - 1) > 0.0005;
-            // 0.2 %: 60 fps footage in a 59.94 project (0.1 % apart, the usual OBS-to-NTSC case) blends about one frame in a
-            // thousand; warning on every such clip would bury the cases that ghost on every frame.
+            // Tolerate small differences such as 60 fps footage in a 59.94 fps project.
             bool fpsDiffers = sourceFps > 0 && projectFps > 0 && Math.Abs(sourceFps / projectFps - 1) > 0.002;
             if (!rateDiffers && !fpsDiffers) return null;
-            return "Resample mode " + mode + " with " + (rateDiffers ? "speed " + N(rate) + "x" : "a " + N(sourceFps) + " fps source in a " + N(projectFps) + " fps project")
-                + ": VEGAS blends neighbouring frames (ghosting). edit_event resample_mode disable shows each source frame as is (repeated frames "
-                + "on slow motion); optical_flow interpolates new ones.";
+            string reason = rateDiffers ? "speed " + N(rate) + "x" : N(sourceFps) + " fps source in a " + N(projectFps) + " fps project";
+            if (mode == "project")
+                return "This event inherits the project's resample mode (" + reason + "). Frame blending depends on the setting in Project Properties. "
+                    + "Check that setting or inspect a short render for ghosting before changing the event.";
+            return "Resample mode " + mode + " may blend neighbouring frames (" + reason + "). Check a short render for ghosting before changing the event.";
         }
 
         private static readonly int[][] StandardSizes = { new[] { 1280, 720 }, new[] { 1920, 1080 }, new[] { 2560, 1440 }, new[] { 3840, 2160 }, new[] { 7680, 4320 } };

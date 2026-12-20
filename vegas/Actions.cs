@@ -2978,7 +2978,8 @@ namespace CutBridge.VegasConnector
                     }
                     VideoStream stream = take.MediaStream as VideoStream;
                     if (generated || image || stream == null) continue;
-                    string blend = OutputRules.BlendedFramesWarning(ResampleName(video.ResampleMode), stream.FrameRate, fps, ev.PlaybackRate);
+                    string blend = OutputRules.BlendedFramesWarning(ResampleName(video.ResampleMode), stream.FrameRate, fps, ev.PlaybackRate,
+                        visible, ev.Mute);
                     if (blend != null) found.Add(Finding("warning", "blended_frames", blend, ev));
                     foreach (VideoMotionKeyframe key in video.VideoMotion.Keyframes)
                     {
