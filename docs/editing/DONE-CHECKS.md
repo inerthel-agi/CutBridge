@@ -33,7 +33,8 @@ Record failures as `evaluation` findings with `register: "technical"`.
     titles) match their planned source frame (`offset` within 1 frame, `weak`
     false where applicable).
 - **Shader checks** (for any baked GLSL effect): `exposure` warning addressed,
-  `checks.edges` clean (no unintended black borders), `checks.outside_window`
+  `checks.edges` flags reviewed against the source (intentional vignette
+  shading can trigger them), no unintended black borders, `checks.outside_window`
   clean, and `roi` SSIM acceptable on protected regions (faces, crosshairs,
   titles, HUD).
 
@@ -66,9 +67,13 @@ checks, list which sequences or audio remain unreviewed and provide the
 local clips for human review. Mark this gate incomplete.
 
 - Generate `cutbridge_profile` (`background: true` for long edits) and
-  `cutbridge_evidence` (`kind: "score"` plus `kind: "clip"`, `audio: true` on
-  key sequences or the full edit in segments of up to 600 output frames).
-  Use a lower `fps` for pacing. Omit `fps` to verify frame-level timing.
+  `cutbridge_evidence` (`kind: "score"`). If you can watch video, review whole
+  sequences for pacing and energy in 30–60 s segments. For a 40 s review,
+  call `cutbridge_evidence` with the source `path`, `kind: "clip"`,
+  `start_frame: 0`, `frames: 600`, `fps: 15` and `audio: true`. Stay within the
+  source rate and 600 output frames (60 s at 10 fps, 40 s at 15 fps).
+  **Omit `fps`** for a second pass around exact cuts, flashes and 1–2 frame
+  hits. Sampled clips can skip them entirely.
 - **Watch the rendered video** (respecting `media_transfer`) and critique it as
   a devil's advocate, citing exact burned-in frame numbers (`frame N`):
   - Which passage drags or could lose 20% of its length without losing meaning?

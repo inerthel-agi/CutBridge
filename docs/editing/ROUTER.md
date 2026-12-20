@@ -60,13 +60,16 @@ and entry text with the actual location, media and recipient.
    `cutbridge_media_info`, `cutbridge_contact_sheet`, `cutbridge_detect`
    (`scenes` / `silence`), `cutbridge_audio_levels`, `cutbridge_beat_grid`, and
    `cutbridge_transcribe` (when speech matters).
-2. **Motion review**. Watch candidate moments and references with
-   `cutbridge_evidence` (`kind: "clip"`, `audio: true`, `width: 480..960`).
-   `start_frame` counts source frames. `frames` counts up to 600 output frames.
-   For pacing, `fps: 10` covers up to 60 seconds. Choose a whole rate from 1
-   to 30 at or below the source rate and keep the interval inside the file.
-   For exact cuts, flashes and sync, omit `fps` and inspect the surrounding
-   frames at the source rate. Cite the burned-in source numbers.
+2. **Motion review**. If you can watch video, watch candidate moments and
+   references. Review whole sequences for pacing and energy in 30–60 s clips
+   at 10–15 fps. For a 60 s review from the start, call `cutbridge_evidence`
+   with the source `path`, `kind: "clip"`, `start_frame: 0`, `frames: 600`,
+   `fps: 10`, `audio: true` and `width: 480`.
+   Choose an integer rate (1–30) no higher than the source rate. `start_frame` counts
+   source frames. Set `frames` to seconds × review fps, up to 600 output frames
+   (40 s at 15 fps or 60 s at 10 fps). Keep the interval inside the file.
+   For exact cuts, flashes, sync or 1–2 frame hits, **omit `fps`** and inspect
+   the surrounding source frames. Cite the burned-in source numbers.
 3. Record selected moments, music sections, source limits and measured
    reference traits (`kind: "reference_trait"`) in a `material` document.
 

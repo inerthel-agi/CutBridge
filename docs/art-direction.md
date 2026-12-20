@@ -209,8 +209,8 @@ has been served, no profile document of that job is written.
 All times count from the file's first video frame, whatever the streams'
 start times: FFmpeg's scene and loudness times, which count from the file's
 start, are moved by the picture's lead, and beats by the sound's lead. When the
-picture starts after the sound, the file's own beats are not offered (the
-`cutbridge_beat_grid` analysis then loses the start of the sound): pass `music`.
+picture starts after the sound, the profile omits the file's own beats.
+Pass `music` to place a separate track on the video timeline.
 `loudness.first_end_seconds` says when value 0 ends: 0.5 s minus the picture's
 lead for a sound that starts with the file, later for a sound that starts later
 (a window not yet full of sound is not a measured silence). Before it, nothing

@@ -5,9 +5,12 @@ and [AUDIO-AND-FX.md](../AUDIO-AND-FX.md).
 
 ## 1. Beat map and exact impact frames
 
-1. Analyze the music track first with `cutbridge_beat_grid` and mark real
-   `music_section` boundaries (intro, build, drop, break, outro) in `material`
-   and on the timeline via `vegas_set_markers`.
+1. Analyze the music with `cutbridge_beat_grid` (`energy: true`). Compare
+   `full_db` and `low_db` across four-beat `bars`. Listen around each
+   `shifts` entry (a change of at least 6 dB in either band). A rise can
+   suggest a drop. A fall can suggest a break. Confirm the downbeat and
+   section by ear before recording `music_section` in `material` and adding
+   timeline markers with `vegas_set_markers`. Leave unreviewed boundaries provisional.
 2. Locate candidate plays with `cutbridge_audio_levels` and
    `cutbridge_contact_sheet` (`fps: 12`, reading `levels_db`). At 60 fps
    that sheet samples every fifth frame. Inspect a short `cutbridge_evidence`
@@ -40,12 +43,16 @@ and [AUDIO-AND-FX.md](../AUDIO-AND-FX.md).
   sound on the sync frame and micro-duck the music by 2–3 dB at the impact so
   the kill feels tactile.
 - **80/20 effects economy**: reserve chained GLSL shaders (`transform_blur`
-  `punch`/`shake`, `chroma_zoom`, `impact_bloom`, or a 1–2 frame `exposure_bump`)
-  for **Tier 1** kills and drops. Keep connective clips clean so impacts land.
+  `punch`/`shake`, `chroma_zoom`, `impact_bloom`, or a 1–2 frame rhythmic
+  flash with `exposure_bump`) for **Tier 1** kills and drops. Keep connective
+  clips clean so impacts land.
 - **Protect readability**: pass `roi` boxes for the crosshair and killfeed into
   `cutbridge_fx_preview` (`output: "clip"`, `audio: true`, `beside`), watch the
-  preview clip, and check `exposure` warnings (bright skies wash out easily
-  under `impact_bloom`).
+  preview clip, and check `exposure` warnings for washed-out skies under
+  `impact_bloom` or `exposure_bump`. For smooth corner shading with
+  `vignette_soft`, inspect `checks.edges` flags against the source. Confirm
+  the HUD stays readable and no black border enters. Show the preview to
+  the user for acceptance.
 - Place baked clips (`cutbridge_fx_bake`) on a dedicated video track above the
   source clip (`include_audio: false`), keeping the underlying clip and game
   audio intact.

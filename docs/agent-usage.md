@@ -433,13 +433,27 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   frames between two changes, which in a render are usually cut mistakes.
   `silence` lists silences below `threshold` dBFS (default -50) lasting at least
   `min_duration` s (default 0.5). Times are absolute even with `start`.
-- `cutbridge_beat_grid {path,start?,end?,bpm_min?=70,bpm_max?=200,snap?[≤200]}`:
+- `cutbridge_beat_grid {path,start?,end?,bpm_min?=70,bpm_max?=200,snap?[≤200],energy?=false}`:
   constant-tempo grid of music: `bpm`, `first_beat`, `beats`, `score` (mean onset
   strength on the beats, 0-1) against `baseline`, one score per third (a low
   third suggests a tempo change) and `alternatives` (half and double tempo). When
   every beat is equally strong, `half` scores about as high as `chosen`; a
   `double` close to `chosen` suggests the double tempo. `snap` puts times on the
-  nearest beat (`offset` = time - beat). Needs at least 10 s.
+  nearest beat (`offset` = time - beat). Request at most 30 minutes. The
+  selected interval must contain at least 10 seconds of decoded audio.
+  `start` and `end` report the part covered by the first audio stream in
+  file seconds. A delayed soundtrack keeps its delay.
+  Set `energy: true` to add two arrays from the same audio decode.
+  - `bars` contains `{start, full_db, low_db}` for each complete four-beat
+    group from `first_beat`. Times are file seconds. Levels are RMS dBFS
+    (40–4000 Hz full, 40–160 Hz low), rounded to 0.1 dB and floored at
+    −96 dBFS, including silence.
+  - `shifts` contains `{start, full_delta_db, low_delta_db}` when either
+    level changes by at least 6 dB from the previous bar. The threshold
+    uses unrounded levels. Deltas are rounded separately to 0.1 dB. Positive values
+    indicate a rise, negative a fall. `start` marks the new bar. The grid
+    estimates beat phase only. Listen around each candidate before naming
+    a section, since the first beat may fall mid-bar.
 - `cutbridge_compare {path,time,reference,reference_time,search?=0.5}`: which
   frame of `path` within `search` s of `time` matches the decoded frame of
   `reference` closest to `reference_time` (SSIM at 480x270 in luma, every

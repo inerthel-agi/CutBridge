@@ -68,6 +68,12 @@ user's agreement. These effects can stall renders.
 3. Follow the [media permissions](ROUTER.md#media-permissions) for playback.
    Check `exposure`, `checks.edges`, `checks.outside_window`,
    `observations.flicker` and `observations.roi` SSIM.
+   - Use `exposure_bump` for a 1–2 frame rhythmic flash. Inspect the
+     `exposure` peak against the source for clipped whites, especially on
+     bright shots. Reduce `stops` if detail washes out.
+   - Use `vignette_soft` for smooth corner shading. It can trigger
+     `checks.edges` by design. Inspect each flagged side against the source
+     for unintended black borders or lost detail.
 4. Change one parameter per pass; stop at **6 previews** and show the best
    variants to the user. Only the user can accept a look.
 5. Bake with `cutbridge_fx_bake` into a dedicated folder beside the project
