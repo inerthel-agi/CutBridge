@@ -203,7 +203,7 @@ For the agent these endings are ordinary `failed` replies (the `approval` field
 says which); the panel's job tape counts them apart, as **declined** (a hollow
 orange tick), and keeps **failed** (a full-height red tick) for real errors.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.1.0", "updated_utc":
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.2.0", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",

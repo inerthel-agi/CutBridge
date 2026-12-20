@@ -23,7 +23,7 @@ from . import __version__
 from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
-EXPECTED_CONNECTOR = "1.1.0"
+EXPECTED_CONNECTOR = "1.2.0"
 # Oldest connector allowed to run mutations, saves and renders. Not an equality check: a documentation
 # bump of EXPECTED_CONNECTOR must not lock everyone out. One place for every action (cancel_render too).
 MIN_CONNECTOR = (0, 5, 0)

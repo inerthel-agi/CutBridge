@@ -1,6 +1,26 @@
 # Changelog
 
-## 1.1.0 (unreleased)
+## 1.2.0 (unreleased)
+
+To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
+and restart the CutBridge MCP connection. The server expects connector 1.2.0.
+
+- Set `energy: true` on `cutbridge_beat_grid` to measure low-band and
+  full-band RMS levels for each complete four-beat group. `bars` starts
+  at the first detected beat. `shifts` flags changes of at least 6 dB in
+  either band before rounding. Both use the same audio decode. Omit
+  `energy` to keep the existing response fields.
+- Beat times now account for delayed audio. Grid coverage ends with the
+  decoded sound even when the video continues. A range with less than
+  10 seconds of audio returns a clear error. Profiles still report cuts
+  and loudness when the audio is too short for a beat grid.
+- CutBridge recomputes cached profiles and evidence scores on first use
+  to avoid reusing incorrect beat coverage.
+- The [editing guides](docs/editing/ROUTER.md) explain how to check energy
+  shifts by ear, review pacing at a lower frame rate and verify exact cuts
+  at the source rate. They also cover exposure flashes and vignette shading.
+
+## 1.1.0 (2026-12-20)
 
 To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
 and restart the CutBridge MCP connection. The server expects connector 1.1.0.
