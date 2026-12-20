@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.0 (unreleased)
+
+To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
+and restart the CutBridge MCP connection. The server expects connector 1.1.0.
+
+- `cutbridge_evidence` clips accept an optional integer `fps` from 1 to 30,
+  up to the source rate. At 10 fps, 600 output frames cover 60 seconds.
+  The labels show source frame numbers and audio keeps its timing. Omit
+  `fps` for frame-by-frame review and the existing cache keys.
+- Two built-in shaders add a one- or two-frame exposure flash
+  (`exposure_bump`) and gradual corner shading (`vignette_soft`).
+- The [editing guides](docs/editing/ROUTER.md) cover vlogs, vertical shorts,
+  gaming highlights and narrative edits. The MCP instructions point agents
+  to the relevant review and delivery checks.
+- `vegas_preflight` now describes `blended_frames` as a risk. For events
+  that inherit the project setting, it recommends checking Project Properties
+  or a short render. Muted events and hidden tracks skip this warning.
+- The publication check skips the `.git` pointer file in linked worktrees.
+  The Windows Antigravity registration test accepts short and long paths
+  to the same entry point.
+
 ## 1.0.0 (2026-12-06)
 
 The server and the connector must both be 1.0.0: install the connector again
