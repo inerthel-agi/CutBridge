@@ -322,7 +322,11 @@ transfer they make (`transfer_declared`), which is a self-report.
 ## Method for agents
 
 This is guidance for an agent, not code. Examples are examples, not lists to
-complete.
+complete. For the modular general-audience workflow, genre playbooks, steering
+principles, and verification gates built on these tools, start at
+[editing/ROUTER.md](editing/ROUTER.md) (with
+[editing/PRINCIPLES.md](editing/PRINCIPLES.md) and
+[editing/DONE-CHECKS.md](editing/DONE-CHECKS.md)).
 
 **Modes.** The user picks the mode; it is recorded in the brief. Only the human
 stops differ.
