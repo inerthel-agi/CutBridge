@@ -84,7 +84,9 @@ python -m cutbridge
 otherwise. The second command serves MCP over standard input/output and waits for
 its client; the agent normally launches it.
 
-See [agent instructions](docs/agent-usage.md), [the safety model](docs/safety-model.md),
+See [agent instructions](docs/agent-usage.md),
+[editing playbooks](docs/editing/ROUTER.md),
+[the safety model](docs/safety-model.md),
 [troubleshooting, upgrade and removal](docs/troubleshooting.md),
 [the effects engine](docs/effects.md) and
 [the local protocol](docs/protocol.md). Contributors: [CONTRIBUTING.md](CONTRIBUTING.md).

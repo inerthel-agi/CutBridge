@@ -108,8 +108,9 @@ when unknown. Never guess a model from an application name or subscription.
    For slow motion, pass `include_group: true` to `vegas_set_event_speed` so the
    clip's sound follows in the same undo entry.
    Clip `fade_in`/`fade_out` in `vegas_add_clips` apply to the picture too: a
-   0.04 s de-click fade darkens one frame per cut at 24 fps. Set the video
-   event's fades back to 0 with `vegas_edit_event` and keep them on the audio.
+   0.04 s de-click fade darkens one frame per cut at 24 fps. Use
+   `vegas_edit_event` to reset only unintended video fades to 0. Keep
+   planned picture fades, transitions and audio de-click fades.
    `gain_db` only attenuates (VEGAS refuses a positive event gain): raise a quiet
    clip with `normalize: true`, then attenuate it to the level you want.
    For a 23.976 fps film look on the GPU (no 1080p 23.976 NVENC template is
@@ -119,10 +120,13 @@ when unknown. Never guess a model from an application name or subscription.
    `ffmpeg -i in.mp4 -vf fps=24000/1001 -c:v h264_nvenc -cq 18 -b:v 0 -c:a copy out.mp4`
    and level the sound with `cutbridge_master_audio`. Measured 2026-10-22: 1090
    frames for 45.46 s, every planned cut found.
-   For a vertical 1080x1920 clip at 60 fps (no such template is installed: the
+   For a vertical 1080x1920 clip at 60 fps, prefer a matching template.
+   The UHD workaround below requires no custom Track Motion on visible
+   tracks. Check the exact template with `vegas_preflight` first.
+   On the tested system there was no matching template (the
    portrait ones are 29.97 and 23.976 fps, and the "Default Template" of AVC,
    Sony AVC/MVC, Video for Windows and XAVCS render audio only, an unreadable
-   file or fail): render `Internet UHD 2160p 59.94 fps (NVENC)`. VEGAS fits the 9:16
+   file or fail). Render `Internet UHD 2160p 59.94 fps (NVENC)`. VEGAS fits the 9:16
    frame to the 2160 height, 1215 px wide, centred; crop it back with
    `ffmpeg -i in.mp4 -vf crop=1214:2160:1313:0,scale=1080:1920:flags=lanczos,fps=60 -c:v h264_nvenc -cq 17 -b:v 0 -c:a copy out.mp4`
    (measured 2026-10-23: 31 s in 23 s). A 1080p template would shrink the picture to 608x1080.
@@ -279,7 +283,9 @@ Preserve those files and credits alongside the saved project.
 
 ## Art direction
 
-To direct an edit rather than only assemble it, follow
+To direct an edit rather than only assemble it, start from the modular workflow
+in [editing/ROUTER.md](editing/ROUTER.md) (genre playbooks, principles, audio/FX
+routing, video-native critique, and done-checks) and follow
 [art-direction.md](art-direction.md): `cutbridge_direction` keeps the brief,
 material, intention, proposals, sketches and evaluations of one edit and seals
 the intention before construction; `cutbridge_profile` measures the result in
@@ -386,11 +392,11 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   `checks.edges` reports black entering at an edge and `checks.outside_window`
   frames changed outside the effects' declared windows; `observations` gives
   flicker and, for each `roi` region (a crosshair, a kill feed), its SSIM
-  against the source. They are measurements, not approval. Show the strip or
-  the clip to the user: they accept an effect, not the tool. Built in:
-  `chroma_zoom`, `transform_blur` (punch, shake, whips, with motion blur and
-  mirrored edges) and `impact_bloom`, accepted from still strips; their review
-  in motion awaits the user's verdict. Use a
+  against the source. Show the strip or clip to the user for acceptance.
+  Built-ins include `identity` for a baseline, `exposure_bump` for one- or
+  two-frame hits and `vignette_soft` for corner shading. The user accepted
+  `chroma_zoom`, `transform_blur` and `impact_bloom` from still strips.
+  Their review in motion awaits the user's verdict. Use a
   baked effect when the picture must move, split its colours or change speed;
   keep VEGAS's own effects for what they do live (a flicker, a plain flash, a
   focus pull, a grade).
@@ -517,12 +523,14 @@ Measured cautions: a region render that starts inside a shot sometimes came out
 all black after effects were added, and a render from 0 did not; check every
 render for black frames with `cutbridge_check_render`. Presets can be far stronger
 than their names suggest (Vignette "Edges" darkened most of the frame). Look at
-rendered frames before keeping an effect. To choose a preset, run
+rendered frames before keeping an effect. For a video event effect, run
 `vegas_preview_effect` with the candidates at one to three representative times
 of the clip, then read `comparison.rows` in the completed `cutbridge_job_status`:
 `strength` near 0 changes little, `identical` changed nothing visible. Open the
 strongest and the chosen preview images before deciding; it keeps nothing in the
-project.
+project. For track effects and transitions, use snapshots or a short render
+under the current export approval setting. Heavy effects above 1080p cannot
+be previewed with `vegas_preview_effect`.
 
 It does not provide a finished-montage quality assessment. Check each result on a rendered file with
 `cutbridge_extract_frame` and `cutbridge_audio_levels`.
