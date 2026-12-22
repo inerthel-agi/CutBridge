@@ -350,8 +350,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   open; unchanged, the block is cancelled; changed, the block is closed with its entry on top and `Project.Undo()` is the
   last VEGAS call of the job. The failed reply has `failed_step`, `failed_action`, `applied_steps`, `expected_revision`
   (= `revision_before`), `rollback`: `requested`, `not_needed`, `failed` (the undo could not be requested) or `unknown` (the
-  timeline could not be read, so nothing was undone; the batch's entry stays in Edit > Undo). A `requested` reply has no
-  `revision_after`: the connector does not read the timeline after the undo. The agent confirms with `get_project` that the
+  timeline could not be read, or steps had completed without a change the revision shows, so nothing was undone; the batch's
+  entry stays in Edit > Undo). Only `not_needed` has a `revision_after`: the connector does not read the timeline after an undo. The agent confirms with `get_project` that the
   revision is `expected_revision`; the batch is never replayed. After `not_needed` the previous job stays undoable; after any
   other failure `undo_last` is refused until the next mutation. A success always keeps its undo entry. Step fields: `event_index` and `project_token` are
   refused; events are targeted by `event_id`, or `$i.n`: event n of step i's result (`add_clips`: reply order; `split_event`:

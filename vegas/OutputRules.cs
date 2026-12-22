@@ -209,12 +209,13 @@ namespace CutBridge.VegasConnector
         }
 
         // One keyframe as it enters the timeline fingerprint: invariant, so "1,5,2" cannot mean two different things.
-        internal static string MotionKey(long positionNanos, float topLeftX, float topLeftY, float bottomRightX, float bottomRightY, double rotation)
+        internal static string MotionKey(long positionNanos, float topLeftX, float topLeftY, float bottomRightX, float bottomRightY, double rotation,
+            string type, double smoothness)
         {
             return "M" + positionNanos.ToString(CultureInfo.InvariantCulture)
                 + "," + topLeftX.ToString("R", CultureInfo.InvariantCulture) + "," + topLeftY.ToString("R", CultureInfo.InvariantCulture)
                 + "," + bottomRightX.ToString("R", CultureInfo.InvariantCulture) + "," + bottomRightY.ToString("R", CultureInfo.InvariantCulture)
-                + "," + rotation.ToString("R", CultureInfo.InvariantCulture);
+                + "," + rotation.ToString("R", CultureInfo.InvariantCulture) + "," + type + "," + smoothness.ToString("R", CultureInfo.InvariantCulture);
         }
 
         // One effect parameter value as it enters the timeline fingerprint: invariant text, length-prefixed strings.
@@ -1513,6 +1514,16 @@ namespace CutBridge.VegasConnector
             return null;
         }
 
+        // What to do with a failed batch's undo block. "undo": the fingerprint changed. "cancel": it did not and no step had completed.
+        // "unknown": it could not be read, or steps completed without a change it shows. A property it does not cover may then have
+        // changed, so the block is kept; an undo is not sent either, for a block VEGAS found empty may have left no entry of its own.
+        internal static string Rollback(string before, string after, int applied)
+        {
+            if (before == null || after == null) return "unknown";
+            if (before != after) return "undo";
+            return applied == 0 ? "cancel" : "unknown";
+        }
+
         // The reply's text for a failed batch. rollback: "not_needed" (no change), "requested" (VEGAS undo sent), "failed", "unknown".
         internal static string FailureMessage(int step, string action, string error, string rollback, string undoError, long applied)
         {
@@ -1524,8 +1535,8 @@ namespace CutBridge.VegasConnector
                     + "is expected_revision. Do not replay the batch.";
             if (rollback == "failed")
                 return head + "The undo could not be requested (" + undoError + "). Inspect get_project; one Ctrl+Z in VEGAS reverts the batch. Do not replay it.";
-            return head + "The timeline could not be read afterwards, so nothing was undone. Inspect get_project; what the batch did is one entry in "
-                + "Edit > Undo of VEGAS.";
+            return head + "Nothing was undone: what the " + applied + " applied step(s) changed could not be established. Inspect get_project; what the "
+                + "batch did is one entry in Edit > Undo of VEGAS.";
         }
     }
 

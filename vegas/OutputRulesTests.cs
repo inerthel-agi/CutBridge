@@ -229,10 +229,12 @@ namespace CutBridge.VegasConnector
             Thread.CurrentThread.CurrentCulture = new CultureInfo("fr-FR"); Thread.CurrentThread.CurrentUICulture = new CultureInfo("fr-FR");
             Assert((1.5).ToString() == "1,5", "the test culture really prints a decimal comma");
             // BUG-04: the fingerprint of a keyframe is identical under fr-FR and distinguishes (1.5, 2) from (1, 5.2).
-            string french = OutputRules.MotionKey(1500000000L, 1.5f, 2f, 1921.5f, 1081f, 0.25);
-            Equal("M1500000000,1.5,2,1921.5,1081,0.25", french, "keyframe text under fr-FR");
-            Assert(OutputRules.MotionKey(0, 1.5f, 2f, 0, 0, 0) != OutputRules.MotionKey(0, 1f, 5.2f, 0, 0, 0), "(1.5; 2) and (1; 5.2) differ");
-            Equal("M-5,0,0,0,0,0", OutputRules.MotionKey(-5L, 0, 0, 0, 0, 0), "negative nanos");
+            string french = OutputRules.MotionKey(1500000000L, 1.5f, 2f, 1921.5f, 1081f, 0.25, "Smooth", 0.5);
+            Equal("M1500000000,1.5,2,1921.5,1081,0.25,Smooth,0.5", french, "keyframe text under fr-FR");
+            Assert(OutputRules.MotionKey(0, 1.5f, 2f, 0, 0, 0, "Linear", 0) != OutputRules.MotionKey(0, 1f, 5.2f, 0, 0, 0, "Linear", 0), "(1.5; 2) and (1; 5.2) differ");
+            Assert(OutputRules.MotionKey(0, 0, 0, 0, 0, 0, "Linear", 0) != OutputRules.MotionKey(0, 0, 0, 0, 0, 0, "Hold", 0)
+                && OutputRules.MotionKey(0, 0, 0, 0, 0, 0, "Smooth", 0) != OutputRules.MotionKey(0, 0, 0, 0, 0, 0, "Smooth", 1), "a changed interpolation or smoothness is a change");
+            Equal("M-5,0,0,0,0,0,Linear,0", OutputRules.MotionKey(-5L, 0, 0, 0, 0, 0, "Linear", 0), "negative nanos");
             Equal("0.71", OutputRules.N(0.71), "N under fr-FR");
             Equal("10.0049", OutputRules.N(10.0049), "N keeps sub-ms digits");
             Equal("0.000001", OutputRules.N(0.000001), "N microsecond");
@@ -393,6 +395,12 @@ namespace CutBridge.VegasConnector
             Assert(BatchRules.FailureMessage(3, "add_effect", "boom", "requested", null, 3).Contains("expected_revision")
                 && BatchRules.FailureMessage(3, "add_effect", "boom", "requested", null, 3).Contains("Do not replay"), "requested undo text");
             Assert(BatchRules.FailureMessage(3, "add_effect", "boom", "failed", "no", 3).Contains("Ctrl+Z"), "failed undo names the manual undo");
+            Assert(BatchRules.Rollback("a", "b", 0) == "undo" && BatchRules.Rollback("a", "b", 2) == "undo", "a visible change is undone");
+            Assert(BatchRules.Rollback("a", "a", 0) == "cancel", "nothing ran, nothing changed: no entry is kept");
+            Assert(BatchRules.Rollback("a", "a", 1) == "unknown", "completed steps without a visible change are never reported as undone or unneeded");
+            Assert(BatchRules.Rollback(null, "a", 1) == "unknown" && BatchRules.Rollback("a", null, 0) == "unknown", "an unread timeline proves nothing");
+            Assert(BatchRules.FailureMessage(1, "delete_event", "gone", "unknown", null, 1).Contains("Nothing was undone")
+                && BatchRules.FailureMessage(1, "delete_event", "gone", "unknown", null, 1).Contains("Edit > Undo"), "unknown says what is left and where to revert it");
             Assert(BatchRules.FailureMessage(3, "ripple", "It crosses. Nothing was changed.", "requested", null, 3).StartsWith("Step 3 (ripple) failed: It crosses. VEGAS was asked"),
                 "the step's own reason, without its claim about the project");
             Assert(BatchRules.FailureMessage(1, "edit_event", "event_id no longer exists. Nothing was changed; inspect get_project again.", "requested", null, 1).StartsWith("Step 1 (edit_event) failed: event_id no longer exists. VEGAS was asked"),

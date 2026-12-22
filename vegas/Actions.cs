@@ -230,12 +230,20 @@ namespace CutBridge.VegasConnector
                 if (audio != null)
                 {
                     text.Append('V').Append(audio.Volume.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-                    Envelope envelope = track.Envelopes.FindByType(EnvelopeType.Volume);
-                    if (envelope != null)
-                        foreach (EnvelopePoint point in envelope.Points)
-                            text.Append('E').Append(point.X.Nanos).Append(':').Append(point.Y.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
                     text.Append('|');
                 }
+                // Every envelope of the track, with its curves: ripple moves them all, and a changed curve is a change.
+                try
+                {
+                    foreach (Envelope envelope in track.Envelopes)
+                    {
+                        text.Append('E').Append(envelope.Type);
+                        foreach (EnvelopePoint point in envelope.Points)
+                            text.Append(',').Append(point.X.Nanos).Append(':').Append(point.Y.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(point.Curve);
+                    }
+                    text.Append('|');
+                }
+                catch (Exception) { text.Append("E?"); }
                 foreach (TrackEvent ev in track.Events)
                 {
                     VideoEvent video = ev as VideoEvent;
@@ -248,7 +256,8 @@ namespace CutBridge.VegasConnector
                     }
                     if (video != null)
                         foreach (VideoMotionKeyframe key in video.VideoMotion.Keyframes)
-                            text.Append(OutputRules.MotionKey(key.Position.Nanos, key.TopLeft.X, key.TopLeft.Y, key.BottomRight.X, key.BottomRight.Y, key.Rotation));
+                            text.Append(OutputRules.MotionKey(key.Position.Nanos, key.TopLeft.X, key.TopLeft.Y, key.BottomRight.X, key.BottomRight.Y, key.Rotation,
+                                key.Type.ToString(), key.Smoothness));
                     if (video != null)
                     {
                         text.Append('S').Append(video.ResampleMode);
@@ -318,7 +327,7 @@ namespace CutBridge.VegasConnector
                     OFXDoubleParameter animated = parameter as OFXDoubleParameter;
                     if (animated != null && parameter.IsAnimated)
                         foreach (OFXDoubleKeyframe key in animated.Keyframes)
-                            text.Append('K').Append(key.Time.Nanos).Append(':').Append(OutputRules.FingerprintValue(key.Value));
+                            text.Append('K').Append(key.Time.Nanos).Append(':').Append(OutputRules.FingerprintValue(key.Value)).Append(key.Interpolation);
                 }
             }
             catch (Exception) { text.Append("P?"); } // unreadable parameters: the plug-in and bypass still count
@@ -1547,15 +1556,16 @@ namespace CutBridge.VegasConnector
             {
                 string timeline = null, undoError = null, rollback = "unknown", failedAction = actions[current];
                 try { timeline = Revision(); } catch (Exception) { }
-                bool unchanged = OutputRules.ShouldCancelUndoBlock(false, before, timeline), closed = false, cancelled = false;
+                string decision = BatchRules.Rollback(before, timeline, receipts.Count);
+                bool closed = false, cancelled = false;
                 openBlocks--;   // first: nothing below may leave later jobs believing a block is open
-                if (unchanged)
+                if (decision == "cancel")
                 {
                     rollback = "not_needed";
                     try { block.Cancel = true; cancelled = true; } catch (Exception) { }
                 }
                 try { block.Dispose(); closed = true; } catch (Exception closing) { undoError = closing.Message; }
-                if (!unchanged && before != null && timeline != null)
+                if (decision == "undo")
                 {
                     // Only a block that closed put the batch's entry on top of the undo history: else Undo would take another one.
                     rollback = "failed";
@@ -1574,7 +1584,7 @@ namespace CutBridge.VegasConnector
                 if (undoError != null) details["undo_error"] = undoError;
                 ActionFailureException failure = new ActionFailureException(
                     BatchRules.FailureMessage(current, failedAction, error.Message, rollback, undoError, receipts.Count), details, error);
-                failure.SkipRevisionRead = rollback == "requested" || rollback == "failed";
+                failure.SkipRevisionRead = rollback != "not_needed";   // unknown: an equal revision would read as proof that nothing changed
                 throw failure;
             }
             // Success never cancels, even with an unchanged fingerprint: it does not cover every property, and undo_last of this job
