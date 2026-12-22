@@ -1435,10 +1435,12 @@ namespace CutBridge.VegasConnector
                 movedIds.Add(ev.Id);
                 if (ev.Group != 0 && !movedByGroup.ContainsKey(ev.Group)) movedByGroup.Add(ev.Group, ev);
             }
+            // A partner that ends before the point stays without harm: VEGAS keeps both halves of a split in one group (live,
+            // 2026-12-22), and splitting before inserting time is the usual case. One that lies after it would lose its sync.
             foreach (RippleEvent ev in events)
             {
                 RippleEvent mover;
-                if (ev.Group == 0 || movedIds.Contains(ev.Id) || !movedByGroup.TryGetValue(ev.Group, out mover)) continue;
+                if (ev.Group == 0 || ev.End <= point || movedIds.Contains(ev.Id) || !movedByGroup.TryGetValue(ev.Group, out mover)) continue;
                 plan.Refusal = "Event " + Describe(ev) + " is grouped with event " + Describe(mover) + ", which would move; "
                     + "add track " + ev.Track + " to track_indices, or ungroup them.";
                 return plan;
@@ -1514,7 +1516,8 @@ namespace CutBridge.VegasConnector
         // The reply's text for a failed batch. rollback: "not_needed" (no change), "requested" (VEGAS undo sent), "failed", "unknown".
         internal static string FailureMessage(int step, string action, string error, string rollback, string undoError, long applied)
         {
-            string head = "Step " + step + " (" + action + ") failed: " + error + ". ";
+            // A tool's own "Nothing was changed." is about its step alone, and would mislead here.
+            string head = "Step " + step + " (" + action + ") failed: " + System.Text.RegularExpressions.Regex.Replace(error ?? "", @"\s*Nothing was changed[^.]*\.?", "").TrimEnd('.', ' ') + ". ";
             if (rollback == "not_needed") return head + "No step changed the timeline; nothing was undone.";
             if (rollback == "requested")
                 return head + "VEGAS was asked to undo the whole batch (" + applied + " step(s) had applied). Confirm with get_project that the revision "

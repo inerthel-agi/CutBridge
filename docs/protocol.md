@@ -361,7 +361,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   after `start` move by `delta` seconds on the chosen tracks (all tracks when omitted; then markers, regions and caption
   markers move too). `close_gap` closes the empty span around `start` exactly (from the events' own times, in ticks of 100 ns). A
   `start` less than half a frame from an event's edge means that edge. Refused, nothing changed: an event crossing `start`; a
-  span to close that is not empty on the chosen tracks; a grouped event that would stay behind (both named); a locked event; a
+  span to close that is not empty on the chosen tracks; a grouped event that would stay behind at or after the point (both named;
+  one that ends before it stays, as the left half of a split does: VEGAS keeps both halves in one group); a locked event; a
   marker, region edge or envelope point strictly inside a removed span; track motion keyframes after `start` on a chosen
   track. A marker or region end exactly at the start of a removed span stays. The envelope points of a moved track move with
   it; its point at 0 s stays, as every track has one. An off-grid `delta` is reported in `warnings`, not refused.

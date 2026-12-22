@@ -341,6 +341,10 @@ namespace CutBridge.VegasConnector
 
             Assert(Plan(10 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 10 * S, 20 * S, true, 5), Ev(2, 1, 10 * S, 20 * S, false, 5) }).Refusal.Contains("grouped"),
                 "a grouped event that would stay behind is refused, naming both");
+            Assert(Plan(5 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 5 * S, true, 1), Ev(2, 1, 0, 5 * S, true, 1), Ev(3, 0, 5 * S, 9 * S, true, 1), Ev(4, 1, 5 * S, 9 * S, true, 1) }).Moves.Count == 2,
+                "the halves of a split share a group: the left ones stay, the right ones move");
+            Assert(Plan(5 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 5 * S, true, 1), Ev(2, 1, 0, 5 * S, false, 1), Ev(3, 0, 5 * S, 9 * S, true, 1), Ev(4, 1, 5 * S, 9 * S, false, 1) }).Refusal.Contains("on track 1"),
+                "the right half of the sound on a track that was not chosen is still refused");
             Assert(Plan(10 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 10 * S, 20 * S, true, 5, true) }).Refusal.Contains("locked"), "a locked event is refused");
 
             Assert(Plan(12 * S, -2 * S, false, true, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 13 * S, 14 * S) }, null,
@@ -389,6 +393,10 @@ namespace CutBridge.VegasConnector
             Assert(BatchRules.FailureMessage(3, "add_effect", "boom", "requested", null, 3).Contains("expected_revision")
                 && BatchRules.FailureMessage(3, "add_effect", "boom", "requested", null, 3).Contains("Do not replay"), "requested undo text");
             Assert(BatchRules.FailureMessage(3, "add_effect", "boom", "failed", "no", 3).Contains("Ctrl+Z"), "failed undo names the manual undo");
+            Assert(BatchRules.FailureMessage(3, "ripple", "It crosses. Nothing was changed.", "requested", null, 3).StartsWith("Step 3 (ripple) failed: It crosses. VEGAS was asked"),
+                "the step's own reason, without its claim about the project");
+            Assert(BatchRules.FailureMessage(1, "edit_event", "event_id no longer exists. Nothing was changed; inspect get_project again.", "requested", null, 1).StartsWith("Step 1 (edit_event) failed: event_id no longer exists. VEGAS was asked"),
+                "whatever follows that claim goes with it");
         }
 
         private static void UndoBlocks()
