@@ -6,12 +6,13 @@ page's own policy blocks anything else. The page and its copies of the media go 
 
 import html
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 
 from .bridge import timestamp, utc_now
-from .schemas import ToolError, absolute_path, within_output_root
+from .schemas import ToolError, absolute_path, inside_dir, within_output_root
 
 IMAGES, VIDEOS = (".jpg", ".jpeg", ".png"), (".mp4", ".m4v", ".webm")
 MAX_MEDIA_BYTES = 512 * 1024 * 1024   # copied into each report
@@ -42,6 +43,10 @@ dd{margin:0;min-width:0}
 ul{margin:0;padding-left:1.1rem}
 ol{padding-left:0;list-style:none}
 ol li{padding:.5rem 0;border-bottom:1px solid var(--line)}
+.toc{display:flex;flex-wrap:wrap;gap:.4rem .9rem;margin:1rem 0 1.5rem;padding:.6rem .9rem;background:var(--soft);font-size:.9rem}
+.toc a{color:inherit;text-decoration:none}
+.toc a:hover{text-decoration:underline}
+details>summary{cursor:pointer;font-size:1.2rem;font-weight:700;margin:2.5rem 0 .75rem;padding-top:1rem;border-top:1px solid var(--line)}
 @media (max-width:40rem){dl{grid-template-columns:1fr;gap:.1rem}dd{margin-bottom:.5rem}}
 """
 
@@ -103,14 +108,19 @@ def _page(ws, bridge, names, labels):
              "changes the edit.</p></header><main>"]
     if checked["problems"]:
         parts.append(f'<div class="notice"><strong>The journal check reports:</strong>{_value(checked["problems"])}</div>')
+    entries = ws.entries()
+    links = ([("sec-media", "To watch")] if names else []) + [(f"sec-{kind}", title) for kind, title in SECTIONS if kind in by_type] + [
+        ("sec-checks", "Checks of the conventions"), ("sec-journal", f"Journal ({len(entries)})")]
+    parts.append('<nav class="toc" aria-label="Sections">' + "".join(f'<a href="#{anchor}">{_text(label)}</a>' for anchor, label in links) + "</nav>")
     if names:
-        parts.append('<h2>To watch</h2><div class="media">' + "".join(map(_figure, names, labels)) + "</div>")
-    parts += [f"<h2>{title}</h2>" + "".join(by_type[kind]) for kind, title in SECTIONS if kind in by_type]
+        parts.append('<h2 id="sec-media">To watch</h2><div class="media">' + "".join(map(_figure, names, labels)) + "</div>")
+    parts += [f'<h2 id="sec-{kind}">{title}</h2>' + "".join(by_type[kind]) for kind, title in SECTIONS if kind in by_type]
     coherence = {key: value for key, value in checked["coherence"].items() if value}
-    parts.append(f"<h2>Checks of the conventions</h2><article>{_value(coherence)}</article>")
-    parts.append("<h2>Journal</h2><ol>" + "".join(
+    parts.append(f'<h2 id="sec-checks">Checks of the conventions</h2><article>{_value(coherence)}</article>')
+    opened = " open" if len(entries) <= 12 else ""
+    parts.append(f'<details id="sec-journal"{opened}><summary>Journal ({len(entries)})</summary><ol>' + "".join(
         f'<li><time>{_text(entry.get("utc", ""))}</time> <strong>{_name(entry.get("kind", ""))}</strong> {_text(entry.get("text", ""))} '
-        f'<span class="meta">{_text(", ".join(map(str, entry["refs"])) if isinstance(entry.get("refs"), list) else "")}</span></li>' for entry in ws.entries()) + "</ol></main></body></html>")
+        f'<span class="meta">{_text(", ".join(map(str, entry["refs"])) if isinstance(entry.get("refs"), list) else "")}</span></li>' for entry in entries) + "</ol></details></main></body></html>")
     return "".join(parts), sum(map(len, by_type.values()))
 
 
@@ -138,8 +148,19 @@ def write(ws, bridge, files=()):
         except FileExistsError:
             number += 1
     try:
+        try:
+            cache = bridge.media_cache()
+        except ToolError:
+            cache = None
         for name, source in zip(names, sources):
-            shutil.copyfile(source, target / name)
+            destination = target / name
+            if cache is not None and inside_dir(source, cache):
+                try:
+                    os.link(source, destination)   # cache entries are immutable: zero extra bytes on the same volume, and safe across cache pruning
+                    continue
+                except OSError:
+                    pass
+            shutil.copyfile(source, destination)
         (target / "report.html").write_text(page, "utf-8", newline="\n")
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)   # this call created it

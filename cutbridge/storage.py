@@ -72,6 +72,27 @@ def _leftovers(folder):
     return found
 
 
+def _reports(folders):
+    """Disk use of HTML review reports under each inspected folder (workspace or project), never linked or deleted."""
+    found, seen = [], set()
+    for folder in folders:
+        for candidate in (folder / "reports", folder / "direction" / "reports"):
+            try:
+                metadata = os.lstat(candidate)
+            except OSError:
+                continue
+            if media.is_link(metadata) or not candidate.is_dir():
+                continue
+            key = os.path.normcase(os.path.realpath(candidate))
+            if key in seen:
+                continue
+            seen.add(key)
+            usage = _usage(candidate)
+            if usage["files"]:
+                found.append(usage)
+    return found
+
+
 def storage(bridge, folders=(), clean=False):
     """The report; with clean, the cache rules are applied and removable leftovers deleted first."""
     folders = [absolute_path(folder, directory=True, label="--folder") for folder in folders]
@@ -105,6 +126,9 @@ def storage(bridge, folders=(), clean=False):
                                     "largest": sorted(entries, key=lambda item: -item["bytes"])[:LARGEST]}
     report["free_bytes"] = {str(place): shutil.disk_usage(place).free for place in {Path(folder.anchor) for folder in (cache, bridge.home, *folders)}}
     report["leftovers"] = [item for item in leftovers if item not in removed]
+    reports = _reports(folders)
+    if reports:
+        report["reports"] = reports
     if clean:
         report["removed"] = {"cache_files": before["files"] - usage["files"], "cache_bytes": before["bytes"] - usage["bytes"], "leftovers": removed}
     return report

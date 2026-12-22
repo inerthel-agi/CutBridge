@@ -283,16 +283,26 @@ class DirectionTests(unittest.TestCase):
         self.assertEqual((folder / "02.mp4").read_bytes(), self.clip.read_bytes())
         _, attributes, text = self.page(reply)
         self.assertEqual([value for name, value in attributes if name == "src"], ["01.jpg", "02.mp4"])
+        self.assertIn("#sec-journal", [value for name, value in attributes if name == "href"])
         for shown in ("Cut at frame 180", "clip.mp4", "Blue & grey.", "Keep the long take."):
             self.assertIn(shown, text)
         self.assertNotIn("Red.", text)   # a replaced version is not the current state
         self.assertEqual([name for name in self.files() if not name.startswith("reports/")], before)
+        # Cached media on the same volume is hardlinked (zero extra bytes and survives cache pruning).
+        cached = self.bridge.media_cache() / ("a" * 24 + ".jpg")
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(b"cached-jpeg")
+        cached_reply = self.call("report", files=[{"path": str(cached)}])
+        linked = Path(cached_reply["media"][0])
+        self.assertEqual(linked.stat().st_ino, cached.stat().st_ino)
+        cached.unlink()
+        self.assertEqual(linked.read_bytes(), b"cached-jpeg")
         self.assertTrue(self.call("verify")["ok"])
         last = sorted((self.folder / "journal").iterdir())[-1]   # an entry edited by hand is shown, with what the check says of it
         last.write_text(json.dumps({**read_json(last), "refs": 7, "text": ["odd"]}), "utf-8")
         self.assertIn("The journal check reports:", self.page(self.call("report"))[2])
         first = (folder / "report.html").read_bytes()
-        self.assertEqual(Path(self.call("report")["path"]).parent.name, "0003")
+        self.assertEqual(Path(self.call("report")["path"]).parent.name, "0004")
         self.assertEqual((folder / "report.html").read_bytes(), first)
 
     def test_report_shows_every_text_as_text(self):

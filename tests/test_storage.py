@@ -120,6 +120,14 @@ class StorageTests(unittest.TestCase):
             self.assertEqual((refused.returncode, b"need --storage" in refused.stderr), (2, True))
         self.assertEqual(run("--storage", "--folder", str(self.base / "missing")).returncode, 1)
 
+    def test_reports_folder_is_measured_and_never_deleted(self):
+        project = self.base / "edit"
+        html = self.write(project / "direction" / "reports" / "0001" / "report.html", 120, days=90)
+        clip = self.write(project / "direction" / "reports" / "0001" / "01.mp4", 400, days=90)
+        report = storage.storage(Bridge(self.home, create=False), [str(project)], clean=True)
+        self.assertEqual(report["reports"], [{"path": str(project / "direction" / "reports"), "files": 2, "bytes": 520}])
+        self.assertTrue(html.exists() and clip.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
