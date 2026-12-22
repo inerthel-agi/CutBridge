@@ -46,12 +46,15 @@ of the pull request.
 - **Looks.** Bakes of `identity`, `color_grade`, a LUT, and a grade with grain
   against VEGAS snapshots: the same frame, a mean shift of at most 1.0 level per
   channel (0.6 for the source itself). Numbers only, not looked at.
+- **Looks, the user's verdict.** The user accepted `film_halation`, `film_grain`,
+  `color_grade` and the two shake levels from a local before/after page: 15
+  settings on three passages of their own game footage, in motion.
 - **Older connector.** Connector 1.2.0 with this server: `batch` and `ripple`
   refused with nothing queued; `duck` worked, and was refused past the end of
   the project, as 1.2.0 does.
 
-Not verified: the looks judged by the user, in motion or on real footage; ripple
-on a project with many tracks or nested groups.
+Not verified: a LUT judged by the user; the looks judged inside VEGAS; ripple on
+a project with many tracks or nested groups.
 
 ## Batch, ripple, looks, kits and audit, 2026-12-22 (CutBridge and connector 1.3.0, not released)
 
@@ -83,8 +86,8 @@ Simulated and offline only; the live check of the same evening is above.
 - **Report.** Seen in Chromium at 836 and 375 pixels wide, dark and light, with
   a synthetic workspace: one time axis, no console message, no horizontal
   scroll. Not seen printed or with a screen reader.
-- **Looks** seen on a generated night scene only (stills). No one has accepted
-  them, and none has been seen in motion or on real footage.
+- **Looks** seen on a generated night scene only (stills); the user's verdict is
+  above.
 - Tool list: 64687 bytes of 64800.
 
 Not verified: the archive on a real second drive (the copy

@@ -425,7 +425,8 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   Built-ins include `identity` for a baseline, `exposure_bump` for one- or
   two-frame hits and `vignette_soft` for corner shading. The user accepted
   `chroma_zoom`, `transform_blur` and `impact_bloom` from still strips.
-  Their review in motion awaits the user's verdict. Use a
+  Their review in motion awaits the user's verdict. `film_halation`,
+  `film_grain`, `color_grade` and the shake levels were accepted in motion. Use a
   baked effect when the picture must move, split its colours or change speed;
   keep VEGAS's own effects for what they do live (a flicker, a plain flash, a
   focus pull, a grade).

@@ -64,9 +64,12 @@ bounds; each `shader.hook` starts with what its parameters mean.
 - Chain effects in one request to combine them, for example `transform_blur`
   `punch`, then `chroma_zoom`, then `impact_bloom` on the same anchor frame.
 
-The three new looks (`film_halation`, `film_grain`, `color_grade`) were built on
-2026-12-22 and have not been accepted by anyone. Their constants are below under
-Measured; `level 0` is the untouched picture of each.
+`film_halation`, `film_grain` and `color_grade` at version 1, and the two shake
+levels of `transform_blur`, were accepted by the user on 2026-12-22 from bakes
+in motion of their own game footage, beside the original: three passages (strong
+lights, dark and coloured, very bright), the levels above and one chain of the
+three looks at `light`. Not judged: a LUT, HDR, or the looks inside VEGAS. Their
+constants are below under Measured; level `0` is the untouched picture of each.
 
 A name the user's folder gives to a folder called `lut` is ignored: the built-in
 LUT step always wins.
@@ -74,7 +77,8 @@ LUT step always wins.
 Whether an effect matches the look it stands in for is a person's judgement,
 not a test's. `chroma_zoom`, `transform_blur` and `impact_bloom` at version 1
 were accepted on 2026-11-10 from still strips of game footage set beside their
-references. They have not been judged in motion or inside VEGAS.
+references. Apart from the shake levels, they have not been judged in motion or
+inside VEGAS.
 
 ## An effect is a folder
 
@@ -366,8 +370,8 @@ highlights on dark, a skin-tone patch and a grey ramp, BT.709 limited range,
 - `film_halation` glow above the source at 1 to 12 pixels from a highlight
   (average of 28 highlights): `light` 3.5 to 2.7 levels, default 4.5 to 3.3,
   `strong` 5.7 to 4.1; `0` is 0.0. The glow is faint on one-pixel dots and is
-  not judged on large highlights or in motion.
+  not measured on large highlights.
 - `transform_blur` `shake_light` and `shake_strong`: not measured yet.
-- `color_grade` `strong` and the other looks: judged on single stills only; the
-  first version crushed the teal shadows through the S-curve and turned the
-  whole picture black where a negative lift reached pow() (fixed by clamping).
+- `color_grade` `strong` and the other looks: not measured. The first version
+  crushed the teal shadows through the S-curve and turned the whole picture
+  black where a negative lift reached pow() (fixed by clamping).
