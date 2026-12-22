@@ -138,7 +138,8 @@ class ProfileArithmeticTests(unittest.TestCase):
         loudness = result["tracks"]["loudness"]
         self.assertEqual((loudness["first_end_seconds"], loudness["momentary_lufs"]), (2.5, [-21.8] * 20))
         self.assertEqual(result["summaries"]["whole"]["momentary_lufs"], {"min": -21.8, "median": -21.8, "max": -21.8})
-        self.assertEqual(result["measures"]["loudness"]["version"], 2)
+        self.assertEqual(result["measures"]["loudness"]["version"], 3)
+        self.assertNotIn("integrated_lufs", loudness)   # the mocked log has no summary
         # Values are placed by their own time: none in the first two seconds, where nothing was measured.
         self.assertNotIn("momentary_lufs", profiles._summary(0, 60, Fraction(30), [], [], loudness["momentary_lufs"], Fraction(5, 2)))
         self.assertIn("momentary_lufs", profiles._summary(90, 150, Fraction(30), [], [], loudness["momentary_lufs"], Fraction(5, 2)))
@@ -332,6 +333,41 @@ class ProfileTests(unittest.TestCase):
         first = result["summaries"]["whole"]["palette"][0]
         red, green, blue = (int(first["color"][at:at + 2], 16) for at in (1, 3, 5))
         self.assertTrue(abs(red - 0xc0) <= 6 and abs(green - 0x20) <= 6 and abs(blue - 0x20) <= 6 and 0.45 <= first["share"] <= 0.6, first)
+
+    def test_a_cold_picture_is_one_decoding_pass_that_seeds_the_scenes_and_the_count(self):
+        # The clip is a Matroska copy: no frame count in the container, so the one pass must supply it.
+        path = self.root / "one-pass.mkv"
+        subprocess.run([FFMPEG, "-v", "error", "-i", str(self.clips["30"]), "-c", "copy", "-y", str(path)], check=True, capture_output=True, timeout=60)
+        cache = self.bridge.media_cache()
+        calls = []
+        original = media._run
+
+        def spy(command, timeout, cwd=None):
+            calls.append(" ".join(map(str, command)))
+            return original(command, timeout, cwd=cwd)
+        with patch("cutbridge.media._run", side_effect=spy):
+            result = self.profile(path, picture=True)
+        video_passes = [call for call in calls if "0:v:0" in call and "-filter_complex" in call]
+        self.assertEqual(len(video_passes), 1, calls)
+        self.assertIn("scdet", video_passes[0])
+        self.assertFalse(any("count_frames" in call for call in calls), calls)
+        probe = json.loads(subprocess.run([shutil.which("ffprobe"), "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                                           "stream=nb_read_frames", "-of", "json", str(path)], check=True, capture_output=True).stdout)
+        self.assertEqual(result["frames"], int(probe["streams"][0]["nb_read_frames"]))
+        self.assertEqual(result["frames_source"], "decoded")
+        # The scenes the pass seeded are the ones media.detect gives: same file, same threshold.
+        entry = cache / f"{media.scenes_key(path, media.info(path, cache))}.json"
+        seeded = json.loads(entry.read_text("utf-8"))
+        entry.unlink()   # so that detect measures the file itself
+        direct = media.detect(path, cache, "scenes")
+        self.assertEqual({key: seeded[key] for key in ("changes", "count", "truncated", "short_shots")},
+                         {key: direct[key] for key in ("changes", "count", "truncated", "short_shots")})
+
+    def test_the_integrated_loudness_is_the_one_of_the_loudness_measure(self):
+        result = self.profile(self.clips["30"], picture=True)
+        measured = media.loudness(self.clips["30"], self.bridge.media_cache())["ranges"][0]["integrated_lufs"]
+        self.assertAlmostEqual(result["tracks"]["loudness"]["integrated_lufs"], measured, delta=0.1)
+        self.assertEqual(result["measures"]["loudness"]["version"], 3)
 
     def test_a_step_with_only_cut_frames_has_no_motion(self):
         path = make(self.root / "two-fps.mov", "2", [1, 2, 3], seconds=2, audio=False)

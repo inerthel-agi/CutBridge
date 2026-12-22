@@ -1630,3 +1630,105 @@ class QualityToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class TransientAndGridTests(unittest.TestCase):
+    """Transient hits and levels (detect kind transients) and the grid of frame_stats, on short synthetic sources."""
+    KICKS = "0.8*sin(2*PI*60*t)*exp(-40*mod(t-0.5,0.5))*gte(t,0.5)"   # a kick every 0.5 s from 0.5 s
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        root = Path(cls.temp.name)
+        cls.kicks = root / "kicks.mkv"
+        ffmpeg("-f", "lavfi", "-i", "color=c=black:s=64x36:r=25:d=4", "-f", "lavfi", "-i", f"aevalsrc='{cls.KICKS}':s=44100:d=4",
+               "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(cls.kicks))
+        cls.tone = root / "tone.mkv"
+        ffmpeg("-f", "lavfi", "-i", "color=c=black:s=64x36:r=25:d=4", "-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*1000*t)':s=44100:d=4",
+               "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(cls.tone))
+        cls.noise = root / "noise.mkv"
+        ffmpeg("-f", "lavfi", "-i", "color=c=black:s=64x36:r=25:d=4", "-f", "lavfi", "-i", "aevalsrc='0.1*(random(0)*2-1)':s=44100:d=4",
+               "-c:v", "mpeg4", "-c:a", "pcm_s16le", str(cls.noise))
+        texture = "geq=lum='if(lt(X,640),128+60*sin(X*0.9)*cos(Y*0.7),128)':cb=128:cr=128"
+        moving = "geq=lum='if(gt(X,1280),if(lt(mod(X+40*N,160),80),230,30),128)':cb=128:cr=128"
+        cls.left, cls.right = root / "left.mp4", root / "right.mp4"
+        ffmpeg("-f", "lavfi", "-i", f"color=c=0x808080:s=1920x1080:r=25:d=2,{texture}", "-c:v", "mpeg4", "-q:v", "3", str(cls.left))
+        ffmpeg("-f", "lavfi", "-i", f"color=c=0x808080:s=1920x1080:r=25:d=2,{moving}", "-c:v", "mpeg4", "-q:v", "3", str(cls.right))
+        portrait = root / "portrait.mp4"
+        ffmpeg("-f", "lavfi", "-i", f"color=c=0x808080:s=1080x1920:r=25:d=2,{texture}", "-c:v", "mpeg4", "-q:v", "3", str(portrait))
+        cls.rotated = root / "rotated.mp4"
+        ffmpeg("-display_rotation:v:0", "90", "-i", str(portrait), "-c", "copy", str(cls.rotated))   # displayed as a landscape picture
+        cls.portrait = portrait
+        cls.root = root
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def setUp(self):
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.cache = Path(tempfile.mkdtemp(dir=self.root)) / "cache"
+        self.cache.mkdir()
+        os.environ["CUTBRIDGE_CACHE_DIR"] = str(self.cache)
+
+    def test_kicks_are_hits_at_their_times_and_tone_and_noise_give_none(self):
+        found = media.detect(self.kicks, self.cache, "transients")
+        known = [0.5 + 0.5 * k for k in range(7)]
+        hits = [item["time"] for item in found["hits"]["low"]]
+        errors = [min(hits, key=lambda t: abs(t - k)) - k for k in known]
+        self.assertEqual(len(hits), len(known), hits)
+        strongest = found["strongest_db"]   # 100 percent of a band that only holds a leak is told by its level
+        self.assertGreater(strongest["low"], strongest["high"] + 20)
+        self.assertLess(max(abs(error) for error in errors), 0.01)   # 10 ms
+        for name in ("tone", "noise"):
+            quiet = media.detect(getattr(self, name), self.cache, "transients")
+            self.assertEqual(quiet["hit_count"], {"low": 0, "mid": 0, "high": 0}, name)
+
+    def test_a_quiet_hi_hat_is_no_bass_hit_and_strength_tells_a_snare_from_a_leak(self):
+        mix = self.root / "mix.wav"
+        kick = "0.7*sin(2*PI*55*t)*exp(-14*mod(t,1))"
+        snare = "gte(mod(t,1),0.5)*(0.35*(random(0)*2-1)+0.2*sin(2*PI*190*t))*exp(-22*mod(t-0.5,1))"
+        hat = "gte(mod(t,1),0.25)*lt(mod(t,1),0.4)*0.06*(random(1)*2-1)*exp(-60*mod(t-0.25,1))"
+        ffmpeg("-f", "lavfi", "-i", f"aevalsrc='{kick}+{snare}+{hat}':s=44100:d=6", str(mix))
+        hits = media.detect(mix, self.cache, "transients", start=0.2)["hits"]
+        phase = lambda band: {round(item["time"] % 1, 1) % 1 for item in hits[band]}
+        self.assertEqual(phase("low") - {0.5}, {0.0})                     # kicks, and at most the snare's body: never the hi-hat
+        self.assertEqual(hits["low"], sorted(hits["low"], key=lambda item: item["time"]))
+        snares = [item["strength"] for item in hits["mid"] if abs(item["time"] % 1 - 0.5) < 0.03]
+        others = [item["strength"] for item in hits["mid"] if abs(item["time"] % 1 - 0.5) >= 0.03]
+        self.assertEqual(len(snares), 6)
+        self.assertGreater(min(snares), 2 * max(others, default=0))
+
+    def test_grid_keeps_the_frame_measures_reads_an_unknown_pixel_shape_and_leaves_no_file(self):
+        plain = media.frame_stats(self.left, self.cache, [0.5, 1.0])
+        with_grid = media.frame_stats(self.left, self.cache, [0.5, 1.0], grid=[5, 3])
+        self.assertEqual(with_grid["frames"], plain["frames"])
+        unknown = self.root / "unknown-sar.mp4"
+        ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=640x360:r=25:d=1,setsar=0", "-c:v", "mpeg4", str(unknown))
+        window = media.frame_stats(unknown, self.cache, [0.2], grid=[4, 3])["densest_9x16_window"]
+        self.assertAlmostEqual(window["x"], (1 - window["width"]) / 2, delta=0.02)   # an even picture: the middle, not the left edge
+        self.assertEqual([path.name for path in self.cache.iterdir() if path.suffix != ".json"], [])
+
+    def test_transients_refuse_min_duration_and_read_the_levels_of_each_band(self):
+        with self.assertRaises(ToolError):
+            media.detect(self.kicks, self.cache, "transients", min_duration=1)
+        found = media.detect(self.kicks, self.cache, "transients")
+        self.assertEqual(set(found["sections"][0]["levels_db"]), {"low", "mid", "high", "full"})
+
+    def test_grid_puts_the_densest_window_on_the_textured_third_and_the_moving_one_on_the_right(self):
+        left = media.frame_stats(self.left, self.cache, [0.5, 1.0], grid=[5, 3])["densest_9x16_window"]
+        self.assertLess(left["x"], 0.05)
+        self.assertAlmostEqual(left["width"], 0.3164, delta=0.001)
+        right = media.frame_stats(self.right, self.cache, [0.5, 1.0], grid=[5, 3])
+        self.assertAlmostEqual(right["densest_9x16_window"]["x"], 1 - right["densest_9x16_window"]["width"], delta=0.05)
+        self.assertIsNotNone(right["grid"]["motion"])
+        self.assertGreater(right["grid"]["motion"][0][4], right["grid"]["motion"][0][0])   # the moving third has the motion
+
+    def test_a_rotated_landscape_is_measured_upright_and_a_portrait_has_no_window(self):
+        turned = media.frame_stats(self.rotated, self.cache, [0.5, 1.0], grid=[5, 3])
+        self.assertAlmostEqual(turned["densest_9x16_window"]["width"], 0.3164, delta=0.001)
+        upright = media.frame_stats(self.portrait, self.cache, [0.5, 1.0], grid=[5, 3])
+        self.assertNotIn("densest_9x16_window", upright)

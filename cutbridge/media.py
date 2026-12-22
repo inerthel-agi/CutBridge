@@ -584,7 +584,143 @@ def _picture_stats(pixels, width, height):
             "saturation_percent": round(100 * chroma / count, 1), "sharpness": round(edges / inner, 2)}
 
 
-def frame_stats(path, cache, times, crop=None):
+SHOWINFO_GRID = re.compile(r"Parsed_showinfo_(\d+) @ \w+\][^\n]*?sar:(\d+)/(\d+) s:(\d+)x(\d+)")
+GRID_FRAME = (320, 180)   # the picture a grid is measured on: scaled as frame_stats scales it, YUV 4:2:0 (the Y plane first)
+
+
+def _cell_totals(rows, rowcell, edges, cols, nrows):
+    """Sums per cell of per-row value lists (None rows are left out)."""
+    totals = [[0.0] * cols for _ in range(nrows)]
+    for y, values in enumerate(rows):
+        if values is None:
+            continue
+        row = totals[rowcell[y]]
+        for c in range(cols):
+            row[c] += sum(values[edges[c]:edges[c + 1]])
+    return totals
+
+
+def _grid_measures(frames, cols, rows):
+    """Per cell, for one time: (sharpness, contrast, motion) as rows x cols matrices; motion None without a next frame. Sharpness
+    is the mean absolute 4-neighbour Laplacian of luma over the cell's inner pixels, contrast the luma standard deviation,
+    motion the mean absolute luma difference to the next frame."""
+    width, height = GRID_FRAME
+    size = width * height
+    edges_x = [round(c * width / cols) for c in range(cols + 1)]
+    edges_y = [round(r * height / rows) for r in range(rows + 1)]
+    rowcell = [next(r for r in range(rows) if edges_y[r] <= y < edges_y[r + 1]) for y in range(height)]
+    luma = [[frame[y * width:(y + 1) * width] for y in range(height)] for frame in frames]
+    count = [[(edges_x[c + 1] - edges_x[c]) * (edges_y[r + 1] - edges_y[r]) for c in range(cols)] for r in range(rows)]
+    here = luma[0]
+    laplacian = [None] + [[0] + [abs(4 * c - l - r - u - d) for l, c, r, u, d in zip(here[y], here[y][1:], here[y][2:],
+                                                                                        here[y - 1][1:], here[y + 1][1:])] + [0]
+                          for y in range(1, height - 1)] + [None]
+    inner = [[max(0, min(edges_x[c + 1], width - 1) - max(edges_x[c], 1)) * max(0, min(edges_y[r + 1], height - 1) - max(edges_y[r], 1))
+              for c in range(cols)] for r in range(rows)]   # interior pixels of each cell: the Laplacian needs a neighbour on each side
+    sharp = _cell_totals(laplacian, rowcell, edges_x, cols, rows)
+    sharpness = [[sharp[r][c] / inner[r][c] if inner[r][c] else 0.0 for c in range(cols)] for r in range(rows)]
+    total = _cell_totals(here, rowcell, edges_x, cols, rows)
+    squares = _cell_totals([[v * v for v in row] for row in here], rowcell, edges_x, cols, rows)
+    contrast = [[math.sqrt(max(0.0, squares[r][c] / count[r][c] - (total[r][c] / count[r][c]) ** 2)) for c in range(cols)]
+                for r in range(rows)]
+    motion = None
+    if len(frames) > 1:
+        diff = _cell_totals([[abs(p - q) for p, q in zip(a, b)] for a, b in zip(here, luma[1])], rowcell, edges_x, cols, rows)
+        motion = [[diff[r][c] / count[r][c] for c in range(cols)] for r in range(rows)]
+    return sharpness, contrast, motion, size
+
+
+def _shares(matrix):
+    total = sum(sum(row) for row in matrix)
+    return [[value / total if total else 0.0 for value in row] for row in matrix]
+
+
+def _grid_stats(path, cache, times, crop, grid):
+    """Per cell of a grid over the listed times: sharpness, contrast and motion, their means over the times, each measure's share
+    of the picture (and the mean of the three shares, "combined"), column and row totals of the combined share, and the 9:16
+    window that holds the most of it. One FFmpeg call decodes each time's frame and the next one; the window is in full-frame
+    fractions, so a crop can take it unchanged."""
+    columns, rows = grid
+    width, height = GRID_FRAME
+
+    def build(base):
+        inputs, graph, outputs = [], [], []
+        for k, target in enumerate(times):
+            inputs += ["-ss", f"{target:.6f}", "-i", str(path)]
+            chain = f"[{k}:v:0]trim=end_frame=2,showinfo[i{k}];[i{k}]"
+            if crop:
+                chain += f"crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']},"
+            graph.append(chain + f"scale={width}:{height},format=yuv420p[g{k}]")
+            outputs += ["-map", f"[g{k}]", "-frames:v", "2", "-f", "rawvideo", f"{base.name}.{k}.raw"]   # _cached deletes them, also after a failure
+        command = [_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "info", *inputs, "-filter_complex", ";".join(graph), *outputs]
+        done = _run(command, 300, cwd=cache)
+        # Every branch decodes the same file, so one picture size and SAR serve all of them (showinfo runs before the crop).
+        found = SHOWINFO_GRID.search(done.stderr.decode("utf-8", "replace"))
+        if found is None:
+            raise ToolError("FFmpeg reported no picture size for the measured frames")
+        shape = tuple(int(value) for value in found.groups()[1:])
+        cell_sums = []
+        frame_size = width * height * 3 // 2
+        for k in range(len(times)):
+            data = (cache / f"{base.name}.{k}.raw").read_bytes()
+            frames = [data[i * frame_size:i * frame_size + width * height] for i in range(len(data) // frame_size)]
+            if not frames:
+                raise ToolError("Not every requested time produced a frame (a gap in the media?); measure fewer times")
+            cell_sums.append((_grid_measures(frames, columns, rows), shape))
+        return cell_sums
+    key = _key(path, "frame_stats", times=times, crop=crop, grid=grid, shape=1)
+    return _cached(cache, key, lambda base: _grid_result(path, times, crop, grid, build(base)))
+
+
+def _grid_result(path, times, crop, grid, measured):
+    columns, rows = grid
+    count = len(measured)
+    sharpness = [[sum(item[0][0][r][c] for item in measured) / count for c in range(columns)] for r in range(rows)]
+    contrast = [[sum(item[0][1][r][c] for item in measured) / count for c in range(columns)] for r in range(rows)]
+    motions = [item[0][2] for item in measured if item[0][2] is not None]
+    motion = [[sum(m[r][c] for m in motions) / len(motions) for c in range(columns)] for r in range(rows)] if motions else None
+    shares = {"sharpness": _shares(sharpness), "contrast": _shares(contrast)}
+    measures = [shares["sharpness"], shares["contrast"]]
+    if motion is not None:
+        shares["motion"] = _shares(motion)
+        measures.append(shares["motion"])
+    combined = [[sum(m[r][c] for m in measures) / len(measures) for c in range(columns)] for r in range(rows)]
+    shares["combined"] = combined
+    columns_total = [sum(combined[r][c] for r in range(rows)) for c in range(columns)]
+    rows_total = [sum(row) for row in combined]
+    result = {"kind": "frame_grid", "grid": {"columns": columns, "rows": rows,
+              "sharpness": [[round(v, 3) for v in row] for row in sharpness], "contrast": [[round(v, 3) for v in row] for row in contrast],
+              "motion": None if motion is None else [[round(v, 3) for v in row] for row in motion],
+              "shares": {name: [[round(v, 4) for v in row] for row in matrix] for name, matrix in shares.items()},
+              "columns_total": [round(v, 4) for v in columns_total], "rows_total": [round(v, 4) for v in rows_total]},
+              "grid_units": "sharpness: mean absolute Laplacian of luma (0-255 scale of 320x180 YUV); contrast: luma standard deviation; "
+                       "motion: mean absolute luma difference to the next frame, null without one; shares: each cell's part of the "
+                       "picture's total for that measure, combined = their mean. Values are means over the listed times."}
+    # The densest 9:16 window, as full-frame fractions (crop applied to x and width). Absent when the picture is not wider than 9:16.
+    sn, sd, w, h = measured[0][1]
+    if not sn or not sd:   # FFmpeg writes an unknown pixel shape 0/1: square
+        sn = sd = 1
+    display = w * sn / (h * sd) * ((crop["width"] / crop["height"]) if crop else 1)
+    if display > 9 / 16 + 1e-9:
+        fraction = (9 / 16) / display
+        offset = crop["x"] if crop else 0.0
+        scale = crop["width"] if crop else 1.0
+        best = None
+        for step in range(0, round((1 - fraction) * columns * 20) + 1):
+            left = (1 - fraction) * step / (round((1 - fraction) * columns * 20) or 1)
+            share = 0.0
+            for c in range(columns):
+                overlap = max(0.0, min(left + fraction, (c + 1) / columns) - max(left, c / columns))
+                share += columns_total[c] * overlap * columns
+            rank = (round(share, 6), -abs(left - (1 - fraction) / 2))   # an even picture has no densest side: the middle
+            if best is None or rank > best[2]:
+                best = (left, share, rank)
+        result["densest_9x16_window"] = {"x": round(offset + best[0] * scale, 4), "width": round(fraction * scale, 4),
+                                         "share": round(best[1], 4)}
+    return result
+
+
+def frame_stats(path, cache, times, crop=None, grid=None):
     """Picture measurements at given times in one FFmpeg call: each frame (optionally cropped, as fractions of the frame
     so a crop survives a change of source size) is scaled to 320x180 and measured in Python."""
     meta = info(path, cache)
@@ -598,6 +734,9 @@ def frame_stats(path, cache, times, crop=None):
         late = [value for value in times if value >= meta["duration"]]
         if late:
             raise ToolError(f"times must be before the end of the media ({meta['duration']:.3f}s): {late[:4]}")
+    if grid:   # the per-frame measures as without a grid, plus the cells
+        cells = _grid_stats(path, cache, times, crop, grid)
+        return {**frame_stats(path, cache, times, crop), **{key: value for key, value in cells.items() if key not in ("kind", "cached")}}
     width, height = STATS_SIZE
 
     def build(_):
@@ -802,9 +941,183 @@ def _span(meta, start, end):
     return end
 
 
+TRANSIENT_RATE = 16000        # Hz: the high band (2-7 kHz) holds hi-hats and snare noise, which 8 kHz would cut at 4 kHz
+# Hz. The lower edge of mid and high is filtered twice (24 dB an octave): with one filter a kick's 55 Hz filled the mid band.
+TRANSIENT_BANDS = {"low": (40, 160), "mid": (200, 2000), "high": (2000, 7000), "full": (40, 7000)}
+# Percent of the band's strongest hit. Measured on a synthetic drum mix: hi-hats 19 dB under the snare were kept (11 to 14), except
+# in the tail of a snare, and the kick's own attack in the mid band read 13.
+TRANSIENT_THRESHOLD = 10
+TRANSIENT_STEP = 80           # samples per 5 ms block
+TRANSIENT_WINDOW = 8          # blocks per 40 ms energy window (the window's level changes by one block per step)
+TRANSIENT_RISE = 3.0          # dB in one step: the smallest attack that is a hit candidate
+TRANSIENT_WINDOW_RISE = 6.0   # dB across the 40 ms window that ends at a candidate
+TRANSIENT_SPACING = 12        # steps (60 ms) between two kept hits of one band
+LEVEL_BLOCK = 8000            # samples (0.5 s) of one level
+LEVEL_CHANGE = 3.0            # dB between the 2 s before and the 2 s after a level change
+MAX_TRANSIENT_SECONDS = 600   # 16 kHz x 4 bands of 16-bit samples: about 38 MB at that length
+MAX_HITS, MAX_CHANGES = 1000, 200
+
+
+def _transient_hits(channel, start, threshold):
+    """Hits of one band: attacks where the level rises at least TRANSIENT_RISE dB in one 5 ms step and TRANSIENT_WINDOW_RISE dB
+    over the 40 ms window that ends there. Strength is the amplitude the attack adds, in percent of the band's strongest: in dB
+    alone, the faint leak of a hi-hat into a silent bass band rose as much as a kick. Hits below `threshold` percent are left
+    out. Returns ((seconds, strength) pairs, strongest first; the dBFS RMS the strongest one adds, None without a hit)."""
+    blocks = [sum(map(operator.mul, channel[k:k + TRANSIENT_STEP], channel[k:k + TRANSIENT_STEP]))
+              for k in range(0, len(channel) - TRANSIENT_STEP + 1, TRANSIENT_STEP)]
+    norm = TRANSIENT_STEP * TRANSIENT_WINDOW * 32768 ** 2
+    prefix = [0]
+    for value in blocks:
+        prefix.append(prefix[-1] + value)
+    window = [prefix[k + TRANSIENT_WINDOW] - prefix[k] for k in range(len(blocks) - TRANSIENT_WINDOW + 1)]
+    db = [10 * math.log10(max(value / norm, 1e-12)) for value in window]
+    rise = [0.0] + [db[k] - db[k - 1] for k in range(1, len(db))]
+    candidates = [k for k in range(TRANSIENT_WINDOW, len(db) - 1)
+                  if rise[k] >= TRANSIENT_RISE and rise[k] >= rise[k - 1] and rise[k] > rise[k + 1]
+                  and db[k] - db[k - TRANSIENT_WINDOW] >= TRANSIENT_WINDOW_RISE]
+    if not candidates:
+        return [], None
+    amplitude = [math.sqrt(value / norm) for value in window]
+    added = {k: max(amplitude[k:k + TRANSIENT_WINDOW + 1]) - amplitude[k - TRANSIENT_WINDOW] for k in candidates}
+    strongest = max(added.values())
+    kept = []
+    for k in sorted(candidates, key=lambda k: -added[k]):
+        strength = 100 * added[k] / strongest
+        if strength < threshold or any(abs(k - other) < TRANSIENT_SPACING for other, _ in kept):
+            continue
+        kept.append((k, strength))
+    # The attack enters the newest block of its window: its time is that block's middle.
+    return [(start + (k + TRANSIENT_WINDOW - 1) * TRANSIENT_STEP / TRANSIENT_RATE + TRANSIENT_STEP / 2 / TRANSIENT_RATE,
+             round(strength, 1)) for k, strength in kept], (round(20 * math.log10(strongest), 1) if strongest > 0 else None)
+
+
+def _block_levels(channel):
+    """dBFS RMS of each 0.5 s block of one band (a short last block is left out)."""
+    levels = []
+    for k in range(0, len(channel) - LEVEL_BLOCK + 1, LEVEL_BLOCK):
+        power = sum(map(operator.mul, channel[k:k + LEVEL_BLOCK], channel[k:k + LEVEL_BLOCK])) / LEVEL_BLOCK / 32768 ** 2
+        levels.append(round(10 * math.log10(max(power, 1e-12)), 2))
+    return levels
+
+
+def _level_changes(levels, start):
+    """Points where the mean of the 2 s after differs from the mean of the 2 s before by at least LEVEL_CHANGE dB; a point is kept
+    when it is the strongest of its 2 s. Returns (block index, before, after) of each."""
+    spans = [(i, sum(levels[i - 4:i]) / 4, sum(levels[i:i + 4]) / 4) for i in range(4, len(levels) - 3)]
+    candidates = [(abs(after - before), i, before, after) for i, before, after in spans if abs(after - before) >= LEVEL_CHANGE]
+    kept = []
+    for delta, i, before, after in sorted(candidates, reverse=True):
+        if all(abs(i - other[1]) >= 4 for other in kept):
+            kept.append((delta, i, before, after))
+    return [(i, before, after) for _, i, before, after in sorted(kept, key=lambda item: item[1])]
+
+
+def transients(path, cache, start=0.0, end=None, threshold=None):
+    """Hits of attacks in the low (40-160 Hz), mid (200-2000 Hz) and high (2-7 kHz) bands, the level changes of the four bands
+    (low, mid, high and the full 40-7000 Hz band) and the sections between the changes with their levels and trends. It needs
+    no tempo. Names of the sections are for the reader: the tool measures levels only."""
+    from array import array
+    from .profiles import leads
+    meta = info(path, cache)
+    audio = _need_audio(meta)
+    end = _span(meta, start, end)
+    video_lead, audio_lead = leads(meta)
+    start = max(start, float(audio_lead))
+    if audio.get("duration") is not None:
+        end = min(end, float(audio_lead) + audio["duration"])
+    if end - start > MAX_TRANSIENT_SECONDS:
+        raise ToolError(f"transients analyses at most {MAX_TRANSIENT_SECONDS // 60} min at a time; pass start and end")
+    if end - start < 1:
+        raise ToolError("transients needs at least 1 s of sound in the range")
+    level = TRANSIENT_THRESHOLD if threshold is None else threshold
+
+    def build(_):
+        names = "".join(f"[{name}]" for name in TRANSIENT_BANDS)
+        graph = (f"[0:a:0]aresample={TRANSIENT_RATE},aformat=channel_layouts=mono,asplit={len(TRANSIENT_BANDS)}{names};"
+                 + ";".join(f"[{name}]" + ",".join([f"highpass=f={low}"] * (2 if name in ("mid", "high") else 1) + [f"lowpass=f={high}"]) + f"[{name}1]"
+                            for name, (low, high) in TRANSIENT_BANDS.items())
+                 + ";" + "".join(f"[{name}1]" for name in TRANSIENT_BANDS) + f"amerge=inputs={len(TRANSIENT_BANDS)}[all]")
+        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+                     "-i", str(path), "-filter_complex", graph, "-map", "[all]", "-f", "s16le", "-acodec", "pcm_s16le", "-"], 600)
+        samples = array("h")
+        samples.frombytes(done.stdout[:len(done.stdout) - len(done.stdout) % 8])
+        channels = {name: samples[index::4] for index, name in enumerate(("low", "mid", "high", "full"))}
+        found = {name: _transient_hits(channels[name], start, level) for name in ("low", "mid", "high")}
+        hits = {name: pairs for name, (pairs, _) in found.items()}
+        levels = {name: _block_levels(channels[name]) for name in channels}
+        changes = []
+        for name in channels:
+            changes += [{"band": name, "time": round(start + i * LEVEL_BLOCK / TRANSIENT_RATE, 3), "before_db": before, "after_db": after,
+                         "delta_db": round(after - before, 1)} for i, before, after in
+                        [(i, round(b, 1), round(a, 1)) for i, b, a in _level_changes(levels[name], start)]]
+        changes.sort(key=lambda item: item["time"])
+        bounds = sorted({item["time"] for item in changes})
+        edges = [round(start, 3), *bounds, round(end, 3)]
+        sections = []
+        for a, b in zip(edges, edges[1:]):
+            if b <= a:
+                continue
+            index = [i for i in range(len(levels["full"])) if a <= start + i * LEVEL_BLOCK / TRANSIENT_RATE < b]
+            if not index:
+                continue
+            means = {name: round(sum(levels[name][i] for i in index) / len(index), 1) for name in levels}
+            times = [start + i * LEVEL_BLOCK / TRANSIENT_RATE for i in index]
+            trend = None
+            if len(index) >= 2:
+                mean_t, mean_l = sum(times) / len(times), sum(levels["full"][i] for i in index) / len(index)
+                denominator = sum((t - mean_t) ** 2 for t in times)
+                trend = round(sum((t - mean_t) * (levels["full"][i] - mean_l) for t, i in zip(times, index)) / denominator, 2)
+            sections.append({"start": a, "end": b, "levels_db": means, "trend_db_per_s": trend})
+        truncated = any(len(values) > MAX_HITS for values in hits.values()) or len(changes) > MAX_CHANGES or len(sections) > MAX_CHANGES
+        return {"kind": "transients", "path": str(path), "start": round(start, 3), "end": round(end, 3), "threshold": level,
+                "analysis_rate": TRANSIENT_RATE, "bands_hz": {name: list(edge) for name, edge in TRANSIENT_BANDS.items()},
+                "hits": {name: [{"time": round(t, 3), "strength": s} for t, s in sorted(values[:MAX_HITS])] for name, values in hits.items()},
+                "hit_count": {name: len(values) for name, values in hits.items()},
+                "strongest_db": {name: strongest for name, (_, strongest) in found.items()},
+                "changes": changes[:MAX_CHANGES], "change_count": len(changes), "sections": sections[:MAX_CHANGES],
+                "truncated": truncated, "notes": "hit strength is the amplitude the attack adds, in percent of the band's strongest hit (past the limit the strongest "
+                "are kept) and strongest_db what that hit adds, in dBFS RMS: a band far below the others holds only what leaks into it; a snare "
+                "or a hi-hat is broadband, so it can be a hit in several bands; levels are dBFS RMS over "
+                "0.5 s; a change is a difference of at least 3 dB between the 2 s after and the 2 s before a point; a section is the "
+                "span between two changes, with the mean level of each band and a trend in dB per second of the full band. The "
+                "tool gives levels and changes only: a name for a section is the reader's."}
+    key = _key(path, "transients", start=start, end=end, threshold=level, shape=1)
+    return _cached(cache, key, build)
+
+
+def scenes_result(path, log, start, end, level, fps):
+    """detect's result for the log of scdet over [start, end): shared with profiles, which runs scdet in its own pass."""
+    changes = [{"time": round(start + float(at), 3), "score": float(score)} for score, at in SCENE.findall(log)]
+    # A shot of one or two frames between two changes is a flash: usually a cut mistake.
+    short = [{"start": a["time"], "end": b["time"], "frames": round((b["time"] - a["time"]) * fps)}
+             for a, b in zip(changes, changes[1:]) if fps and b["time"] - a["time"] < 2.5 / fps]
+    return {"kind": "scenes", "path": str(path), "start": start, "end": round(end, 3), "threshold": level,
+            "changes": changes[:MAX_DETECTED], "count": len(changes), "truncated": len(changes) > MAX_DETECTED,
+            "short_shots": short[:MAX_DETECTED], "notes": "score is scdet's mean frame difference in percent; fast "
+            "motion and flashes score too. A short shot lasts one or two frames between two changes."}
+
+
+def scenes_key(path, meta, threshold=None):
+    """The cache key of detect(kind="scenes") over the whole file: profiles seed it from their own decoding pass."""
+    return _key(path, "detect", kind="scenes", start=0.0, end=_span(meta, 0.0, None), threshold=threshold, min_duration=None)
+
+
+def frames_key(path):
+    """The cache key of a decoded frame count (video_frames)."""
+    return _key(path, "video_frames", count="decoded")
+
+
+def is_cached(cache, key):
+    return (cache / f"{key}.json").is_file()
+
+
 def detect(path, cache, kind, start=0.0, end=None, threshold=None, min_duration=None):
     """Scene changes (FFmpeg scdet: score = mean frame difference in percent, default threshold 10) with the shots of one
     or two frames between them, or silences (silencedetect: below threshold dBFS, default -50, for min_duration s)."""
+    if kind == "transients":
+        if min_duration is not None:
+            raise ToolError("kind transients takes no min_duration")
+        return transients(path, cache, start, end, threshold)
     meta = info(path, cache)
     _need_video(meta) if kind == "scenes" else _need_audio(meta)
     end = _span(meta, start, end)
@@ -821,14 +1134,7 @@ def detect(path, cache, kind, start=0.0, end=None, threshold=None, min_duration=
                      "-t", f"{end - start:.6f}", "-i", str(path), *chain, "-f", "null", "-"], 1800)
         log = done.stderr.decode("utf-8", "replace")
         if kind == "scenes":
-            changes = [{"time": round(start + float(at), 3), "score": float(score)} for score, at in SCENE.findall(log)]
-            # A shot of one or two frames between two changes is a flash: usually a cut mistake.
-            short = [{"start": a["time"], "end": b["time"], "frames": round((b["time"] - a["time"]) * fps)}
-                     for a, b in zip(changes, changes[1:]) if fps and b["time"] - a["time"] < 2.5 / fps]
-            return {"kind": "scenes", "path": str(path), "start": start, "end": round(end, 3), "threshold": level,
-                    "changes": changes[:MAX_DETECTED], "count": len(changes), "truncated": len(changes) > MAX_DETECTED,
-                    "short_shots": short[:MAX_DETECTED], "notes": "score is scdet's mean frame difference in percent; fast "
-                    "motion and flashes score too. A short shot lasts one or two frames between two changes."}
+            return scenes_result(path, log, start, end, level, fps)
         starts = [float(value) for value in SILENCE_START.findall(log)]
         ends = [float(value) for value in SILENCE_END.findall(log)]
         silences = [{"start": round(start + a, 3), "end": round(start + (ends[k] if k < len(ends) else end - start), 3)}
