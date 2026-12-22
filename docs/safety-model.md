@@ -37,7 +37,8 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   `sketches`, after a copy and a byte comparison when DIR is on another drive,
   and writes a manifest in DIR. The newest report of a workspace is always kept.
   A sketch is moved only when its workspace verifies, its file still matches its
-  record, no other document names it and VEGAS is not online. Its rights file,
+  record, no other document names it and VEGAS is proven closed: no connector holds
+  the mailbox, whatever its last sign of life, and no VEGAS process runs. Its rights file,
   its bake receipt and its VEGAS side files (`.sfk`, `.sfap0`, `.sfvp0`) move
   with it; any other file beside it stays. Nothing is freed on the same drive by a move:
   to get the space back, delete the archive folder yourself, or archive to

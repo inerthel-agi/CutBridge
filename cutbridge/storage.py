@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import time
 import uuid
 
@@ -510,7 +511,7 @@ def _finish(item, units, refusal, apply):
     return item
 
 
-def _workspace_items(folder, bridge, folders, destination, days, sketches, apply, online, now):
+def _workspace_items(folder, bridge, folders, destination, days, sketches, apply, vegas, now):
     try:
         ws = direction.Workspace(folder, bridge.home)
         result = direction.verify(ws, bridge)
@@ -524,7 +525,7 @@ def _workspace_items(folder, bridge, folders, destination, days, sketches, apply
     limit = days * 86400
     if sketches:
         for entry in result["coherence"]["discarded_sketches"]:
-            items.append(_sketch_item(ws, folder, entry, documents, broken, folders, destination, limit, online, now, apply))
+            items.append(_sketch_item(ws, folder, entry, documents, broken, folders, destination, limit, vegas, now, apply))
     reports = _report_folders(folder)
     newest = reports[-1]["name"] if reports else None
     for report in reports:
@@ -541,7 +542,7 @@ def _workspace_items(folder, bridge, folders, destination, days, sketches, apply
     return items
 
 
-def _sketch_item(ws, folder, entry, documents, broken, folders, destination, limit, online, now, apply):
+def _sketch_item(ws, folder, entry, documents, broken, folders, destination, limit, vegas, now, apply):
     item = {"kind": "sketch", "workspace": ws.id, "source": entry["path"], "bytes": entry["bytes"] or 0, "freed_bytes": 0}
     sketch = documents.get(entry["id"])
     output = sketch.get("output") if isinstance(sketch, dict) else None
@@ -550,8 +551,8 @@ def _sketch_item(ws, folder, entry, documents, broken, folders, destination, lim
         refusal = "a document of this workspace cannot be read, so its references cannot be checked"
     elif not isinstance(output, dict) or not isinstance(output.get("path"), str):
         refusal = "its document names no output file"
-    elif online:
-        refusal = "VEGAS is online: a project may use this sketch, and a .veg project is not read"
+    elif vegas:
+        refusal = f"{vegas}: an open project may use this sketch, and a .veg project is not read. Close VEGAS first"
     else:
         source = Path(output["path"])
         if _within(source, folders) is None:
@@ -604,15 +605,32 @@ def _companions(source):
     return [path for path in found if os.path.lexists(path)]
 
 
+def _vegas_open(bridge):
+    """Why VEGAS may be open, or None when it is proven closed. A stale heartbeat proves nothing: a render or a dialog stops it while
+    the connector still holds its lock. Nor does a free lock: VEGAS runs without the CutBridge window, or with another mailbox."""
+    state = bridge.status()["state"]
+    if state != "disconnected":
+        return f"VEGAS may be open (connector state: {state})"
+    tasklist = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tasklist.exe"
+    try:
+        listed = subprocess.run([str(tasklist), "/FI", "IMAGENAME eq vegas*", "/NH", "/FO", "CSV"], capture_output=True, timeout=30,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"VEGAS may be open (its processes could not be listed: {type(error).__name__})"
+    if listed.returncode:
+        return "VEGAS may be open (its processes could not be listed)"
+    return "VEGAS is running" if b'"vegas' in listed.stdout.lower() else None
+
+
 def _archive(bridge, folders, workspaces, destination, days, sketches, apply):
     now = time.time()
-    online = bool(bridge.status()["online"]) if sketches else False
     if apply:
         destination.mkdir(parents=True, exist_ok=True)
     items = []
     try:
         for folder in workspaces:
-            items.extend(_run_workspace(folder, bridge, folders, destination, days, sketches, apply, online, now))
+            vegas = _vegas_open(bridge) if sketches else None   # asked again for each workspace: a long copy leaves time to open VEGAS
+            items.extend(_run_workspace(folder, bridge, folders, destination, days, sketches, apply, vegas, now))
     finally:
         if apply:
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -624,7 +642,7 @@ def _archive(bridge, folders, workspaces, destination, days, sketches, apply):
     return plan
 
 
-def _run_workspace(folder, bridge, folders, destination, days, sketches, apply, online, now):
+def _run_workspace(folder, bridge, folders, destination, days, sketches, apply, vegas, now):
     try:
         ws = direction.Workspace(folder, bridge.home)
     except (ToolError, OSError, ValueError) as error:
@@ -632,7 +650,7 @@ def _run_workspace(folder, bridge, folders, destination, days, sketches, apply, 
     guard = ws.lock() if apply else contextlib.nullcontext()
     try:
         with guard:
-            return _workspace_items(folder, bridge, folders, destination, days, sketches, apply, online, now)
+            return _workspace_items(folder, bridge, folders, destination, days, sketches, apply, vegas, now)
     except TimeoutError:
         return [{"kind": "workspace", "workspace": ws.id, "source": str(folder),
                  "status": "refused: the workspace is busy, another process holds its lock"}]

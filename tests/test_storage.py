@@ -162,6 +162,18 @@ class WorkspaceAuditTests(unittest.TestCase):
         self.dest = self.base / "archive"
         self.bridge = Bridge(self.home)
         self.workspace = self.make_workspace("art-notes")   # not called "direction": found through its journal
+        self.processes = b"INFO: No tasks are running which match the specified criteria.\r\n"   # the person running the tests may have VEGAS open
+        run = subprocess.run
+
+        def listed(command, *arguments, **options):
+            if Path(command[0]).name == "tasklist.exe":
+                if isinstance(self.processes, Exception):
+                    raise self.processes
+                return subprocess.CompletedProcess(command, 0, self.processes, b"")
+            return run(command, *arguments, **options)
+        patcher = patch("cutbridge.storage.subprocess.run", side_effect=listed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def make_workspace(self, name):
         folder = self.project / name
@@ -421,12 +433,27 @@ class WorkspaceAuditTests(unittest.TestCase):
         [item] = [entry for entry in report["archive"]["items"] if entry["kind"] == "sketch"]
         self.assertTrue(item["status"].startswith("refused: another document"), item["status"])
 
-    def test_a_sketch_is_refused_while_vegas_is_online(self):
-        self.discarded_sketch("online.mp4")
-        with patch.object(Bridge, "status", return_value={"online": True}):
-            report = self.audit(archive=str(self.dest), sketches=True)
-        [item] = [entry for entry in report["archive"]["items"] if entry["kind"] == "sketch"]
-        self.assertTrue(item["status"].startswith("refused: VEGAS is online"), item["status"])
+    def test_a_sketch_moves_only_when_vegas_is_proven_closed(self):
+        _, clip = self.discarded_sketch("open.mp4")
+
+        def refused(because):
+            report = self.audit(archive=str(self.dest), sketches=True, apply=True)
+            [item] = [entry for entry in report["archive"]["items"] if entry["kind"] == "sketch"]
+            self.assertTrue(item["status"].startswith("refused: VEGAS") and because in item["status"], item["status"])
+            self.assertTrue(clip.is_file())
+
+        # A render or a dialog stops the heartbeat: online is false while VEGAS is open.
+        for state in ("ready", "busy", "rendering", "awaiting_approval", "uncertain", "interrupted"):
+            with self.subTest(state=state), patch.object(Bridge, "status", return_value={"online": state in ("ready", "busy"), "state": state}):
+                refused(state)
+        nothing = self.processes
+        self.processes = b'"vegas230.exe","13888","Console","1","2,665,056 K"\r\n'   # without the CutBridge window, or with another mailbox
+        refused("VEGAS is running")
+        self.processes = OSError("no tasklist")
+        refused("could not be listed")
+        self.processes = nothing
+        self.audit(archive=str(self.dest), sketches=True, apply=True)
+        self.assertFalse(clip.exists())
 
     def test_a_workspace_whose_verify_fails_moves_nothing(self):
         old = self.report(1, days=90)
