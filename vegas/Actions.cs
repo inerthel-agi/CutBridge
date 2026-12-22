@@ -10,6 +10,8 @@ namespace CutBridge.VegasConnector
     internal sealed class ActionFailureException : InvalidOperationException
     {
         internal readonly Dictionary<string, object> Details;
+        // Set when VEGAS was asked to undo after the failure: Bridge must not read the timeline then (a read after Project.Undo() hung VEGAS).
+        internal bool SkipRevisionRead;
         internal ActionFailureException(string message, Dictionary<string, object> details, Exception inner)
             : base(message, inner)
         {
@@ -29,6 +31,9 @@ namespace CutBridge.VegasConnector
         internal Actions(Vegas host, Session state) { vegas = host; project = host.Project; session = state; }
         // The revision Execute compared with expected_revision; read actions reuse it (this instance serves one job).
         private string checkedRevision;
+        // Batch only: the IDs of the events the running step makes, in reply order (null outside a batch).
+        private List<long> produced;
+        private void Produce(TrackEvent ev) { if (produced != null) produced.Add(ev.EventID); }
         private static double Seconds(Timecode value) { return value.ToMilliseconds() / 1000.0; }
         // Numbers in messages: invariant, so a French Windows does not print "0,71".
         private static string N(double value) { return OutputRules.N(value); }
@@ -48,7 +53,7 @@ namespace CutBridge.VegasConnector
                 || action == "add_effect" || action == "remove_effect" || action == "set_effect" || action == "set_transition" || action == "undo_last"
                 || action == "merge_project" || action == "set_markers" || action == "add_generated" || action == "replace_media"
                 || action == "set_event_velocity" || action == "set_track_motion" || action == "add_adjustment_track" || action == "set_captions"
-                || action == "add_subtitles";
+                || action == "add_subtitles" || action == "batch" || action == "ripple";
         }
 
         // Every action Execute accepts, published in the heartbeat so the server refuses an action this build lacks before
@@ -59,7 +64,7 @@ namespace CutBridge.VegasConnector
             "split_event", "delete_event", "set_audio", "set_event_speed", "set_event_motion", "add_effect", "remove_effect", "set_effect",
             "set_markers", "add_generated", "snapshot", "preflight", "preview_effect", "new_project", "open_project", "replace_media",
             "set_event_velocity", "set_track_motion", "add_adjustment_track", "set_captions", "add_subtitles", "generate_proxies",
-            "set_transition", "undo_last", "save_project", "render"
+            "set_transition", "undo_last", "save_project", "render", "batch", "ripple"
         };
 
         private static double Linear(double db) { return OutputRules.Linear(db); }
@@ -154,6 +159,8 @@ namespace CutBridge.VegasConnector
                 case "add_subtitles": result = AddSubtitles(p, expires); break;
                 case "generate_proxies": return GenerateProxies(p, expires);
                 case "set_transition": result = SetTransition(p, expires); break;
+                case "ripple": result = Ripple(p, expires); break;
+                case "batch": result = Batch(p, expires); break;
                 case "undo_last": return UndoLast(p);
                 case "save_project": return Receipt(SaveProject(p, expires), null);
                 case "render": return Receipt(Render(p, expires), null);
@@ -223,12 +230,20 @@ namespace CutBridge.VegasConnector
                 if (audio != null)
                 {
                     text.Append('V').Append(audio.Volume.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-                    Envelope envelope = track.Envelopes.FindByType(EnvelopeType.Volume);
-                    if (envelope != null)
-                        foreach (EnvelopePoint point in envelope.Points)
-                            text.Append('E').Append(point.X.Nanos).Append(':').Append(point.Y.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
                     text.Append('|');
                 }
+                // Every envelope of the track, with its curves: ripple moves them all, and a changed curve is a change.
+                try
+                {
+                    foreach (Envelope envelope in track.Envelopes)
+                    {
+                        text.Append('E').Append(envelope.Type);
+                        foreach (EnvelopePoint point in envelope.Points)
+                            text.Append(',').Append(point.X.Nanos).Append(':').Append(point.Y.ToString("R", System.Globalization.CultureInfo.InvariantCulture)).Append(point.Curve);
+                    }
+                    text.Append('|');
+                }
+                catch (Exception) { text.Append("E?"); }
                 foreach (TrackEvent ev in track.Events)
                 {
                     VideoEvent video = ev as VideoEvent;
@@ -241,7 +256,8 @@ namespace CutBridge.VegasConnector
                     }
                     if (video != null)
                         foreach (VideoMotionKeyframe key in video.VideoMotion.Keyframes)
-                            text.Append(OutputRules.MotionKey(key.Position.Nanos, key.TopLeft.X, key.TopLeft.Y, key.BottomRight.X, key.BottomRight.Y, key.Rotation));
+                            text.Append(OutputRules.MotionKey(key.Position.Nanos, key.TopLeft.X, key.TopLeft.Y, key.BottomRight.X, key.BottomRight.Y, key.Rotation,
+                                key.Type.ToString(), key.Smoothness));
                     if (video != null)
                     {
                         text.Append('S').Append(video.ResampleMode);
@@ -311,7 +327,7 @@ namespace CutBridge.VegasConnector
                     OFXDoubleParameter animated = parameter as OFXDoubleParameter;
                     if (animated != null && parameter.IsAnimated)
                         foreach (OFXDoubleKeyframe key in animated.Keyframes)
-                            text.Append('K').Append(key.Time.Nanos).Append(':').Append(OutputRules.FingerprintValue(key.Value));
+                            text.Append('K').Append(key.Time.Nanos).Append(':').Append(OutputRules.FingerprintValue(key.Value)).Append(key.Interpolation);
                 }
             }
             catch (Exception) { text.Append("P?"); } // unreadable parameters: the plug-in and bypass still count
@@ -431,7 +447,7 @@ namespace CutBridge.VegasConnector
         // Track gain and optional volume automation. Values are read back from VEGAS after writing.
         private object SetAudio(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "track_index", "volume_db", "envelope", "replace_envelope");
+            Protocol.Keys(p, "track_index", "volume_db", "envelope", "replace_envelope", "trim_to_project");
             Protocol.Required(p, "track_index");
             int index = Protocol.Integer(p, "track_index", 0, 100000, -1);
             AudioTrack track = index >= 0 && index < project.Tracks.Count ? project.Tracks[index] as AudioTrack : null;
@@ -447,15 +463,17 @@ namespace CutBridge.VegasConnector
             if (p.ContainsKey("envelope"))
             {
                 points = new List<double[]>(); double previous = -1, length = Seconds(project.Length);
+                bool trim = Protocol.Boolean(p, "trim_to_project", false);   // a ducking release may pass the end of the project
                 foreach (object raw in Protocol.Array(p, "envelope", 500))
                 {
                     Dictionary<string, object> point = Protocol.Object(raw, "envelope point");
                     Protocol.Keys(point, "time", "volume_db");
                     double time = Protocol.Number(point, "time", 0, 2592000);
-                    string timeProblem = OutputRules.EnvelopeTimeProblem(time, previous, length);
+                    string timeProblem = OutputRules.EnvelopeTimeProblem(time, previous, trim ? double.MaxValue : length);
                     if (timeProblem != null) throw new ArgumentException(timeProblem);
                     points.Add(new double[] { time, Protocol.Number(point, "volume_db", -60, 12) }); previous = time;
                 }
+                if (trim) points = OutputRules.TrimEnvelope(points, length);
             }
             Envelope existing = track.Envelopes.FindByType(EnvelopeType.Volume);
             if (points != null && existing != null && existing.Points.Count > 0 && !Protocol.Boolean(p, "replace_envelope", false))
@@ -1472,8 +1490,12 @@ namespace CutBridge.VegasConnector
         private sealed class UndoGuard : IDisposable
         {
             private readonly Actions owner; private readonly UndoBlock block; private readonly string before; private bool committed;
+            private readonly bool nested;
             internal UndoGuard(Actions owner, string name)
             {
+                // A step of a batch joins the batch's open block: no second UndoBlock, no revision read, no cancel decision.
+                this.owner = owner; nested = openBlocks > 0;
+                if (nested) { openBlocks++; return; }
                 // Bridge read RevisionBefore just before this job and no action changes the project before its guard,
                 // so it is reused: Revision() walks every event.
                 this.owner = owner; before = owner.session.RevisionBefore ?? owner.Revision(); block = new UndoBlock(owner.project, name); openBlocks++;
@@ -1481,11 +1503,294 @@ namespace CutBridge.VegasConnector
             internal void Commit() { committed = true; }
             public void Dispose()
             {
+                if (nested) { openBlocks--; return; }
                 string after = null;
                 if (!committed) try { after = owner.Revision(); } catch (Exception) { }
                 if (OutputRules.ShouldCancelUndoBlock(committed, before, after)) try { block.Cancel = true; } catch (Exception) { }
                 openBlocks--; block.Dispose();
             }
+        }
+
+        // vegas_batch: the steps run in order inside ONE VEGAS undo block, the batch's own. A failing step: the timeline is read while
+        // the block is still open. Unchanged: the block is cancelled (nothing to undo). Changed: the block is closed with its entry on
+        // top and Project.Undo() is the LAST VEGAS call of the job, as UndoLast does; nothing is read after it (a read after
+        // Project.Undo() hung VEGAS), so the reply takes no revision_after and Bridge skips its own read (SkipRevisionRead).
+        private object Batch(Dictionary<string, object> p, DateTime expires)
+        {
+            Protocol.Keys(p, "steps");
+            object[] raw = Protocol.Array(p, "steps", 64);
+            List<string> actions = new List<string>();
+            List<Dictionary<string, object>> parameters = new List<Dictionary<string, object>>();
+            for (int i = 0; i < raw.Length; i++)
+            {
+                Dictionary<string, object> step = Protocol.Object(raw[i], "steps[" + i + "]");
+                Protocol.Keys(step, "action", "params");
+                string action = Protocol.String(step, "action");
+                if (!BatchRules.Allowed(action)) throw new ArgumentException("steps[" + i + "]: " + action + " cannot run in a batch. Nothing was changed.");
+                Dictionary<string, object> fields = Protocol.Object(Protocol.Required(step, "params"), "steps[" + i + "].params");
+                if (fields.ContainsKey("event_index") || fields.ContainsKey("project_token") || fields.ContainsKey("expected_revision"))
+                    throw new ArgumentException("steps[" + i + "]: event_index, project_token and expected_revision are not step fields; target events by event_id. Nothing was changed.");
+                actions.Add(action); parameters.Add(fields);
+            }
+            Protocol.EnsureFresh(expires);
+            string before = session.RevisionBefore;
+            List<List<long>> made = new List<List<long>>();
+            List<object> receipts = new List<object>();
+            int current = 0;
+            UndoBlock block = new UndoBlock(project, "CutBridge batch");
+            openBlocks++;
+            try
+            {
+                for (current = 0; current < actions.Count; current++)
+                {
+                    ResolveReferences(current, parameters[current], made);
+                    List<long> events = new List<long>();
+                    made.Add(events); produced = events;
+                    object result;
+                    try { result = RunStep(actions[current], parameters[current], expires); }
+                    finally { produced = null; }
+                    receipts.Add(StepReceipt(current, actions[current], result, events));
+                }
+            }
+            catch (Exception error)
+            {
+                string timeline = null, undoError = null, rollback = "unknown", failedAction = actions[current];
+                try { timeline = Revision(); } catch (Exception) { }
+                string decision = BatchRules.Rollback(before, timeline, receipts.Count);
+                bool closed = false, cancelled = false;
+                openBlocks--;   // first: nothing below may leave later jobs believing a block is open
+                if (decision == "cancel")
+                {
+                    rollback = "not_needed";
+                    try { block.Cancel = true; cancelled = true; } catch (Exception) { }
+                }
+                try { block.Dispose(); closed = true; } catch (Exception closing) { undoError = closing.Message; }
+                if (decision == "undo")
+                {
+                    // Only a block that closed put the batch's entry on top of the undo history: else Undo would take another one.
+                    rollback = "failed";
+                    if (closed) try { project.Undo(); rollback = "requested"; } catch (Exception undoFailure) { undoError = undoFailure.Message; }
+                    try { vegas.UpdateUI(); } catch (Exception) { }
+                }
+                // A cancelled block leaves the previous job's entry on top, as after a failed single edit. In every other case
+                // undo_last is refused until the next mutation.
+                if (!cancelled) { session.LastJobId = null; session.LastAction = null; }
+                Dictionary<string, object> details = new Dictionary<string, object>
+                {
+                    { "failed_step", current }, { "failed_action", failedAction }, { "applied_steps", receipts.Count },
+                    { "rollback", rollback }, { "expected_revision", before }, { "revision_before", before }
+                };
+                if (rollback == "not_needed") details["revision_after"] = timeline;
+                if (undoError != null) details["undo_error"] = undoError;
+                ActionFailureException failure = new ActionFailureException(
+                    BatchRules.FailureMessage(current, failedAction, error.Message, rollback, undoError, receipts.Count), details, error);
+                failure.SkipRevisionRead = rollback != "not_needed";   // unknown: an equal revision would read as proof that nothing changed
+                throw failure;
+            }
+            // Success never cancels, even with an unchanged fingerprint: it does not cover every property, and undo_last of this job
+            // would then take the entry of an earlier edit.
+            openBlocks--; block.Dispose();
+            vegas.UpdateUI();
+            return new Dictionary<string, object> { { "steps", receipts }, { "step_count", receipts.Count } };
+        }
+
+        // "$step.n" in event_id (and in replace_media items): event n of an earlier step's result, resolved when this step runs.
+        private static void ResolveReferences(int step, Dictionary<string, object> parameters, List<List<long>> made)
+        {
+            ResolveReference(parameters, step, made);
+            System.Collections.IEnumerable items = parameters.ContainsKey("items") ? parameters["items"] as System.Collections.IEnumerable : null;
+            if (items != null)
+                foreach (object item in items)
+                {
+                    Dictionary<string, object> holder = item as Dictionary<string, object>;
+                    if (holder != null) ResolveReference(holder, step, made);
+                }
+        }
+
+        private static void ResolveReference(Dictionary<string, object> holder, int step, List<List<long>> made)
+        {
+            string text = holder.ContainsKey("event_id") ? holder["event_id"] as string : null;
+            if (text == null || !text.StartsWith("$", StringComparison.Ordinal)) return;
+            long id;
+            string refusal = BatchRules.Resolve(text, step, made, out id);
+            if (refusal != null) throw new ArgumentException("steps[" + step + "]: " + refusal);
+            holder["event_id"] = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private object RunStep(string action, Dictionary<string, object> p, DateTime expires)
+        {
+            switch (action)
+            {
+                case "add_clips": return AddClips(p, expires);
+                case "edit_event": return EditEvent(p, expires);
+                case "split_event": return SplitEvent(p, expires);
+                case "delete_event": return DeleteEvent(p, expires);
+                case "ripple": return Ripple(p, expires);
+                case "set_audio": return SetAudio(p, expires);
+                case "set_event_speed": return SetEventSpeed(p, expires);
+                case "set_event_motion": return SetEventMotion(p, expires);
+                case "set_event_velocity": return SetEventVelocity(p, expires);
+                case "set_track_motion": return SetTrackMotion(p, expires);
+                case "add_effect": return AddEffect(p, expires);
+                case "set_effect": return SetEffect(p, expires);
+                case "remove_effect": return RemoveEffect(p, expires);
+                case "set_transition": return SetTransition(p, expires);
+                case "set_markers": return SetMarkers(p, expires);
+                case "set_captions": return SetCaptions(p, expires);
+                case "add_generated": return AddGenerated(p, expires);
+                case "add_subtitles": return AddSubtitles(p, expires);
+                case "add_adjustment_track": return AddAdjustmentTrack(p, expires);
+                case "replace_media": return ReplaceMedia(p, expires);
+                default: throw new ArgumentException("Unsupported batch step: " + action);
+            }
+        }
+
+        // The step's scalar receipt fields and the IDs of the events it made (the references later steps use).
+        private static Dictionary<string, object> StepReceipt(int index, string action, object result, List<long> events)
+        {
+            Dictionary<string, object> receipt = new Dictionary<string, object> { { "index", index }, { "action", action } };
+            List<object> ids = new List<object>();
+            foreach (long id in events) ids.Add(id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            receipt["event_ids"] = ids;
+            Dictionary<string, object> full = result as Dictionary<string, object>;
+            if (full == null) return receipt;
+            foreach (KeyValuePair<string, object> item in full)
+                if (item.Key == "warnings" || item.Value == null || item.Value is string || item.Value is bool || item.Value is int || item.Value is long || item.Value is double)
+                    receipt[item.Key] = item.Value;
+            return receipt;
+        }
+
+        // vegas_ripple: events that start at or after start move by delta on the chosen tracks (all tracks when track_indices is
+        // omitted; then markers, regions and caption markers move too). close_gap closes the empty span around start, exactly.
+        // The plan is pure (OutputRules.RipplePlanner); a refused plan changes nothing. One undo entry (or the batch's).
+        private object Ripple(Dictionary<string, object> p, DateTime expires)
+        {
+            Protocol.Keys(p, "start", "delta", "close_gap", "track_indices");
+            bool closeGap = Protocol.Boolean(p, "close_gap", false);
+            if (closeGap && p.ContainsKey("delta")) throw new ArgumentException("Pass delta or close_gap, not both.");
+            long start = (long)Math.Round(Protocol.Number(p, "start", 0, 2592000) * RipplePlanner.PerSecond);
+            long delta = closeGap ? 0 : (long)Math.Round(Protocol.Number(p, "delta", -2592000, 2592000) * RipplePlanner.PerSecond);
+            if (!closeGap && delta == 0) throw new ArgumentException("delta must not be zero; or pass close_gap: true.");
+            bool allTracks = !p.ContainsKey("track_indices");
+            HashSet<int> chosen = allTracks ? null : Protocol.Indices(p, "track_indices", 256);
+            List<RippleEvent> events = new List<RippleEvent>();
+            List<RippleTrack> tracks = new List<RippleTrack>();
+            Dictionary<long, TrackEvent> byId = new Dictionary<long, TrackEvent>();
+            foreach (Track track in project.Tracks)
+            {
+                bool inScope = allTracks || chosen.Contains(track.Index);
+                foreach (TrackEvent ev in track.Events)
+                {
+                    long group = 0;
+                    if (ev.IsGrouped && ev.Group != null)
+                        foreach (TrackEvent other in ev.Group) if (group == 0 || other.EventID < group) group = other.EventID;
+                    long begin = ev.Start.Nanos;
+                    events.Add(new RippleEvent { Id = ev.EventID, Start = begin, End = begin + ev.Length.Nanos, Group = group, Track = track.Index,
+                        Locked = ev.Locked, InScope = inScope, Name = ev.Name });
+                    byId[ev.EventID] = ev;
+                }
+                if (inScope) tracks.Add(ReadRippleTrack(track));
+            }
+            List<long> markers = new List<long>(), commands = new List<long>();
+            List<long[]> regions = new List<long[]>();
+            if (allTracks)
+            {
+                foreach (Marker marker in project.Markers) markers.Add(marker.Position.Nanos);
+                foreach (Region region in project.Regions) regions.Add(new long[] { region.Position.Nanos, region.Length.Nanos });
+                foreach (CommandMarker command in project.CommandMarkers) commands.Add(command.Position.Nanos);
+            }
+            double frame = RipplePlanner.PerSecond / Convert.ToDouble(project.Video.FrameRate);
+            RipplePlan plan = RipplePlanner.Plan(start, delta, closeGap, allTracks, frame, events, tracks, markers, regions, commands);
+            if (plan.Refusal != null) throw new ArgumentException(plan.Refusal + " Nothing was changed.");
+            List<string> warnings = new List<string>();
+            if (plan.Warning != null) warnings.Add(plan.Warning);
+            Protocol.EnsureFresh(expires);
+            // Moving forward, the last event goes first; moving back, the first: no event ever lands on one not yet moved.
+            if (plan.Shift > 0) plan.Moves.Sort(delegate(RippleMove a, RippleMove b) { return b.From.CompareTo(a.From); });
+            else plan.Moves.Sort(delegate(RippleMove a, RippleMove b) { return a.From.CompareTo(b.From); });
+            int markerCount = 0, regionCount = 0, envelopeCount = 0;
+            using (UndoGuard undo = new UndoGuard(this, "CutBridge ripple"))
+            {
+                foreach (RippleMove move in plan.Moves)
+                {
+                    TrackEvent ev = byId[move.Id];
+                    // Grouped events may already have moved with their partner: set only what differs from the plan.
+                    if (ev.Start.Nanos != move.To) Step("moving event " + move.Id, delegate { ev.Start = Timecode.FromNanos(move.To); });
+                }
+                if (allTracks)
+                {
+                    // Copies: VEGAS may reorder its lists while positions change.
+                    foreach (Marker marker in new List<Marker>(project.Markers))
+                    {
+                        long time = marker.Position.Nanos, moved = RipplePlanner.Shifted(time, plan.Point, plan.Shift);
+                        if (moved != time) { Step("moving a marker", delegate { marker.Position = Timecode.FromNanos(moved); }); markerCount++; }
+                    }
+                    foreach (CommandMarker command in new List<CommandMarker>(project.CommandMarkers))
+                    {
+                        long time = command.Position.Nanos, moved = RipplePlanner.Shifted(time, plan.Point, plan.Shift);
+                        if (moved != time) { Step("moving a caption marker", delegate { command.Position = Timecode.FromNanos(moved); }); markerCount++; }
+                    }
+                    foreach (Region region in new List<Region>(project.Regions))
+                    {
+                        long begin = region.Position.Nanos, end = begin + region.Length.Nanos;
+                        long newBegin = RipplePlanner.Shifted(begin, plan.Point, plan.Shift), newEnd = RipplePlanner.ShiftedEnd(end, plan.Point, plan.Shift);
+                        if (newBegin != begin || newEnd != end)
+                        {
+                            Step("moving a region", delegate { region.Position = Timecode.FromNanos(newBegin); region.Length = Timecode.FromNanos(newEnd - newBegin); });
+                            regionCount++;
+                        }
+                    }
+                }
+                foreach (Track track in project.Tracks)
+                {
+                    if (!(allTracks || chosen.Contains(track.Index))) continue;
+                    foreach (Envelope envelope in new List<Envelope>(track.Envelopes))
+                    {
+                        List<long> times = new List<long>(); List<double> values = new List<double>(); List<CurveType> curves = new List<CurveType>();
+                        foreach (EnvelopePoint point in envelope.Points) { times.Add(point.X.Nanos); values.Add(point.Y); curves.Add(point.Curve); }
+                        bool any = false;
+                        foreach (long time in times) if (RipplePlanner.Shifted(time, plan.Point, plan.Shift) != time) any = true;
+                        if (!any) continue;
+                        // Same rewrite as SetAudio: the 0 s point survives Clear and is overwritten, the others are added again.
+                        Step("clearing envelope points", delegate { envelope.Points.Clear(); });
+                        for (int i = 0; i < times.Count; i++)
+                        {
+                            Timecode at = Timecode.FromNanos(RipplePlanner.Shifted(times[i], plan.Point, plan.Shift));
+                            EnvelopePoint existing = envelope.Points.GetPointAtX(at);
+                            int index = i;
+                            if (existing != null) Step("restoring envelope point " + i, delegate { existing.Y = values[index]; existing.Curve = curves[index]; });
+                            else Step("writing envelope point " + i, delegate { envelope.Points.Add(new EnvelopePoint(at, values[index], curves[index])); });
+                        }
+                        envelopeCount += times.Count;
+                    }
+                }
+                undo.Commit();
+            }
+            vegas.UpdateUI();
+            Dictionary<string, object> receipt = new Dictionary<string, object>
+            {
+                { "moved", plan.Moves.Count }, { "point_seconds", plan.Point / RipplePlanner.PerSecond }, { "shift_seconds", plan.Shift / RipplePlanner.PerSecond },
+                { "markers_moved", markerCount }, { "regions_moved", regionCount }, { "envelope_points_moved", envelopeCount }, { "all_tracks", allTracks }
+            };
+            if (closeGap)
+                receipt["closed_gap"] = new Dictionary<string, object> { { "start", plan.GapStart / RipplePlanner.PerSecond }, { "end", plan.GapEnd / RipplePlanner.PerSecond } };
+            if (warnings.Count > 0) receipt["warnings"] = warnings;
+            return receipt;
+        }
+
+        private RippleTrack ReadRippleTrack(Track track)
+        {
+            RippleTrack item = new RippleTrack { Index = track.Index };
+            foreach (Envelope envelope in track.Envelopes)
+                foreach (EnvelopePoint point in envelope.Points) item.EnvelopePoints.Add(point.X.Nanos);
+            VideoTrack video = track as VideoTrack;
+            if (video != null)
+                InUndoBlock(delegate
+                {
+                    foreach (TrackMotionKeyframe key in video.TrackMotion.MotionKeyframes) item.MotionKeys.Add(key.Position.Nanos);
+                    return true;
+                });
+            return item;
         }
 
         private object UndoLast(Dictionary<string, object> p)
@@ -1717,12 +2022,14 @@ namespace CutBridge.VegasConnector
                         if (plan.Video != null)
                         {
                             video = AddEvent(insertedVideo ?? GetTrack(true, plan.VideoTrack), plan, plan.Video);
+                            Produce(video);
                             added.Add(new { track_index = video.Track.Index, event_index = video.Index, event_id = Id(video), type = "video",
                                 alpha = ((VideoStream)plan.Video).AlphaChannel.ToString() });
                         }
                         if (plan.Audio != null)
                         {
                             audio = AddEvent(GetTrack(false, plan.AudioTrack), plan, plan.Audio);
+                            Produce(audio);
                             added.Add(new { track_index = audio.Track.Index, event_index = audio.Index, event_id = Id(audio), type = "audio" });
                         }
                         if (video != null && audio != null)
@@ -2481,6 +2788,7 @@ namespace CutBridge.VegasConnector
             VideoEvent ev = new VideoEvent(project, Time(start), Time(duration), name);
             added.Add(ev);
             Step("adding the event", delegate { track.Events.Add(ev); });
+            Produce(ev);   // its EventID is read once it is on the track
             Step("adding the take", delegate { ev.Takes.Add(Take.CreateInstance(project, media.GetVideoStreamByIndex(0))); });
             ApplyParameters(media.Generator, toApply);
             return media;
@@ -3617,7 +3925,7 @@ namespace CutBridge.VegasConnector
                 throw new ArgumentException("Split position " + N(position) + " s must be strictly inside the selected event (" + N(Seconds(ev.Start)) + " to " + N(Seconds(ev.Start) + Seconds(ev.Length)) + " s).");
             Protocol.EnsureFresh(expires);
             TrackEvent right;
-            using (UndoGuard undo = new UndoGuard(this, "CutBridge split event")) { right = ev.Split(Time(offset)); undo.Commit(); }
+            using (UndoGuard undo = new UndoGuard(this, "CutBridge split event")) { right = ev.Split(Time(offset)); Produce(right); undo.Commit(); }
             vegas.UpdateUI();
             Dictionary<string, object> receipt = EventReceipt(ev);
             receipt["right_event_index"] = right.Index; receipt["right_event_id"] = Id(right);

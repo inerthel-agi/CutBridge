@@ -126,7 +126,7 @@ def check(path, cache, output, factor, home=None):
     size = block_size(video["width"], video["height"], factor)
     per_frame = max(300_000.0, video["width"] * video["height"] * PNG_BYTES_PER_PIXEL)
     needed = 2 * size * per_frame * (1 + factor) * 1.2 + (meta.get("bytes") or 0) * factor * 1.5   # 2 * size: the longest block plan_blocks makes
-    free = shutil.disk_usage(output.parent).free
+    free = shutil.disk_usage(output.parent if output.parent.is_dir() else output.parent.parent).free
     if free < needed:
         raise ToolError(f"Not enough free space next to the output: about {needed / 1e9:.0f} GB needed, {free / 1e9:.0f} GB free")
     return {"meta": meta, "video": video, "rate": rate, "frames": frames, "program": program, "model": model, "block": size}

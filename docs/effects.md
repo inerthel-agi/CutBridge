@@ -6,9 +6,11 @@ can be written as GLSL shaders and run on the graphics card by FFmpeg's
 `libplacebo` and a Vulkan device.
 
 Built so far: the effect format, `cutbridge_fx_preview`, which renders a strip of
-frames to look at, `cutbridge_fx_bake`, which writes a clip, and six effects
-(below). Nothing here runs in VEGAS, and a baked clip has not been opened in
-VEGAS yet.
+frames to look at, `cutbridge_fx_bake`, which writes a clip, nine effects (below)
+and the `lut` step, which applies a 3D LUT (`.cube`) at its place in the chain.
+Nothing here runs in VEGAS. Baked clips were placed in VEGAS on 2026-11-10
+(`docs/verification.md`), and with a LUT, a grade and grain on 2026-12-22: VEGAS
+draws them as it draws their source.
 
 ## Built-in effects
 
@@ -16,10 +18,14 @@ VEGAS yet.
 |---|---|---|---|
 | `identity` | Nothing: the picture is unchanged. Proves colour and frame positions. | - | - |
 | `chroma_zoom` | Red, green and blue are scaled apart around a centre and smeared into a rainbow streak that fades after the anchor frame. | `light`, `medium`, `strong` | S_WarpChroma, Uni.RGB Separation |
-| `transform_blur` | Zoom, rotation, shift and shake with the motion blur of that movement; edges are mirrored. | `punch`, `shake`, `whip_out`, `whip_in`, `whip_out_v`, `whip_in_v` | S_BlurMoCurves, S_Shake |
+| `transform_blur` | Zoom, rotation, shift and shake with the motion blur of that movement; edges are mirrored. | `punch`, `shake`, `shake_light`, `shake_strong` (camera shake: a damped wobble on the anchor), `whip_out`, `whip_in`, `whip_out_v`, `whip_in_v` (whip pan) | S_BlurMoCurves, S_Shake |
 | `impact_bloom` | On the anchor frame the bright parts glow in an accent colour and a soft flash opens around a centre, fading within a few frames. | `light`, `medium`, `strong` | impact flash, a one-frame glow |
 | `exposure_bump` | Raises exposure across the picture for one or two frames from the anchor. | `light`, `medium`, `strong` | exposure flash |
 | `vignette_soft` | Keeps the centre unchanged and shades the corners with a smooth falloff. | `light`, `medium`, `strong` | soft vignette |
+| `film_halation` | Warm glow bled from the highlights, constant over the range. | `0`, `light`, `medium`, `strong` | film halation |
+| `film_grain` | Organic grain weighted by luma; a new pattern on each frame, from an integer hash of cell and frame. | `0`, `light`, `strong` | film grain |
+| `color_grade` | Three-way grade (lift, gamma, gain, a colour per zone), S-curve contrast, vibrance, temperature and tint that keep the luma. | `0`, `light`, `medium`, `strong` (teal and orange), `warm`, `cool`, `faded` | colour grade |
+| `lut` | Not a folder: a 3D LUT (`.cube`) as one chain item, `{"effect": "lut", "params": {"path": ...}}`. See the LUT step. | - | 3D LUT, look file |
 
 Call `cutbridge_fx_preview` without arguments for every parameter with its
 bounds; each `shader.hook` starts with what its parameters mean.
@@ -46,13 +52,33 @@ bounds; each `shader.hook` starts with what its parameters mean.
 - A curve keeps its first value before its first point and its last after its
   last. A move that must start from the untouched picture starts with a point at
   the neutral value (0, or 1 for `zoom`).
+- Look levels: `film_halation` `light` 0.15, `medium` 0.3 (default), `strong`
+  0.6 of linear glow added with its tint; `0` is 0. `film_grain` `light` 0.02,
+  default 0.035, `strong` 0.06 (standard deviation as a share of full scale);
+  `0` is 0. `color_grade` defaults are the untouched picture (`0`), `light`,
+  `medium` and `strong` are one teal-and-orange look at three strengths, and
+  `warm`, `cool`, `faded` are three more looks.
+- `transform_blur` `shake_light` and `shake_strong` are the camera shake: a
+  wobble of 0.4 % and 1.2 % of the picture, held on the anchor frame and damped
+  over nine frames (`shake_speed` 0.8). The whip pans are the `whip_*` levels.
 - Chain effects in one request to combine them, for example `transform_blur`
   `punch`, then `chroma_zoom`, then `impact_bloom` on the same anchor frame.
+
+`film_halation`, `film_grain` and `color_grade` at version 1, and the two shake
+levels of `transform_blur`, were accepted by the user on 2026-12-22 from bakes
+in motion of their own game footage, beside the original: three passages (strong
+lights, dark and coloured, very bright), the levels above and one chain of the
+three looks at `light`. Not judged: a LUT, HDR, or the looks inside VEGAS. Their
+constants are below under Measured; level `0` is the untouched picture of each.
+
+A name the user's folder gives to a folder called `lut` is ignored: the built-in
+LUT step always wins.
 
 Whether an effect matches the look it stands in for is a person's judgement,
 not a test's. `chroma_zoom`, `transform_blur` and `impact_bloom` at version 1
 were accepted on 2026-11-10 from still strips of game footage set beside their
-references. They have not been judged in motion or inside VEGAS.
+references. Apart from the shake levels, they have not been judged in motion or
+inside VEGAS.
 
 ## An effect is a folder
 
@@ -152,6 +178,13 @@ whose files are wrong is listed with its error.
   untouched picture, a reference shows the look to match. Its frames are
   counted at its own nominal rate and placed at the same elapsed time as the
   source's, so a 30 fps reference beside a 60 fps recording stays in time.
+- `variants` (2 to 4 objects `{level?, params?}`, strips only) renders one row
+  per setting of the chain's last item: a variant's `level` or `params` replace
+  that item's, the other keys stay, and the rest of the chain is shared. Each row
+  is a preview of its own, with its `checks`, `observations`, `exposure` and
+  `warnings`; the reply's `variants` lists them in row order with their
+  `setting`. The stacked image writes each setting in the row's corner. A clip
+  with `variants` is refused.
 - `roi` lists up to 4 regions (fractions of the frame, at least 0.01 wide and
   high) whose readability is measured: a crosshair, a kill feed, a subject.
 
@@ -215,6 +248,27 @@ whose files are wrong is listed with its error.
    private, and has a test of what it must do and must not do (see
    `tests/test_fx.py`: every level renders, an effect that is over leaves the
    frame alone, no black enters at the edges).
+
+## LUT step
+
+`{"effect": "lut", "params": {"path": "C:\\looks\\look.cube"}}` applies a 3D LUT
+at its place in the chain: the shader items before it, then the LUT, then the
+items after it (each run of shader items keeps its own pass count).
+
+- The file must be an absolute `.cube`, not a link, at most 4 MiB, with
+  `LUT_3D_SIZE` from 2 to 65, the default DOMAIN only, and exactly size^3 lines
+  of three finite numbers. Anything else is refused before FFmpeg runs, with the
+  reason. Values outside 0 to 1 are kept; the output clips them.
+- The bytes are read once: the same bytes are checked, hashed and written to the
+  copy FFmpeg reads, so a file edited meanwhile cannot slip past the check.
+- The LUT takes no `level` and no `anchor_frame`, and no parameter but `path`.
+- The file's SHA-256 is part of the key of a preview and of a bake. A chain
+  without a LUT keeps every key and clip name it had.
+- The receipt and a preview's `chain` record `path`, `sha256` and `bytes`.
+- Colour: the picture is read as 16-bit RGB in the matrix and range the source
+  is read with (`evidence._reads_as`), then written back the same way. The
+  scalers use `accurate_rnd+full_chroma_int`: without them, 8-bit RGB turned
+  super-white (above 235 in limited range) to black at the edge (measured).
 
 ## Bake
 
@@ -295,3 +349,29 @@ FFmpeg; how a processed clip compares inside VEGAS is not measured. A source
 tagged PQ or HLG is measured the same way, which says nothing of HDR fidelity:
 no HDR picture has been checked by eye or in VEGAS. No other finishing format
 (10-bit, alpha) is offered until a delivery needs one.
+
+Measured 2026-12-22 (FFmpeg 8.1 full build; a 600x270 test picture of 1-pixel
+highlights on dark, a skin-tone patch and a grey ramp, BT.709 limited range,
+30 fps; the new looks rendered by the shader path, not a bake):
+
+- LUT round trip, identity 9-point table against no LUT, with the scalers'
+  `accurate_rnd+full_chroma_int`: exact in every format tried, so the identity
+  LUT adds 0.00 dB. Without the flags 8-bit RGB turned super-white to black at
+  the right edge. Round trip against the source, average PSNR: `gbrp` 41.45 dB
+  (y 39.7, u 69.7, v 62.1), `gbrp16le` 41.71 (y 40.0, u 60.4, v 58.1),
+  `gbrpf32le` 41.77 (y 40.0, u 60.3, v 59.7). `gbrp16le` is kept: the LUT error
+  ties, and it costs half of float.
+- `film_grain` standard deviation of the picture minus the source, skin patch:
+  `light` 4.1, default 7.1, `strong` 12.2 levels. Mean change in the skin patch
+  -0.2 levels; over the whole frame +0.2 to +0.3 (near-black is clipped at 0).
+  Correlation between neighbours at 1 to 3 pixels |r| at most 0.006, between
+  consecutive frames at most 0.004: no pattern in the sampled range. `size` 2
+  makes neighbours correlate at 0.5, as intended.
+- `film_halation` glow above the source at 1 to 12 pixels from a highlight
+  (average of 28 highlights): `light` 3.5 to 2.7 levels, default 4.5 to 3.3,
+  `strong` 5.7 to 4.1; `0` is 0.0. The glow is faint on one-pixel dots and is
+  not measured on large highlights.
+- `transform_blur` `shake_light` and `shake_strong`: not measured yet.
+- `color_grade` `strong` and the other looks: not measured. The first version
+  crushed the teal shadows through the S-curve and turned the whole picture
+  black where a negative lift reached pow() (fixed by clamping).

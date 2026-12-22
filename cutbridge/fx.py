@@ -19,9 +19,15 @@ from fractions import Fraction
 from pathlib import Path
 
 from .profiles import leads, seek, sound_filter, sound_offset
-from .schemas import ToolError
+from .schemas import ToolError, absolute_path
 
 FORMAT = 1
+LUT = "lut"                 # the built-in pseudo effect: a 3D LUT (.cube) as one item of the chain; a folder of that name is ignored
+LUT_MAX_BYTES = 4 * 1024 * 1024
+LUT_SIZES = (2, 65)         # LUT_3D_SIZE, inclusive
+VARIANT_KEYS = {"level", "params"}
+MAX_VARIANTS = 4
+LUT_GRAPH = 3                # part of a chain's key when it has a LUT: raise it when the LUT graph changes its pixels (3: 16-bit RGB, flags)
 NAME = re.compile(r"[a-z0-9_]{1,40}")
 PARAM_NAME = re.compile(r"[a-z][a-z0-9_]{0,30}")
 COLOR = re.compile(r"#[0-9a-fA-F]{6}")
@@ -172,10 +178,76 @@ def _read(folder, name):
             "params": params, "levels": levels, "passes": _passes(text, name), "builtin": folder.parent == BUILTIN}
 
 
+LUT_SPEC = {"name": LUT, "version": 1, "engine": "lut", "description": "A 3D LUT (.cube) applied to the picture at this point of the chain; "
+            "its output is what the next item sees. Its only parameter is path; no level and no anchor_frame.",
+            "replaces": ["3D LUT", "look file"], "window": {}, "params": {"path": {"type": "file", "description": "Absolute .cube file."}},
+            "levels": {}, "passes": [], "builtin": True}
+
+
+def _finite(text):
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def read_lut(value, label="lut path"):
+    """The .cube file at value, read once and checked before FFmpeg sees it: {path, sha256, bytes, size, data}, where data are the
+    bytes that were checked and hashed (the copy FFmpeg reads is written from them). A 3D LUT only: TITLE, LUT_3D_SIZE from 2 to 65,
+    the default DOMAIN, then exactly size^3 lines of three finite numbers. Values outside 0 to 1 are kept: the output clips them."""
+    path = absolute_path(value, file=True, label=label)
+    if path.suffix.lower() != ".cube":
+        raise ToolError(f"{label} must be a .cube file")
+    if path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path):
+        raise ToolError(f"{label} is a link; give the file itself")
+    with path.open("rb") as handle:
+        data = handle.read(LUT_MAX_BYTES + 1)
+    if len(data) > LUT_MAX_BYTES:
+        raise ToolError(f"{label} is larger than 4 MiB")
+    try:
+        lines = data.decode("utf-8-sig").splitlines()
+    except UnicodeDecodeError as error:
+        raise ToolError(f"{label} must be UTF-8 text") from error
+    size, lines_read = None, 0
+    for number, raw in enumerate(lines, 1):
+        words = raw.split("#", 1)[0].split()
+        if not words:
+            continue
+        key = words[0].upper()
+        if key == "TITLE":
+            continue
+        if key == "LUT_3D_SIZE":
+            if size is not None or len(words) != 2 or not (words[1].isascii() and words[1].isdigit()) or not LUT_SIZES[0] <= int(words[1]) <= LUT_SIZES[1]:
+                raise ToolError(f"{label} has no LUT_3D_SIZE, or it is not a whole number from {LUT_SIZES[0]} to {LUT_SIZES[1]}")
+            size = int(words[1])
+        elif key == "LUT_1D_SIZE":
+            raise ToolError(f"{label} is a 1D LUT (LUT_1D_SIZE); only 3D LUTs are supported")
+        elif key in ("DOMAIN_MIN", "DOMAIN_MAX"):
+            bounds, expected = [_finite(word) for word in words[1:]], [0.0] * 3 if key == "DOMAIN_MIN" else [1.0] * 3
+            if bounds != expected:
+                raise ToolError(f"{label} {key} must be {' '.join(str(int(value)) for value in expected)}: other domains are not supported")
+        elif key[0].isalpha() and len(words) != 3:   # a three-word line is data (nan refused as data below)
+            raise ToolError(f"{label} keyword {words[0]} is not supported")
+        else:
+            if size is None:
+                raise ToolError(f"{label} has data before LUT_3D_SIZE")
+            if len(words) != 3 or any(_finite(word) is None for word in words):
+                raise ToolError(f"{label} line {number} is not three finite numbers")
+            lines_read += 1
+    if size is None:
+        raise ToolError(f"{label} has no LUT_3D_SIZE")
+    if lines_read != size ** 3:
+        raise ToolError(f"{label} has {lines_read} data lines, expected {size ** 3} for LUT_3D_SIZE {size}")
+    return {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "size": size, "data": data}
+
+
 def load(name, home=None):
     """The effect of that name, the user's own before a built-in one; ToolError when it is unknown or its files are wrong."""
     if not isinstance(name, str) or NAME.fullmatch(name) is None:
         raise ToolError("An effect name is 1 to 40 characters: a-z, 0-9 and _")
+    if name == LUT:
+        return dict(LUT_SPEC)
     for folder in effect_dirs(home):
         if (folder / name / "effect.json").is_file():
             return _read(folder / name, name)
@@ -184,7 +256,7 @@ def load(name, home=None):
 
 def catalog(home=None):
     """Every effect found; a folder whose files are wrong is listed with its error instead of hiding the others."""
-    found = {}
+    found = {LUT: {key: LUT_SPEC[key] for key in ("name", "version", "description", "replaces", "window", "params", "levels", "builtin")}}
     for folder in effect_dirs(home):
         try:
             entries = sorted(entry for entry in folder.iterdir() if (entry / "effect.json").is_file())
@@ -254,9 +326,22 @@ def _prelude(effect, values, anchor, fps, index, total):
     return lines
 
 
+def _lut_item(entry):
+    """A chain item {effect: lut, params: {path}} checked: the LUT read once, and no level, anchor or other parameter."""
+    if "level" in entry or entry.get("anchor_frame", 0) != 0:
+        raise ToolError("lut takes no level and no anchor_frame; its only parameter is path")
+    params = entry.get("params")
+    if not isinstance(params, dict) or set(params) != {"path"}:
+        raise ToolError('lut takes params {"path": "absolute .cube file"} and nothing else')
+    return {"effect": LUT_SPEC, "lut": read_lut(params["path"]), "values": {}, "anchor_frame": 0}
+
+
 def resolve_chain(chain, home=None):
     items = []
     for entry in chain:
+        if entry["effect"] == LUT:
+            items.append(_lut_item(entry))
+            continue
         effect = load(entry["effect"], home)
         items.append({"effect": effect, "values": resolve(effect, entry.get("level"), entry.get("params")), "anchor_frame": entry.get("anchor_frame", 0)})
     return items
@@ -270,6 +355,63 @@ def compose(items, fps):
         lines += block["headers"] + _prelude(item["effect"], item["values"], item["anchor_frame"], fps, index, len(blocks))
         lines += [f"#line {block['line']}"] + block["body"]
     return "\n".join(lines) + "\n"
+
+
+def stages(items, fps):
+    """The chain cut at each LUT: ("shader", hook text) for a run of shader items, which keeps its own pass count so CB_FRAME is
+    counted within it, and ("lut", read_lut result) for a LUT item, in order."""
+    out, run = [], []
+    for item in items:
+        if "lut" in item:
+            if run:
+                out.append(("shader", compose(run, fps)))
+                run = []
+            out.append(("lut", item["lut"]))
+        else:
+            run.append(item)
+    if run or not out:
+        out.append(("shader", compose(run, fps)))
+    return out
+
+
+def signature(cut):
+    """The text that names a chain in keys: the hook text alone when there is no LUT (every earlier key stays the same), else the
+    stages as JSON with each LUT's content SHA-256 and size."""
+    if len(cut) == 1 and cut[0][0] == "shader":
+        return cut[0][1]
+    return json.dumps([["graph", LUT_GRAPH]] + [["shader", value] if kind == "shader" else ["lut", value["sha256"], value["bytes"]] for kind, value in cut])
+
+
+def chain_graph(cut, names, matrix, full, tagged=True):
+    """The FFmpeg filters of the chain: one libplacebo per shader stage, and each LUT between a read as 16-bit RGB and a write back,
+    in the matrix and range the source is read with (evidence._reads_as). Measured: with accurate_rnd+full_chroma_int the identity
+    LUT is exact in gbrp, gbrp16le and gbrpf32le; without the flags 8-bit RGB wraps super-white to black at the edge."""
+    pieces = []
+    for (kind, _), name in zip(cut, names):
+        if kind == "shader":
+            pieces.append(f"libplacebo=custom_shader_path={name}")
+        else:
+            rng, flags = "pc" if full else "tv", "flags=accurate_rnd+full_chroma_int"
+            # An untagged source gets no tags: the scale that writes back sets the matrix, so it is reset to unknown (measured: the
+            # encoder would tag the clip bt470bg, and the bake refuses a clip whose tags differ from its source's).
+            reset = "" if tagged else ",setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown"
+            pieces.append(f"scale=in_color_matrix={matrix}:in_range={rng}:out_range=pc:{flags},format=gbrp16le,lut3d=file={name}:interp=tetrahedral,"
+                          f"scale=out_color_matrix={matrix}:in_range=pc:out_range={rng}:{flags},format=yuv420p{reset}")
+    return ",".join(pieces)
+
+
+def receipt_chain(items):
+    """The chain as a receipt or a reply records it; a LUT with its path, content SHA-256 and size in bytes."""
+    out = []
+    for item in items:
+        if "lut" in item:
+            lut = item["lut"]
+            out.append({"effect": LUT, "version": LUT_SPEC["version"], "anchor_frame": 0,
+                        "params": {"path": lut["path"], "sha256": lut["sha256"], "bytes": lut["bytes"]}})
+        else:
+            out.append({"effect": item["effect"]["name"], "version": item["effect"]["version"], "anchor_frame": item["anchor_frame"],
+                        "params": item["values"]})
+    return out
 
 
 def shader_error(log):
@@ -298,12 +440,19 @@ def _range(cache, home, source, start, span, chain):
     if (first + span - 0.5) / fps > meta["duration"]:
         raise ToolError(f"{span} frames from {start}s run past the end of the media ({meta['duration']:.3f}s)")
     items = resolve_chain(chain, home)
+    cut = stages(items, fps)
+    # A LUT is read in the matrix and range the source is read with (evidence._reads_as, the rule the scopes use).
+    matrix = full = tagged = None
+    if any(kind == "lut" for kind, _ in cut):
+        from .evidence import _reads_as
+        read = _reads_as(source, video)[1]
+        matrix, full, tagged = read["value"], _probe(source)[0].get("color_range") == "pc", read["source"] == "file"
     lead = leads(meta)[0]
-    return {"meta": meta, "video": video, "fps": fps, "rate": rate, "first": first, "shader": compose(items, fps), "seek": seek(first, rate, lead), "lead": lead,
+    return {"meta": meta, "video": video, "fps": fps, "rate": rate, "first": first, "shader": signature(cut), "stages": cut, "matrix": matrix,
+            "full": full, "tagged": tagged, "seek": seek(first, rate, lead), "lead": lead,
             # The file's start is not 0: before the shared seek, a range of such a file showed later frames than its start_frame.
             "shifted": round((video.get("start_time") or 0) - float(lead), 6) != 0,
-            "chain": [{"effect": item["effect"]["name"], "version": item["effect"]["version"], "anchor_frame": item["anchor_frame"],
-                       "params": item["values"]} for item in items]}
+            "chain": receipt_chain(items)}
 
 
 EXPOSURE_TILE = (64, 36)   # grey size of each frame measured for the exposure check
@@ -430,7 +579,7 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
     span = (frames - 1) * step + 1   # every frame in between is rendered: the frame counter drives the animation
     facts = _range(cache, home, source, start, span, chain)
     first, fps, shader, rate, video = facts["first"], facts["fps"], facts["shader"], facts["rate"], facts["video"]
-    windows = [(entry["effect"], load(entry["effect"], home)["window"], entry.get("anchor_frame", 0)) for entry in chain]
+    windows = [(entry["effect"], load(entry["effect"], home)["window"], entry.get("anchor_frame", 0)) for entry in chain if entry["effect"] != LUT]
     other = _beside(cache, beside, span, fps) if beside else None
     with_audio = clip and audio and any(stream["type"] == "audio" for stream in facts["meta"]["streams"])
     columns = min(columns, frames)
@@ -440,10 +589,19 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
     clip_width = min(CLIP_WIDTH, video.get("width") or CLIP_WIDTH) // 2 * 2
 
     def build(base):
-        out, hook = base.with_suffix(".mp4" if clip else ".jpg"), base.with_suffix(".hook")
+        out = base.with_suffix(".mp4" if clip else ".jpg")
         files = {name: base.with_suffix(f".{name}") for name in ("fx.gray", "src.gray", "fxm.gray", "srcm.gray", "psnr.txt")}
         files.update({f"roi{index}.txt": base.with_suffix(f".roi{index}.txt") for index in range(len(roi))})
-        hook.write_text(shader, "utf-8", newline="\n")
+        # One hook per shader stage and one copy per LUT, named without their folder (FFmpeg runs in the cache).
+        support, names = [], []
+        for index, (kind, value) in enumerate(facts["stages"]):
+            if kind == "shader":
+                support.append(base.with_suffix(".hook" if index == 0 else f".{index}.hook"))
+                support[-1].write_text(value, "utf-8", newline="\n")
+            else:
+                support.append(base.with_name(f"{base.name}.lut{index}.cube"))
+                support[-1].write_bytes(value["data"])
+            names.append(support[-1].name)
         pick = f"select='not(mod(n\\,{step}))'"
         small, measure = f"scale={EXPOSURE_TILE[0]}:{EXPOSURE_TILE[1]},format=gray", f"scale={STATS_SIZE[0]}:{STATS_SIZE[1]},format=gray"
         # By rank at the exact rate, in integer ticks: N*1/(60*TB) truncates on a 1/90000 time base, and hstack then doubled frames.
@@ -452,7 +610,7 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
         src_out = ["srcg0", "srcm", *(f"srcr{index}" for index in range(len(roi)))]
         # The shader is named without its folder (FFmpeg runs in the cache): a Windows path would need escaping inside a filter.
         parts = [f"[0:v]trim=end_frame={span},split[raw][plain]",
-                 f"[raw]libplacebo=custom_shader_path={hook.name},{pick},split={len(fx_out)}" + "".join(f"[{label}]" for label in fx_out),
+                 f"[raw]{chain_graph(facts['stages'], names, facts['matrix'], facts['full'], facts['tagged'])},{pick},split={len(fx_out)}" + "".join(f"[{label}]" for label in fx_out),
                  f"[plain]{pick},split={len(src_out)}" + "".join(f"[{label}]" for label in src_out)]
         height = _even((tile_width if not clip else clip_width) * ratio)
         if other:
@@ -557,7 +715,7 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
             if not checks:
                 warnings.append("The picture measurements could not be read; checks are missing.")
         finally:
-            for name, path in files.items():
+            for path in [*files.values(), *support]:
                 path.unlink(missing_ok=True)
         width, height = _size(out)
         result = {"kind": "video" if clip else "image", "path": str(out), "width": width, "height": height, "bytes": out.stat().st_size,
@@ -578,6 +736,63 @@ def preview(cache, home, source, start, chain, frames=15, step=1, columns=5, til
     return _cached(cache, _key(source, "fx_preview", first=first, frames=frames, step=step, columns=columns, tile_width=tile_width, shader=signature,
                                measures=2, seek=2, output=output, beside=other and other["key"], audio=clip and audio, roi=roi,
                                **({"sync": 2} if with_audio else {})), build)   # sync=2: a later sound keeps its delay
+
+
+def preview_variants(cache, home, source, start, chain, variants, **options):
+    """2 to 4 settings of the chain's last item, one strip row each: every row is a preview of its own (cached, with its checks,
+    observations, exposure and warnings), stacked top to bottom with its setting written in the row's corner. A variant's level
+    or params replace the last item's (the other keys stay); the rest of the chain is shared context. Strips only."""
+    from .media import FONT, _cached, _drawtext, _key, _run, _size, _tool
+    if not isinstance(variants, list) or not 2 <= len(variants) <= MAX_VARIANTS:
+        raise ToolError(f"variants takes 2 to {MAX_VARIANTS} settings")
+    if options.get("output") == "clip":
+        raise ToolError("variants is for strips: a clip shows one setting")
+    if chain[-1]["effect"] == LUT:
+        raise ToolError("variants change the level and params of the last chain item, and that item is lut")
+    for index, variant in enumerate(variants):
+        if not isinstance(variant, dict) or variant.keys() - VARIANT_KEYS:
+            raise ToolError(f"variants[{index}] has unexpected fields: only level and params")
+        if not variant:
+            raise ToolError(f"variants[{index}] changes nothing: give a level or params")
+    rows = [preview(cache, home, source, start, [*chain[:-1], {**chain[-1], **variant}], **options) for variant in variants]
+    labels = [f"{index + 1}  {json.dumps(variant, sort_keys=True)}" for index, variant in enumerate(variants)]
+    width, height = rows[0]["width"], rows[0]["height"]
+    if any((row["width"], row["height"]) != (width, height) for row in rows):
+        raise ToolError("variants rows differ in size; use the same options for every row")
+
+    def build(base):
+        out = base.with_suffix(".jpg")
+        command, support, graph = [_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y"], [], []
+        for index, row in enumerate(rows):
+            command += ["-i", row["path"]]
+            text = ""
+            if FONT.is_file():   # the label is read from a file with expansion off, so no character is interpreted
+                label = base.with_name(f"{base.name}.label{index}.txt")
+                label.write_text(labels[index], "utf-8")
+                support.append(label)
+                text = _drawtext(f"textfile='{label.name}':expansion=none")
+            graph.append(f"[{index}:v]null{text}[r{index}]")
+        graph.append("".join(f"[r{index}]" for index in range(len(rows))) + f"vstack=inputs={len(rows)}[v]")
+        try:
+            _run([*command, "-filter_complex", ";".join(graph), "-map", "[v]", "-frames:v", "1", "-q:v", "4", str(out)], 300, cwd=cache)
+        finally:
+            for path in support:
+                path.unlink(missing_ok=True)
+        stacked_width, stacked_height = _size(out)
+        warnings = [f"variant {index + 1}: {warning}" for index, row in enumerate(rows) for warning in row.get("warnings", [])]
+        if not FONT.is_file():
+            warnings.append("No label font was found: the rows are in the order given.")
+        first = rows[0]
+        return {"kind": "image", "path": str(out), "width": stacked_width, "height": stacked_height, "bytes": out.stat().st_size,
+                "source": str(source), "start": first["start"], "start_frame": first["start_frame"], "fps": first["fps"], "frames": first["frames"],
+                "step": first.get("step", 1), "rows": len(rows), "labels_burned": FONT.is_file(), "order": "top to bottom, in the order of variants",
+                "variants": [{"setting": variant, **{key: row[key] for key in ("checks", "observations", "exposure", "warnings") if key in row},
+                              "chain": row["chain"]} for variant, row in zip(variants, rows)],
+                "warnings": warnings,
+                "notes": "Frames are samples to look at. An effect is accepted by the user, not by this tool."}
+    # Each row's file is named by its own key, which holds its chain and shader: a changed effect or LUT changes the strip.
+    key = _key(source, "fx_variants", start_frame=rows[0]["start_frame"], children=[Path(row["path"]).stem for row in rows], labels=labels)
+    return _cached(cache, key, build)
 
 
 ENGINE = 1   # part of a clip's key: raise it when the same request would write a different clip
@@ -630,7 +845,7 @@ def plan_bake(cache, home, item, output_dir):
     key = hashlib.sha256(json.dumps([ENGINE, str(source), stat.st_size, stat.st_mtime_ns, facts["first"], frames, facts["shader"],
                                      facts["meta"].get("source"), *(["seek=2"] if facts["shifted"] else [])]).encode("utf-8")).hexdigest()
     needed = 2 * frames * (video.get("width") or 1920) * (video.get("height") or 1080)   # twice a generous byte per pixel per frame
-    free = shutil.disk_usage(output_dir).free
+    free = shutil.disk_usage(output_dir if output_dir.is_dir() else output_dir.parent).free
     if free < needed:
         raise ToolError(f"Not enough free space in {output_dir}: about {needed / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
     return {**facts, "source": source, "frames": frames, "key": key, "stat": stat, "output": output_dir / f"{source.stem[:60]}.fx-{key[:12]}.mp4"}
@@ -662,16 +877,25 @@ def bake(cache, home, item, output_dir, guard=None, plan=None):
             return {**stored, "warnings": past + [warning for warning in current if warning not in past], "cache_hit": True}
         raise ToolError(f"{output} exists without the receipt of this bake; it was not replaced. Move it away or use another output_dir.")
     token = uuid.uuid4().hex
-    staged, hook = output.with_name(f".{output.stem}.{token}.cutbridge-fx.mp4"), output_dir / f".{token}.cutbridge-fx.hook"
+    staged = output.with_name(f".{output.stem}.{token}.cutbridge-fx.mp4")
     colour, _ = _probe(source)
     warnings = _source_warnings(plan["video"], colour)
+    support, names = [], []   # the hook of each shader stage and the copy of each LUT, in output_dir, named without their folder
     try:
-        hook.write_text(plan["shader"], "utf-8", newline="\n")
+        for index, (kind, value) in enumerate(plan["stages"]):   # staging names storage.LEFTOVER knows, should a crash leave them
+            prefix = f".{index}" if index else ""
+            if kind == "shader":
+                support.append(output_dir / f"{prefix}.{token}.cutbridge-fx.hook")
+                support[-1].write_text(value, "utf-8", newline="\n")
+            else:
+                support.append(output_dir / f"{prefix}.{token}.cutbridge-fx.cube")
+                support[-1].write_bytes(value["data"])
+            names.append(support[-1].name)
         # The shader is named without its folder (FFmpeg runs in output_dir), as in preview. Colour tags are the source's own,
         # and none when it has none, so an editor reads the clip exactly as it reads its source. Frames are stamped by their
         # rank at the exact rate: a recording's own timestamps are whole milliseconds (16, 17, 17 ms at 60 fps: measured).
         rate = plan["rate"]
-        graph = (f"trim=end_frame={frames},libplacebo=custom_shader_path={hook.name},"
+        graph = (f"trim=end_frame={frames},{chain_graph(plan['stages'], names, plan['matrix'], plan['full'], plan['tagged'])},"
                  f"setpts=N*{rate.denominator}/({rate.numerator}*TB),format=yuv420p")
         tags = [part for field, value in colour.items() for part in (COLOUR_OPTIONS[field], value)]
         clock, errors, used = time.monotonic(), [], None
@@ -717,7 +941,8 @@ def bake(cache, home, item, output_dir, guard=None, plan=None):
                 raise ToolError(f"The receipt {receipt_path.name} could not be written ({type(error).__name__}); the clip was removed.") from error
     finally:
         staged.unlink(missing_ok=True)
-        hook.unlink(missing_ok=True)
+        for path in support:
+            path.unlink(missing_ok=True)
     return {**receipt, "cache_hit": False}
 
 
@@ -725,4 +950,6 @@ def call(cache, home, arguments):
     if "chain" not in arguments:
         return catalog(home)
     options = {key: arguments[key] for key in ("frames", "step", "columns", "tile_width", "output", "beside", "audio", "roi") if key in arguments}
+    if "variants" in arguments:
+        return preview_variants(cache, home, Path(arguments["source"]), arguments["start"], arguments["chain"], arguments["variants"], **options)
     return preview(cache, home, Path(arguments["source"]), arguments["start"], arguments["chain"], **options)

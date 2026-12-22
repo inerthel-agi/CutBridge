@@ -23,7 +23,7 @@ from . import __version__
 from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, SERVER_ROOT, ToolError, absolute_path, create_project_folder, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
-EXPECTED_CONNECTOR = "1.2.0"
+EXPECTED_CONNECTOR = "1.3.0"
 # Oldest connector allowed to run mutations, saves and renders. Not an equality check: a documentation
 # bump of EXPECTED_CONNECTOR must not lock everyone out. One place for every action (cancel_render too).
 MIN_CONNECTOR = (0, 5, 0)
@@ -671,6 +671,16 @@ class Bridge:
             if isinstance(supported, list) and action not in supported:
                 raise ToolError(f"This VEGAS connector build does not have {action}. Close VEGAS, run {install_command()}, "
                                 "and restart the extension. Nothing was queued.")
+            if action in ("batch", "ripple") and not isinstance(supported, list):
+                raise ToolError(f"This VEGAS connector build does not publish its actions, so {action} cannot be checked. "
+                                f"Close VEGAS, run {install_command()}, and restart the extension. Nothing was queued.")
+            if "trim_to_project" in params and "batch" not in (supported or ()):   # before 1.3.0 the connector does not know this field
+                params = {key: value for key, value in params.items() if key != "trim_to_project"}
+            if action == "batch":
+                missing = sorted({step["action"] for step in params["steps"]} - set(supported))
+                if missing:
+                    raise ToolError(f"This VEGAS connector build cannot run {', '.join(missing)} in a batch. Close VEGAS, run {install_command()}, "
+                                    "and restart the extension. Nothing was queued.")
             if status["busy"]:
                 connector = status.get("connector") or {}
                 if connector.get("action") in ("vegas_ui", "vegas_operation"):
@@ -688,6 +698,8 @@ class Bridge:
                 raise ToolError(f"VEGAS job {active} is still active. Poll it before submitting another.")
             if busy_wait > 0 and time.monotonic() >= deadline:
                 raise ToolError("VEGAS became free only as the wait for it ended. Nothing was queued; submit again.")
+            if action in ("save_project", "render"):
+                create_project_folder(f"vegas_{action}", params)
             job_id = uuid.uuid4().hex
             now = utc_now()
             request = {"id": job_id, "created_utc": timestamp(now),
@@ -832,6 +844,7 @@ class Bridge:
         self._downloads = {key: thread for key, thread in self._downloads.items() if thread.is_alive()}
         if len(self._downloads) >= 2:
             raise ToolError("Two downloads are active. Poll them before submitting another.")
+        create_project_folder("cutbridge_download_asset", arguments)
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started = utc_now()
@@ -873,6 +886,7 @@ class Bridge:
         facts = engine.check(path, cache, output, factor, self.home)     # refuse before any work: no RIFE, no space, not a plain video
         self._ensure_dirs()
         self._graphics_card_free()
+        create_project_folder("cutbridge_interpolate", arguments)
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started = utc_now()
@@ -929,6 +943,7 @@ class Bridge:
         plans = [fx.plan_bake(cache, self.home, item, output_dir) for item in arguments["bakes"]]   # refuse before any work
         self._ensure_dirs()
         self._graphics_card_free()
+        create_project_folder("cutbridge_fx_bake", arguments)
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started, frames = utc_now(), sum(plan["frames"] for plan in plans)
@@ -1082,7 +1097,6 @@ class Bridge:
         own. Nothing is ever resubmitted. author is the MCP session's declared identity, recorded by cutbridge_direction.
         """
         arguments = validate_tool(name, arguments)
-        create_project_folder(name, arguments)
         if name in AUTHORED_TOOLS:
             from . import direction  # documents and measurements only: no VEGAS job, no image
             return direction.call(self, name, arguments, author)
@@ -1103,25 +1117,70 @@ class Bridge:
         except (ToolError, OSError, ValueError, TypeError) as error:
             # The job is queued: an unreadable reply must not cost the agent its job_id.
             return {**receipt, "wait_error": str(error) if isinstance(error, ToolError) else type(error).__name__}
-        extra = {key: receipt[key] for key in ("warnings", "cues", "version_mismatch") if key in receipt}
+        extra = {key: receipt[key] for key in ("warnings", "cues", "duck", "version_mismatch") if key in receipt}
         return {"job_id": receipt["job_id"], **extra, **status}
 
-    def _route(self, name, arguments, busy_wait=0.0):
-        if name in ("vegas_add_clips", "vegas_probe_media", "vegas_replace_media"):
-            paths = ([clip["path"] for clip in arguments["clips"]] if name == "vegas_add_clips"
-                     else [item["path"] for item in arguments["items"]] if name == "vegas_replace_media" else arguments["paths"])
-            if name != "vegas_probe_media":
-                cache = self.media_cache()
-                for path in paths:
-                    if inside_dir(path, cache):   # pruned later, the project would open on a Missing Media dialog
-                        raise ToolError(f"{path} is a temporary file of the media cache, which CutBridge deletes. Copy it next to the project, "
-                                        "then use the copy. Nothing was queued.")
+    def _vegas_params(self, name, arguments):
+        """(connector action, params, notes) of one validated VEGAS edit. The single tools and every vegas_batch step go through
+        here, so a step is refused for exactly what its tool is refused for, before anything is queued. notes are receipt
+        fields (warnings, cues, duck) to add to the reply."""
+        if name == "vegas_probe_media":
+            paths = arguments["paths"]
+        elif name == "vegas_add_clips":
+            paths = [clip["path"] for clip in arguments["clips"]]
+        elif name == "vegas_replace_media":
+            paths = [item["path"] for item in arguments["items"]]
+        else:
+            paths = []
+        if name != "vegas_probe_media" and paths:
+            cache = self.media_cache()
+            for path in paths:
+                if inside_dir(path, cache):   # pruned later, the project would open on a Missing Media dialog
+                    raise ToolError(f"{path} is a temporary file of the media cache, which CutBridge deletes. Copy it next to the project, "
+                                    "then use the copy. Nothing was queued.")
+        notes = {}
+        if paths:
             refusals, warnings = self.format_problems(paths)
             if refusals:
                 raise ToolError("Refused before VEGAS: these formats open a modal dialog and block the connector. " + " | ".join(refusals))
-            receipt = self.submit(name.removeprefix("vegas_"), arguments, busy_wait)
             if warnings:
-                receipt["warnings"] = warnings
+                notes["warnings"] = warnings
+        if name == "vegas_add_subtitles":
+            from .subtitles import connector_params  # SRT, word groups and styles become plain cues here
+            params, warnings = connector_params(arguments)
+            notes["cues"] = len(params["cues"])
+            if warnings:
+                notes["warnings"] = warnings
+            return "add_subtitles", params, notes
+        if name == "vegas_set_audio" and "duck" in arguments:
+            from .ducking import envelope  # speech passages become the plain envelope the connector takes
+            points, info = envelope(arguments["duck"])
+            params = {key: value for key, value in arguments.items() if key != "duck"}
+            params.update(envelope=points, trim_to_project=True)   # a release after the last word may pass the project's end
+            notes["duck"] = info
+            return "set_audio", params, notes
+        return name.removeprefix("vegas_"), arguments, notes
+
+    def _batch(self, arguments, busy_wait):
+        """vegas_batch: every step through _vegas_params, then one job with the wire format {steps: [{action, params}]}."""
+        steps, warnings = [], []
+        for step in arguments["steps"]:
+            action, params, notes = self._vegas_params(f"vegas_{step['action']}", {key: value for key, value in step.items() if key != "action"})
+            steps.append({"action": action, "params": params})
+            warnings.extend(notes.get("warnings", []))
+        guards = {key: arguments[key] for key in ("expected_revision", "project_token") if key in arguments}
+        receipt = self.submit("batch", {"steps": steps, **guards}, busy_wait)
+        if warnings:
+            receipt["warnings"] = warnings
+        return receipt
+
+    def _route(self, name, arguments, busy_wait=0.0):
+        if name == "vegas_batch":
+            return self._batch(arguments, busy_wait)
+        if name in ("vegas_add_clips", "vegas_probe_media", "vegas_replace_media", "vegas_add_subtitles", "vegas_set_audio"):
+            action, params, notes = self._vegas_params(name, arguments)
+            receipt = self.submit(action, params, busy_wait)
+            receipt.update(notes)
             return receipt
         if name == "vegas_snapshot":
             # The connector writes the PNG files; the server chooses new names in the media cache (pruned like its entries).
@@ -1136,14 +1195,6 @@ class Bridge:
             stamp = uuid.uuid4().hex[:12]
             count = len(arguments["times"]) * (max(1, len(arguments.get("presets", []))) + 1)
             return self.submit("preview_effect", {**arguments, "paths": [str(folder / f"preview-{stamp}-{index:02d}.png") for index in range(count)]}, busy_wait)
-        if name == "vegas_add_subtitles":
-            from .subtitles import connector_params  # SRT, word groups and styles become plain cues here
-            params, warnings = connector_params(arguments)
-            receipt = self.submit("add_subtitles", params, busy_wait)
-            receipt["cues"] = len(params["cues"])
-            if warnings:
-                receipt["warnings"] = warnings
-            return receipt
         if name == "cutbridge_report_session":
             raise ToolError("Session identity requires an initialized MCP connection, not a one-shot CLI call")
         if name == "cutbridge_status":

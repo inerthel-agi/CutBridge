@@ -60,6 +60,14 @@ def _inside(first, count, total):
         raise ToolError(f"Frames {first} to {first + count - 1} are not all inside the file (frames 0 to {total - 1}).")
 
 
+def _cell_height(video, width, crop=None):
+    """Even display height for `width` pixels matching the (possibly cropped) display shape."""
+    dar = Fraction(video["dar"].replace(":", "/")) if video.get("dar") else Fraction(video["width"], video["height"])
+    if crop:
+        dar *= Fraction(str(crop["width"])) / Fraction(str(crop["height"]))
+    return max(2, min(width * 3, round(width / dar / 2) * 2))
+
+
 def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None, fps=None, beside=None, speed=1):
     """Sample both pictures at the same elapsed times. Slow playback changes only the output clock."""
     meta, video, rate, total = _facts(path, cache)
@@ -99,8 +107,7 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None, fp
         if beside:
             inputs += [*_seek(first, right_rate, right), "-i", str(other)]
             # Equal cells at the primary display shape, including sources with non-square pixels.
-            dar = Fraction(video["dar"].replace(":", "/")) if video.get("dar") else Fraction(video["width"], video["height"])
-            height = max(2, round(width / dar / 2) * 2)
+            height = _cell_height(video, width)
             scale = f"{media._fit(width, height)},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
         picture = f"{region}{scale}"
         chain = f"[0:v:0]{select}{_frames(start_frame, frames, output_rate)},{picture},{_number(start_frame, size, step)},format=yuv420p"
@@ -269,8 +276,7 @@ def difference(path, cache, frame, beside, width=480, crop=None):
         raise ToolError(f"beside: {error}") from error
     (left_rgb, left_matrix), (right_rgb, right_matrix) = _reads_as(path, video), _reads_as(other, right)
     width -= width % 2
-    dar = Fraction(video["dar"].replace(":", "/")) if video.get("dar") else Fraction(video["width"], video["height"])
-    height = max(2, round(width / dar / 2) * 2)
+    height = _cell_height(video, width, crop)
 
     gain = f"'min(255,val*{HEAT_GAIN})'"
 
@@ -300,7 +306,8 @@ def difference(path, cache, frame, beside, width=480, crop=None):
                 "layout": "left to right: the frame, the frame beside it, their luma difference from dark blue (none) through green to dark red "
                           f"({255 // HEAT_GAIN} levels of 255 or more); the scale is fixed, so two maps compare",
                 "units": "ssim: 1 for identical pictures; psnr_db is absent when they are identical"}
-    return media._cached(cache, media._key(path, "evidence_diff", frame=frame, width=width, crop=crop, beside=media._key(other, "beside", start=first)), build)
+    return media._cached(cache, media._key(path, "evidence_diff", frame=frame, width=width, crop=crop,
+                                           **({"crop_fit": 2} if crop else {}), beside=media._key(other, "beside", start=first)), build)
 
 
 def _canvas(measured):

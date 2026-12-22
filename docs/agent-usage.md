@@ -57,6 +57,17 @@ when unknown. Never guess a model from an application name or subscription.
    and video are separate events; edit both when required. To revert your last
    change, call `vegas_undo_last` with its `job_id`, then read the project and
    compare `revision` with `expected_revision`.
+   Send edits that belong together as one `vegas_batch`: one job and one undo
+   entry instead of thirty. Each step is `{action, ...}`, a tool's name without
+   `vegas_` and its arguments without guards; an event made by an earlier step
+   is `"$0.1"` (step 0, event 1, both from 0). When a step fails, the reply's
+   `rollback` says what happened: `requested` (VEGAS was asked to undo the whole
+   batch), `not_needed` (nothing had changed), `failed` or `unknown` (one Ctrl+Z
+   in VEGAS reverts it). In every case read the project, check that `revision`
+   is the reply's `expected_revision`, then decide; never resend it unread.
+   `vegas_ripple` moves everything after a point by `delta` seconds or closes
+   an empty gap (`close_gap: true`), on all tracks with their markers or only
+   on `track_indices`. It refuses to part grouped picture and sound.
 7. Save to a new absolute `.veg` path with `vegas_save_project`. Set `overwrite`
    only when the user requested replacement. Keep original media files.
 8. Call `vegas_list_renderers` and use its exact renderer and template strings
@@ -228,9 +239,11 @@ taste is the user's: ask before planning, unless the brief already says it.
    timeline with `vegas_add_clips` (one clip per kept phrase, source `offset`
    from the silence map).
 5. **Music**: on its own audio track, under the voice. Duck it with
-   `vegas_set_audio` envelope points (about -18 dB under speech, back up in
-   pauses and at the end). Master the render with `cutbridge_master_audio`
-   (default -14 LUFS).
+   `vegas_set_audio` `duck: {speech: <transcribe cues>, shift, within}`:
+   `shift` and `within` mean the same as for the subtitles below. Defaults:
+   -12 dB, 0.15 s attack, 0.2 s hold, 0.8 s release. It writes the volume
+   envelope, so listen to the result. Master the render with
+   `cutbridge_master_audio` (default -14 LUFS).
 6. **Subtitles**: `vegas_add_subtitles` with the transcript cues. For each kept
    clip, `shift` = event start - event source offset and `within` = the event's
    span, so only the words of that clip appear, at the right time. One call per
@@ -340,7 +353,7 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   as `levels` (`time` is the window start), about 35 characters each. `audio_stream` is the audio rank
   (default 0); the reply says how many audio streams exist. It shows where sound
   peaks or drops out; it cannot tell speech from game noise.
-- `cutbridge_frame_stats {path,times[≤64],crop?}`: numbers per frame, in one
+- `cutbridge_frame_stats {path,times[≤64],crop?,grid?}`: numbers per frame, in one
   FFmpeg call: `luma_mean` and `luma_spread` (0-255), `black_percent` (luma ≤ 16),
   `white_percent` (≥ 240), `saturation_percent` and `sharpness` (mean absolute
   Laplacian at 320x180: compare it only between frames measured the same way).
@@ -349,6 +362,13 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   with its source, to check that a grade does not crush shadows or clip
   highlights, and to reject dark (death or menu) frames. About 0.5 s per frame on
   4K H.264, mostly decoding.
+  `grid: [columns, rows]` (such as `[5, 3]`) adds, for each cell, sharpness,
+  contrast and motion to the next frame, averaged over `times`, and each cell's
+  `shares` of the picture. `rows_total` shows where captions would cover detail.
+  `densest_9x16_window` `{x, width, share}` is the vertical slice of a wide
+  picture that holds most of it, ready to pass as `crop` with `y: 0` and
+  `height: 1`. It measures detail, not subjects: a busy background can win over
+  a calm face, so look at the crop before using it.
 - `cutbridge_loudness {path,ranges?[≤50]}`: EBU R128 integrated loudness,
   loudness range and true peak of the first audio stream, for the file or per
   `[start, end)` range. `null` means silence (FFmpeg's -70 LUFS gate) or a range
@@ -379,7 +399,7 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   120 fps is the safest high rate) or `hevc`. The report warns when the result
   is HEVC above 60 fps or H.264 above 120 fps. Platform behaviour above 60 fps
   is not verified.
-- `cutbridge_fx_preview {source,start,chain[≤8]{effect,level?,anchor_frame?,params?},frames?=15,step?,columns?,tile_width?,output?,beside?{path,start},audio?,roi?[≤4]}`:
+- `cutbridge_fx_preview {source,start,chain[≤8]{effect,level?,anchor_frame?,params?},frames?=15,step?,columns?,tile_width?,output?,beside?{path,start},audio?,roi?[≤4],variants?[2..4]}`:
   one strip of frames with in-house effects applied (GLSL shaders that FFmpeg runs
   on the graphics card), to judge an effect before anything touches the timeline.
   `output: clip` writes an H.264 clip of every frame instead (up to 600 frames,
@@ -398,10 +418,15 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   frames changed outside the effects' declared windows; `observations` gives
   flicker and, for each `roi` region (a crosshair, a kill feed), its SSIM
   against the source. Show the strip or clip to the user for acceptance.
+  `variants` compares 2 to 4 settings `{level?, params?}` of the chain's last
+  item in one image, one labelled row each, with the checks of each. Level `0`
+  of `color_grade`, `film_grain` and `film_halation` leaves the picture as it
+  is. A 3D LUT is a chain item: `{effect: "lut", params: {path: "...cube"}}`.
   Built-ins include `identity` for a baseline, `exposure_bump` for one- or
   two-frame hits and `vignette_soft` for corner shading. The user accepted
   `chroma_zoom`, `transform_blur` and `impact_bloom` from still strips.
-  Their review in motion awaits the user's verdict. Use a
+  Their review in motion awaits the user's verdict. `film_halation`,
+  `film_grain`, `color_grade` and the shake levels were accepted in motion. Use a
   baked effect when the picture must move, split its colours or change speed;
   keep VEGAS's own effects for what they do live (a flicker, a plain flash, a
   focus pull, a grade).
@@ -433,12 +458,22 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   framing and captions.
   Pass `output` (a new `.jpg`/`.jpeg` path whose parent exists) to save a copy
   outside the pruned cache.
-- `cutbridge_detect {path,kind: scenes|silence,start?,end?,threshold?,min_duration?}`:
+- `cutbridge_detect {path,kind: scenes|silence|transients,start?,end?,threshold?,min_duration?}`:
   `scenes` lists scene changes (FFmpeg `scdet`; `threshold` 0-100, default 10;
   fast motion and flashes score too) and `short_shots`, shots of one or two
   frames between two changes, which in a render are usually cut mistakes.
   `silence` lists silences below `threshold` dBFS (default -50) lasting at least
   `min_duration` s (default 0.5). Times are absolute even with `start`.
+  `transients` needs no constant tempo: `hits` in a low, a mid and a high band
+  (kick, snare body, hi-hat) with a `strength` in percent of the band's
+  strongest, kept from `threshold` (default 10). `strongest_db` gives that hit's
+  level: a band 20 dB or more below the others mostly holds what leaks into it.
+  A snare or a click is broadband, so it can be a hit in several bands. A quiet hit
+  in the tail of a loud one can be missed. `changes` lists level steps of 3 dB
+  or more and `sections` the spans between them, with the level of each band and
+  a trend in dB per second: a rising trend then a jump in the low band reads
+  like a build-up and a drop, but the names are yours, after listening. Up to 10
+  minutes per call.
 - `cutbridge_beat_grid {path,start?,end?,bpm_min?=70,bpm_max?=200,snap?[≤200],energy?=false}`:
   constant-tempo grid of music: `bpm`, `first_beat`, `beats`, `score` (mean onset
   strength on the beats, 0-1) against `baseline`, one score per third (a low
@@ -516,7 +551,9 @@ This version supports clips, audio, timing, fades, video settings, project save,
 and render, plus:
 
 - `vegas_set_audio`: track gain and volume envelope (range read from VEGAS,
-  +6 dB maximum in VEGAS 23). Use it to duck music under game sound or voice.
+  +6 dB maximum in VEGAS 23). `duck` lowers music under speech from cues.
+- `vegas_batch`: up to 64 edits as one job and one undo entry.
+- `vegas_ripple`: move everything after a point, or close a gap.
 - `vegas_set_event_motion`: crop, zoom, pan and placement as source-pixel
   rectangles with keyframes. For a 1080x1920 project, a 16:9 clip is fitted with
   bars by default; a 608x1080 rectangle fills the frame; a rectangle larger

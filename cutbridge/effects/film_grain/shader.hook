@@ -1,0 +1,20 @@
+//!HOOK MAIN
+//!BIND HOOKED
+//!DESC film_grain: luma-weighted grain, a fresh pattern per frame
+// amount: standard deviation of the grain, as a share of full scale (0.02 is about five 8-bit levels). size: pixels per grain cell.
+// luma_bias: 0 gives the same grain everywhere; 1 leaves pure black and white clean, as film does. The noise is an integer hash of
+// the cell and the frame number, so the same frame grains the same way on every run and on every graphics card. Mean zero.
+
+vec4 hook() {
+    vec4 base = HOOKED_tex(HOOKED_pos);
+    if (P_AMOUNT <= 0.0) return base;
+    int frame_index = int(floor(CB_FRAME + 0.5));
+    uvec2 cell = uvec2(floor(HOOKED_pos * HOOKED_size / float(P_SIZE)));
+    uint h = cell.x * 1664525u + cell.y * 1013904223u + uint(frame_index) * 2654435761u;
+    h ^= h >> 16u; h *= 2246822507u; h ^= h >> 13u; h *= 3266489909u; h ^= h >> 16u;
+    float noise = float(h) / 4294967295.0 - 0.5;   // uniform, -0.5 to 0.5, mean 0
+    float luma = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float weight = mix(1.0, 4.0 * luma * (1.0 - luma), P_LUMA_BIAS);
+    base.rgb = clamp(base.rgb + P_AMOUNT * weight * noise * 3.4641016, 0.0, 1.0);   // sqrt(12): unit variance per amount
+    return base;
+}

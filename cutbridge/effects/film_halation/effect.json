@@ -1,0 +1,21 @@
+{
+  "cutbridge_effect": 1,
+  "name": "film_halation",
+  "version": 1,
+  "engine": "shader",
+  "description": "Warm halation: the highlights bleed a soft coloured glow into their surroundings, as light does through film. Constant over the range; level 0 is the untouched picture.",
+  "replaces": ["S_Glow always on", "film halation"],
+  "window": {"pre_frames": 0, "post_frames": 3600},
+  "params": {
+    "threshold": {"type": "number", "min": 0.4, "max": 0.98, "default": 0.8},
+    "radius": {"type": "number", "min": 0.005, "max": 0.2, "default": 0.03},
+    "intensity": {"type": "number", "min": 0, "max": 2, "default": 0.3},
+    "tint": {"type": "color", "default": "#ffa050"}
+  },
+  "levels": {
+    "0": {"intensity": 0},
+    "light": {"intensity": 0.15},
+    "medium": {},
+    "strong": {"intensity": 0.6}
+  }
+}

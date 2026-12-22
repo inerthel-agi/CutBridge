@@ -203,7 +203,7 @@ For the agent these endings are ordinary `failed` replies (the `approval` field
 says which); the panel's job tape counts them apart, as **declined** (a hollow
 orange tick), and keeps **failed** (a full-height red tick) for real errors.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.2.0", "updated_utc":
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.3.0", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
@@ -342,6 +342,35 @@ the editor command queue. `--model` supplies a configured label. Neither changes
 the client model. EOF closes the session; process crashes expire by heartbeat.
 
 ## Actions and parameters
+
+- `batch` (connector 1.3.0): `{steps:[{action, params}], expected_revision, project_token?}`, 1 to 64 steps. `action` is one
+  of the twenty edit actions in `BatchRules.StepActions` (`vegas/OutputRules.cs`; `schemas.BATCH_ACTIONS` on the server),
+  `params` is that action's parameters without guards. All steps run in order inside ONE VEGAS undo block: success is one
+  undo entry (`undo_last` of the batch job reverts all of it). A step that fails: the timeline is read while the block is
+  open; unchanged, the block is cancelled; changed, the block is closed with its entry on top and `Project.Undo()` is the
+  last VEGAS call of the job. The failed reply has `failed_step`, `failed_action`, `applied_steps`, `expected_revision`
+  (= `revision_before`), `rollback`: `requested`, `not_needed`, `failed` (the undo could not be requested) or `unknown` (the
+  timeline could not be read, or steps had completed without a change the revision shows, so nothing was undone; the batch's
+  entry stays in Edit > Undo). Only `not_needed` has a `revision_after`: the connector does not read the timeline after an undo. The agent confirms with `get_project` that the
+  revision is `expected_revision`; the batch is never replayed. After `not_needed` the previous job stays undoable; after any
+  other failure `undo_last` is refused until the next mutation. A success always keeps its undo entry. Step fields: `event_index` and `project_token` are
+  refused; events are targeted by `event_id`, or `$i.n`: event n of step i's result (`add_clips`: reply order; `split_event`:
+  n=0 is the right part; `add_subtitles` and `add_generated`: the events made). `track_index` alone is read when the step runs:
+  a step that inserts a track shifts the later indices.
+- `ripple` (also a batch step): `{start, delta | close_gap: true, track_indices?, expected_revision}`. Events starting at or
+  after `start` move by `delta` seconds on the chosen tracks (all tracks when omitted; then markers, regions and caption
+  markers move too). `close_gap` closes the empty span around `start` exactly (from the events' own times, in ticks of 100 ns). A
+  `start` less than half a frame from an event's edge means that edge. Refused, nothing changed: an event crossing `start`; a
+  span to close that is not empty on the chosen tracks; a grouped event that would stay behind at or after the point (both named;
+  one that ends before it stays, as the left half of a split does: VEGAS keeps both halves in one group); a locked event; a
+  marker, region edge or envelope point strictly inside a removed span; track motion keyframes after `start` on a chosen
+  track. A marker or region end exactly at the start of a removed span stays. The envelope points of a moved track move with
+  it; its point at 0 s stays, as every track has one. An off-grid `delta` is reported in `warnings`, not refused.
+- `set_audio` with `duck` (expanded by the server): `{speech:[{start,end}] (file seconds), shift?, within?,
+  depth_db -12, attack 0.15, hold 0.2, release 0.8}` becomes an `envelope` in `cutbridge/ducking.py` before submission:
+  envelope times are timeline seconds, `shift` is the timeline time of file 0 s (as in `vegas_add_subtitles`), `within`
+  cuts the speech, not the release after it. Over 500 points is refused. The server adds `trim_to_project: true` (connector
+  1.3.0; left out for an older one): points past the project's end are dropped and the level reached there is kept. The receipt has `duck: {intervals, points}`.
 
 - `get_project`: `{offset?:0, limit?:500, track_indices?, start?, end?}`.
   Return project path, video width/height/fps, `project_token`, `revision`,

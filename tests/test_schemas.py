@@ -157,6 +157,12 @@ class SchemaTests(unittest.TestCase):
                     self.assertTrue((project / "exports").is_dir())
                     with self.assertRaisesRegex(ToolError, "does not exist"):   # any other name is not created
                         validate_tool(name, dict(self.outputs(project / "renders"))[name])
+            blocked = self.dir / "file-exports"
+            blocked.mkdir()
+            (blocked / "exports").write_bytes(b"not a directory")
+            for name, arguments in self.outputs(blocked / "exports"):
+                with self.subTest(name=name, blocked=True), self.assertRaisesRegex(ToolError, "does not exist"):
+                    validate_tool(name, arguments)
 
     # PROTO-01/02/03
     def test_schema_descriptions_name_the_index_spaces_defaults_and_fades(self):
@@ -228,6 +234,67 @@ class SchemaTests(unittest.TestCase):
                 validate_tool(name, arguments)
         validate_tool("vegas_set_transition", {"event_id": "1", "side": "in", "plugin": "F", "duration": 3600})
 
+    def test_variants_grid_and_transients_are_validated(self):
+        clip = str(self.clip)
+        preview = {"source": clip, "start": 0, "chain": [{"effect": "film_grain"}], "variants": [{"level": "0"}, {"params": {"amount": 0.1}}]}
+        validate_tool("cutbridge_fx_preview", preview)
+        validate_tool("cutbridge_frame_stats", {"path": clip, "times": [0], "grid": [5, 3]})
+        validate_tool("cutbridge_detect", {"path": clip, "kind": "transients", "threshold": 40})
+        for name, arguments, reason in (
+                ("cutbridge_fx_preview", {**preview, "variants": [{"level": "0"}]}, "1 items"),
+                ("cutbridge_fx_preview", {**preview, "variants": [{"level": "0"}, {"effect": "identity"}]}, r"variants\[1\] has unexpected"),
+                ("cutbridge_fx_preview", {**preview, "output": "clip"}, "variants compares strips"),
+                ("cutbridge_frame_stats", {"path": clip, "times": [0], "grid": [5]}, "1 items"),
+                ("cutbridge_frame_stats", {"path": clip, "times": [0], "grid": [0, 3]}, "at least 1"),
+                ("cutbridge_detect", {"path": clip, "kind": "transients", "min_duration": 1}, "kind transients takes"),
+                ("cutbridge_detect", {"path": clip, "kind": "transients", "threshold": -3}, "kind transients takes")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, reason):
+                validate_tool(name, arguments)
+
+    def batch(self, *steps):
+        return validate_tool("vegas_batch", {"steps": list(steps), "expected_revision": REV})["steps"]
+
+    def test_batch_steps_follow_the_rules_of_their_own_tool(self):
+        clip = {"path": str(self.clip), "start": 0, "duration": 4.0}
+        steps = [{"action": "add_clips", "clips": [clip, clip]}, {"action": "split_event", "event_id": "$0.0", "position": 2},
+                 {"action": "edit_event", "event_id": "$1.0", "fade_in": 0.5}, {"action": "set_audio", "track_index": 1, "volume_db": -3},
+                 {"action": "replace_media", "items": [{"event_id": "$0.1", "path": str(self.clip)}, {"event_id": "12", "path": str(self.clip)}]}]
+        before = json.loads(json.dumps(steps))
+        self.assertEqual(self.batch(*steps), before)   # references kept, guards not added to a step
+        self.assertEqual(steps, before)
+        edit = {"action": "edit_event", "event_id": "5", "fade_in": 0.5}
+        for step, reason in (({**edit, "action": "render"}, "action must be one of"), ({**edit, "action": None}, "action must be one of"),
+                             ({"action": "set_project", "width": 1920}, "action must be one of"), ({**edit, "expected_revision": REV}, "belong to the batch"),
+                             ({"action": "edit_event", "track_index": 0, "event_index": 1, "mute": True}, "event indices"),
+                             ({**edit, "event_id": "$1.0"}, "earlier step"), ({**edit, "event_id": "$2.0"}, "earlier step"), ({**edit, "event_id": "$0"}, "earlier step"),
+                             ({**edit, "duration": 0.2}, r"steps\[1\] \(edit_event\): .*fade_in"), ({**edit, "speed": 2}, "unexpected fields"),
+                             ({"action": "replace_media", "items": [{"event_id": "$0.0", "path": str(self.clip)}] * 2}, "an event twice"),
+                             ({"action": "replace_media", "items": 3}, "must be an array"), ({"action": "replace_media", "items": [3]}, "must be an object")):
+            with self.subTest(step=step), self.assertRaisesRegex(ToolError, reason):
+                self.batch({"action": "add_clips", "clips": [clip]}, step)
+        with self.assertRaisesRegex(ToolError, "earlier step"):   # an edit makes no event
+            self.batch(edit, {**edit, "event_id": "$0.0"})
+        with self.assertRaisesRegex(ToolError, "expected_revision is required"):
+            validate_tool("vegas_batch", {"steps": [edit]})
+        tools = {name.removeprefix("vegas_") for name in TOOL_MAP if name.startswith("vegas_")}
+        self.assertLessEqual(set(schemas.BATCH_ACTIONS), tools)
+
+    def test_ripple_and_duck_are_validated(self):
+        for arguments in ({"delta": -1.5}, {"close_gap": True, "track_indices": [0, 1]}):
+            validate_tool("vegas_ripple", {"start": 3, "expected_revision": REV, **arguments})
+        for arguments in ({}, {"delta": 0}, {"delta": 1, "close_gap": True}, {"close_gap": False}):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, "delta .* or close_gap"):
+                validate_tool("vegas_ripple", {"start": 3, "expected_revision": REV, **arguments})
+        audio = {"track_index": 2, "expected_revision": REV}
+        speech = [{"start": 1, "end": 2, "text": "Hello"}]
+        validate_tool("vegas_set_audio", {**audio, "duck": {"speech": speech, "shift": -4.5}})
+        for duck, reason in (({}, "speech is required"), ({"speech": []}, "0 items"), ({"speech": speech, "depth_db": 3}, "at most -1"),
+                             ({"speech": speech, "ratio": 2}, "unexpected fields")):
+            with self.subTest(duck=duck), self.assertRaisesRegex(ToolError, reason):
+                validate_tool("vegas_set_audio", {**audio, "duck": duck})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_set_audio", {**audio, "duck": {"speech": speech}, "envelope": [{"time": 0, "volume_db": 0}]})
+
     # PROTO-09
     def test_tool_annotations(self):
         frozen = {"cutbridge_status", "cutbridge_job_status", "cutbridge_list_media", "vegas_get_project",
@@ -237,14 +304,16 @@ class SchemaTests(unittest.TestCase):
                     "vegas_set_transition", "vegas_undo_last", "vegas_save_project", "vegas_render", "vegas_cancel_render",
                     "vegas_set_project", "vegas_probe_media", "cutbridge_download_asset", "cutbridge_report_session",
                     "vegas_merge_project"}
-        read_only = {entry["name"] for entry in TOOLS if entry["annotations"]["readOnlyHint"]}
+        read_only = {entry["name"] for entry in TOOLS if entry["annotations"].get("readOnlyHint")}
         self.assertEqual(read_only, frozen)
         self.assertFalse(read_only & mutating)
         self.assertEqual({entry["name"] for entry in TOOLS if entry["annotations"].get("destructiveHint")},
                          {"vegas_delete_event", "vegas_undo_last", "vegas_render", "vegas_save_project", "vegas_cancel_render",
                           "cutbridge_master_audio", "cutbridge_interpolate", "vegas_new_project", "vegas_open_project", "cutbridge_memory"})
         for entry in TOOLS:
-            if entry["annotations"]["readOnlyHint"]:
+            # Absent means not read-only: the MCP default, not repeated in every tool.
+            self.assertIn(entry["annotations"].get("readOnlyHint"), (None, True))
+            if entry["annotations"].get("readOnlyHint"):
                 self.assertNotIn("destructiveHint", entry["annotations"])
             self.assertEqual(entry["annotations"]["openWorldHint"], entry["name"] == "cutbridge_download_asset")
 
@@ -597,6 +666,8 @@ class SchemaTests(unittest.TestCase):
         # 64353 with cutbridge_direction report and its labelled files (about 0.4 kB).
         # 64605 with cutbridge_evidence scopes and diff (about 0.25 kB).
         # 64732 with cutbridge_profile and score picture (about 0.13 kB).
+        # 64687 with vegas_batch and vegas_ripple (about 1.6 kB), duck, variants, grid, transients, kits and memory keywords (about
+        # 1.3 kB), paid for by leaving out readOnlyHint false (the MCP default), empty required lists and repeated descriptions.
         self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 64800)
 
 

@@ -81,7 +81,7 @@ def cell_psnr(image, other, index, columns):
     return 99.0 if value == "inf" else float(value)
 
 
-BUILT_IN = ("chroma_zoom", "exposure_bump", "identity", "impact_bloom", "transform_blur", "vignette_soft")
+BUILT_IN = ("chroma_zoom", "color_grade", "exposure_bump", "film_grain", "film_halation", "identity", "impact_bloom", "transform_blur", "vignette_soft")
 
 
 class EffectFileTests(unittest.TestCase):
@@ -159,7 +159,7 @@ class EffectFileTests(unittest.TestCase):
         write_effect(self.effects, {**DIM, "name": "broken", "engine": "filter"})
         (self.effects / "Not-An-Effect").mkdir()
         listed = {entry["name"]: entry for entry in fx.catalog(self.home)["effects"]}
-        self.assertEqual(sorted(listed), sorted(["broken", "dim", *BUILT_IN]))
+        self.assertEqual(sorted(listed), sorted(["broken", "dim", "lut", *BUILT_IN]))
         self.assertIn("engine", listed["broken"]["error"])
         self.assertEqual((listed["dim"]["levels"], listed["dim"]["builtin"], listed["identity"]["builtin"]), ({"dark": {"gain": 0.25}}, False, True))
         self.assertEqual(listed["dim"]["params"]["gain"], DIM["params"]["gain"])
@@ -369,7 +369,7 @@ class EffectFileTests(unittest.TestCase):
     def test_the_tool_lists_effects_without_ffmpeg(self):
         with patch.object(media, "_run", side_effect=AssertionError("FFmpeg must not run")):
             listed = Bridge(self.home).call("cutbridge_fx_preview", {})
-        self.assertEqual([entry["name"] for entry in listed["effects"]], sorted(["dim", *BUILT_IN]))
+        self.assertEqual([entry["name"] for entry in listed["effects"]], sorted(["dim", "lut", *BUILT_IN]))
         self.assertEqual(listed["folders"], [str(self.effects), str(fx.BUILTIN)])
 
 
@@ -1101,6 +1101,202 @@ class RenderTests(unittest.TestCase):
         other = self.preview(self.grey, chain=[{"effect": "dim", "params": {"gain": 0.5}}], frames=2)
         self.assertNotEqual(other["path"], first["path"])
         self.assertFalse(any(path.suffix == ".hook" for path in self.bridge.media_cache().iterdir()))
+
+
+def cube(size, text=""):
+    """A valid .cube of `size`, with `text` (extra lines) placed after its header."""
+    steps = max(size - 1, 1)
+    rows = [f"{r / steps:.6f} {g / steps:.6f} {b / steps:.6f}" for b in range(size) for g in range(size) for r in range(size)]
+    return f"# test look\nTITLE \"look\"\n{text}LUT_3D_SIZE {size}\n" + "\n".join(rows) + "\n"
+
+
+class LutFileTests(unittest.TestCase):
+    """A 3D LUT is checked before FFmpeg sees it; the chain records its path, content hash and size, and a folder named lut is ignored."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.home = self.base / "bridge"
+        self.folder = self.base / "looks" / "Ana's, [teal] \u00e9 v2"   # an apostrophe, a comma, brackets and an accent
+        self.folder.mkdir(parents=True)
+        self.look = self.folder / "look \u00e9.cube"
+        self.look.write_text(cube(2), "ascii")
+        write_effect(self.base / "effects", DIM)
+
+    def test_a_valid_cube_is_read_once_and_hashed(self):
+        lut = fx.read_lut(str(self.look))
+        data = self.look.read_bytes()
+        self.assertEqual((lut["size"], lut["bytes"], lut["sha256"], lut["data"]), (2, len(data), hashlib.sha256(data).hexdigest(), data))
+
+    def test_malformed_cubes_are_refused_before_ffmpeg_with_the_reason(self):
+        cases = [("look.txt", cube(2), "must be a .cube file"), ("look.cube", "TITLE \"x\"\n", "has no LUT_3D_SIZE"),
+                 ("look.cube", cube(1), "from 2 to 65"), ("look.cube", "LUT_3D_SIZE 66\n0 0 0\n", "from 2 to 65"),
+                 ("look.cube", "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", "1D LUT"), ("look.cube", cube(2, "DOMAIN_MAX 2 2 2\n"), "DOMAIN_MAX must be 1 1 1"),
+                 ("look.cube", cube(2, "DOMAIN_MIN 0.1 0 0\n"), "DOMAIN_MIN must be 0 0 0"),
+                 ("look.cube", "\n".join(cube(2).splitlines()[:-1]) + "\n", "data lines, expected 8"),("look.cube", cube(2).replace("1.000000 1.000000 1.000000", "nan 1 1"), "not three finite numbers"),
+                 ("look.cube", cube(2).replace("1.000000 1.000000 1.000000", "1 1"), "not three finite numbers"),
+                 ("look.cube", cube(2, "FOO 3\n"), "keyword FOO is not supported"), ("look.cube", "0 0 0\nLUT_3D_SIZE 2\n", "before LUT_3D_SIZE")]
+        for name, text, reason in cases:
+            path = self.folder / name
+            path.write_text(text, "ascii")
+            with self.subTest(reason=reason), self.assertRaisesRegex(ToolError, reason):
+                fx.read_lut(str(path))
+        big = self.folder / "big.cube"
+        big.write_bytes(b"#" * (fx.LUT_MAX_BYTES + 1))
+        with self.assertRaisesRegex(ToolError, "larger than 4 MiB"):
+            fx.read_lut(str(big))
+        bad = self.folder / "bad.cube"
+        bad.write_bytes(b"LUT_3D_SIZE 2\n\xff\xfe\x00")
+        with self.assertRaisesRegex(ToolError, "UTF-8"):
+            fx.read_lut(str(bad))
+        with self.assertRaisesRegex(ToolError, "absolute"):
+            fx.read_lut("look.cube")
+
+    def test_the_chain_takes_only_a_path_and_records_it_with_its_hash(self):
+        lut = {"effect": "lut", "params": {"path": str(self.look)}}
+        for entry, reason in (({**lut, "level": "light"}, "no level"), ({**lut, "anchor_frame": 3}, "no anchor_frame"),
+                              ({"effect": "lut", "params": {"path": str(self.look), "intensity": 0.5}}, 'params {"path"'),
+                              ({"effect": "lut"}, 'params {"path"')):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ToolError, reason):
+                fx.resolve_chain([entry], self.home)
+        items = fx.resolve_chain([{"effect": "dim"}, lut, {"effect": "identity"}], self.home)
+        self.assertEqual([("lut" in item) for item in items], [False, True, False])
+        recorded = fx.receipt_chain(items)[1]
+        self.assertEqual(recorded["effect"], "lut")
+        self.assertEqual(recorded["params"], {"path": str(self.look), "sha256": hashlib.sha256(self.look.read_bytes()).hexdigest(),
+                                              "bytes": self.look.stat().st_size})
+
+    def test_shader_and_lut_stages_keep_their_order(self):
+        items = fx.resolve_chain([{"effect": "dim"}, {"effect": "lut", "params": {"path": str(self.look)}}, {"effect": "identity"}], self.home)
+        cut = fx.stages(items, 30.0)
+        self.assertEqual([kind for kind, _ in cut], ["shader", "lut", "shader"])
+        self.assertEqual(cut[0][1], fx.compose(items[:1], 30.0))
+        self.assertEqual(cut[2][1], fx.compose(items[2:], 30.0))   # its own pass count: CB_FRAME counts within each hook
+
+    def test_without_a_lut_the_key_text_is_the_hook_text_as_before(self):
+        items = fx.resolve_chain([{"effect": "dim", "params": {"gain": 0.5}}, {"effect": "identity"}], self.home)
+        self.assertEqual(fx.signature(fx.stages(items, 30.0)), fx.compose(items, 30.0))
+
+    def test_a_lut_whose_content_changes_at_the_same_size_and_date_is_another_key(self):
+        chain = [{"effect": "lut", "params": {"path": str(self.look)}}]
+        before = fx.signature(fx.stages(fx.resolve_chain(chain, self.home), 30.0))
+        stat = self.look.stat()
+        text = cube(2).replace("1.000000 0.000000 0.000000", "0.900000 0.000000 0.000000")
+        self.assertEqual(len(text), len(cube(2)))
+        self.look.write_text(text, "ascii")
+        os.utime(self.look, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(self.look.stat().st_size, stat.st_size)
+        self.assertNotEqual(fx.signature(fx.stages(fx.resolve_chain(chain, self.home), 30.0)), before)
+
+    def test_lut_is_listed_and_a_folder_of_that_name_is_ignored(self):
+        broken = self.base / "effects" / "lut"
+        broken.mkdir()
+        (broken / "effect.json").write_text("{not json", "utf-8")
+        listed = {entry["name"]: entry for entry in fx.catalog(self.home)["effects"]}
+        self.assertTrue(listed["lut"]["builtin"] and "error" not in listed["lut"])
+        self.assertEqual(sorted(listed["lut"]["params"]), ["path"])
+        self.assertEqual(fx.load("lut", self.home)["name"], "lut")
+
+    def test_variants_are_checked_before_any_render(self):
+        chain = [{"effect": "dim"}]
+        source = self.base / "clip.mp4"
+        source.write_bytes(b"x")
+        with patch.object(fx, "preview", side_effect=AssertionError("no render before the checks")):
+            for variants, options, reason in (([{"level": "dark"}], {}, "2 to 4 settings"), ([{"level": "dark"}] * 5, {}, "2 to 4 settings"),
+                                              ([{"level": "dark"}, {}], {}, "changes nothing"),
+                                              ([{"level": "dark"}, {"shader": "x"}], {}, "unexpected fields"),
+                                              ([{"level": "dark"}, {"level": "dark"}], {"output": "clip"}, "variants is for strips"),
+                                              ):
+                with self.subTest(variants=variants, options=options):
+                    with self.assertRaisesRegex(ToolError, reason):
+                        fx.preview_variants(self.base / "cache", self.home, source, 0, chain, variants, **options)
+            with self.assertRaisesRegex(ToolError, "last chain item, and that item is lut"):
+                fx.preview_variants(self.base / "cache", self.home, source, 0, [{"effect": "dim"}, {"effect": "lut", "params": {"path": str(self.look)}}],
+                                    [{"level": "dark"}, {"level": "dark"}])
+
+
+@unittest.skipUnless(HAVE_PLACEBO, SKIP_REASON + ", with a libplacebo filter that can run (a Vulkan device)")
+class LookRenderTests(unittest.TestCase):
+    """The new looks and the LUT step, rendered by FFmpeg; each class-level source serves several assertions."""
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        base = cls.base = Path(cls.temp.name)
+        cls.source = base / "looks.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+               "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", str(cls.source))
+        cls.red = base / "red.mp4"
+        ffmpeg("-f", "lavfi", "-i", "color=c=0xc04040:s=160x90:r=30:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(cls.red))
+        cls.ntsc = base / "ntsc.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x90:r=60000/1001:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(cls.ntsc))
+        # The awkward path: an apostrophe, a comma, brackets and an accent in the folder and the name.
+        folder = base / "Ana's, [look] \u00e9"
+        folder.mkdir()
+        cls.identity_lut = folder / "identity \u00e9.cube"
+        cls.identity_lut.write_text(cube(9), "ascii")
+        inverted = [f"{1 - r / 8:.6f} {g / 8:.6f} {b / 8:.6f}" for b in range(9) for g in range(9) for r in range(9)]
+        cls.invert_red = folder / "invert, red [1].cube"
+        cls.invert_red.write_text("LUT_3D_SIZE 9\n" + "\n".join(inverted) + "\n", "ascii")
+        write_effect(base / "effects", DIM)
+        cls.bridge = Bridge(base / "bridge")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def preview(self, source=None, **arguments):
+        return self.bridge.call("cutbridge_fx_preview", {"source": str(source or self.source), "start": 0.5, "tile_width": 160, **arguments})
+
+    @staticmethod
+    def red_mean(path):
+        """Mean of the red plane of a picture (rgb24 out)."""
+        data = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                              capture_output=True, check=True).stdout
+        return sum(data[0::3]) / (len(data) // 3)
+
+    def test_level_zero_of_each_new_look_is_the_untouched_picture(self):
+        identity = self.preview(chain=[{"effect": "identity"}], frames=3)
+        for name in ("film_halation", "film_grain", "color_grade"):
+            with self.subTest(effect=name):
+                zero = self.preview(chain=[{"effect": name, "level": "0"}], frames=3)
+                self.assertEqual(Path(zero["path"]).read_bytes(), Path(identity["path"]).read_bytes())
+
+    def test_a_lut_with_awkward_path_renders_and_keeps_an_identity_table_close_to_the_source(self):
+        plain = self.preview(chain=[{"effect": "identity"}], frames=3)
+        lut = self.preview(chain=[{"effect": "lut", "params": {"path": str(self.identity_lut)}}], frames=3)
+        self.assertTrue(lut["checks"]["edges"]["ok"], lut["checks"])
+        self.assertEqual(lut["chain"][0]["params"]["sha256"], hashlib.sha256(self.identity_lut.read_bytes()).hexdigest())
+        self.assertGreater(cell_psnr(lut["path"], plain["path"], 0, 1), 35)   # measured 38.8 dB: two pipelines, not one picture
+
+    def test_the_lut_runs_in_its_place_in_the_chain(self):
+        # Red 0.75. Invert then halve: 0.25, then 0.125 (32). Halve then invert: 0.375, then 0.625 (159).
+        halve = {"effect": "dim", "params": {"gain": 0.5}}
+        lut = {"effect": "lut", "params": {"path": str(self.invert_red)}}
+        first = self.preview(source=self.red, chain=[lut, halve], frames=1)
+        second = self.preview(source=self.red, chain=[halve, lut], frames=1)
+        self.assertAlmostEqual(self.red_mean(first["path"]), 32, delta=8)
+        self.assertAlmostEqual(self.red_mean(second["path"]), 159, delta=8)
+
+    def test_a_bake_with_a_lut_keeps_its_frames_on_ntsc(self):
+        out = self.base / "ntsc-bake"
+        out.mkdir()
+        chain = [{"effect": "color_grade", "level": "warm"}, {"effect": "lut", "params": {"path": str(self.invert_red)}},
+                 {"effect": "film_grain", "level": "light"}]
+        reply = self.bridge.call("cutbridge_fx_bake", {"output_dir": str(out), "bakes": [{"source": str(self.ntsc), "start": 0, "frames": 30, "chain": chain}]}, 50)
+        self.assertEqual(reply["state"], "completed", reply)
+        clip = reply["result"]["bakes"][0]
+        self.assertEqual((clip["frames"], clip["fps"]), (30, round(60000 / 1001, 3)))
+        video = RenderTests.streams(clip["output"])[0]
+        self.assertEqual(video["nb_read_frames"], "30")
+        self.assertEqual(clip["chain"][1]["params"]["bytes"], self.invert_red.stat().st_size)
+
+    def test_variants_stack_one_row_per_setting(self):
+        plain = self.preview(chain=[{"effect": "film_grain", "level": "light"}], frames=2)
+        stacked = self.preview(chain=[{"effect": "film_grain", "level": "light"}], frames=2,
+                               variants=[{"level": "0"}, {"level": "strong"}, {"params": {"amount": 0.05}}])
+        self.assertEqual((stacked["rows"], stacked["height"], stacked["width"]), (3, 3 * plain["height"], plain["width"]))
+        self.assertEqual([variant["setting"] for variant in stacked["variants"]], [{"level": "0"}, {"level": "strong"}, {"params": {"amount": 0.05}}])
+        self.assertEqual(stacked["variants"][0]["checks"], self.preview(chain=[{"effect": "film_grain", "level": "0"}], frames=2)["checks"])
 
 
 if __name__ == "__main__":

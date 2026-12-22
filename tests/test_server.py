@@ -109,6 +109,30 @@ class ServerTests(unittest.TestCase):
             copy.write_bytes(b"png")
             self.assertEqual(self.bridge.call("vegas_add_clips", {"clips": [{"path": str(copy), "start": 0, "duration": 1}]})["state"], "pending")
 
+    def test_failed_calls_do_not_create_missing_project_folders(self):
+        project = Path(self.temp.name) / "edit"
+        project.mkdir()
+        clip = project / "clip.mp4"
+        clip.write_bytes(b"mp4")
+        cache = self.bridge.media_cache()
+        cache.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ):
+            os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+            with self.assertRaises(ToolError):   # VEGAS is disconnected
+                self.bridge.call("vegas_render", {"path": str(project / "exports" / "out.mp4"), "renderer": "R", "template": "T"})
+            self.assertFalse((project / "exports").exists())
+            with self.assertRaisesRegex(ToolError, "media cache"):
+                self.bridge.call("cutbridge_fx_bake", {"output_dir": str(cache / "fx"),
+                                                       "bakes": [{"source": str(clip), "start": 0, "frames": 2, "chain": [{"effect": "impact_bloom"}]}]})
+            self.assertFalse((cache / "fx").exists())
+            with self.assertRaises(ToolError):   # invalid download URL
+                self.bridge.call("cutbridge_download_asset", {"url": "ftp://example.com/a.mp4", "destination": str(project / "sources" / "a.mp4")})
+            self.assertFalse((project / "sources").exists())
+            self.online()
+            receipt = self.bridge.call("vegas_save_project", {"path": str(project / "exports" / "edit.veg")})
+            self.assertEqual(receipt["state"], "pending")
+            self.assertTrue((project / "exports").is_dir())
+
     def test_initialize_and_tool_schemas(self):
         result = self.initialize()["result"]
         self.assertEqual(result["protocolVersion"], "2025-11-25")
@@ -524,6 +548,104 @@ class ServerTests(unittest.TestCase):
             self.bridge.call("vegas_preflight", {})
         self.assertEqual(list((self.home / "requests").glob("*.json")), [])
         self.assertEqual(self.bridge.call("vegas_snapshot", {"times": [1]})["state"], "pending")
+
+    REVISION = "0123456789abcdef"
+    PUBLISHED = ["get_project", "batch", "ripple", "add_clips", "edit_event", "split_event", "delete_event", "set_audio", "set_event_speed",
+                 "set_event_motion", "set_event_velocity", "set_track_motion", "add_effect", "set_effect", "remove_effect", "set_transition",
+                 "set_markers", "set_captions", "add_generated", "add_subtitles", "add_adjustment_track", "replace_media", "probe_media",
+                 "snapshot", "preflight"]
+
+    def published(self):
+        """A connector 1.3.0 heartbeat that publishes its actions, as the gate of submit needs."""
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+                                                  "busy": False, "process_id": 123, "actions": self.PUBLISHED})
+
+    def test_batch_and_ripple_are_refused_before_queueing_for_a_connector_that_lacks_them(self):
+        old = {"connector": "VEGAS", "version": "1.2.0", "updated_utc": timestamp(utc_now()), "busy": False, "process_id": 123,
+               "actions": ["get_project", "split_event", "edit_event"]}
+        write_json(self.home / "heartbeat.json", old)
+        steps = [{"action": "split_event", "event_id": "7", "position": 3}]
+        with self.assertRaisesRegex(ToolError, "does not have batch"):
+            self.bridge.call("vegas_batch", {"steps": steps, "expected_revision": self.REVISION})
+        with self.assertRaisesRegex(ToolError, "does not have ripple"):
+            self.bridge.call("vegas_ripple", {"start": 5, "delta": 1, "expected_revision": self.REVISION})
+        self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+
+    def test_a_batch_step_the_connector_does_not_publish_is_refused_before_queueing(self):
+        write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),
+                                                  "busy": False, "process_id": 123, "actions": ["batch", "split_event", "edit_event"]})
+        steps = [{"action": "split_event", "event_id": "7", "position": 3}, {"action": "ripple", "start": 5, "delta": 1}]
+        with self.assertRaisesRegex(ToolError, "cannot run ripple in a batch"):
+            self.bridge.call("vegas_batch", {"steps": steps, "expected_revision": self.REVISION})
+        self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+
+    def test_batch_wire_format_keeps_the_references_and_the_guard(self):
+        self.published()
+        steps = [{"action": "split_event", "event_id": "7", "position": 3}, {"action": "edit_event", "event_id": "$0.0", "fade_in": 0.5}]
+        receipt = self.bridge.call("vegas_batch", {"steps": steps, "expected_revision": self.REVISION})
+        request = read_json(self.home / "requests" / f"{receipt['job_id']}.json")
+        self.assertEqual(request["action"], "batch")
+        self.assertEqual(request["params"]["expected_revision"], self.REVISION)
+        self.assertEqual([step["action"] for step in request["params"]["steps"]], ["split_event", "edit_event"])
+        self.assertEqual(request["params"]["steps"][1]["params"]["event_id"], "$0.0")
+        self.assertNotIn("action", request["params"]["steps"][0]["params"])
+
+    def test_batch_refuses_what_its_steps_cannot_be(self):
+        self.published()
+        cases = [
+            ([{"action": "set_project", "width": 1280}], "must be one of"),
+            ([{"action": "edit_event", "event_id": "7", "event_index": 2, "mute": True}], "earlier steps move event indices"),
+            ([{"action": "edit_event", "event_id": "$0.0", "mute": True}], r"must be \$step\.n"),
+            ([{"action": "edit_event", "event_id": "7", "fade_in": 5, "duration": 2}], "must not exceed"),
+        ]
+        for steps, text in cases:
+            with self.subTest(steps=steps):
+                with self.assertRaisesRegex(ToolError, text):
+                    self.bridge.call("vegas_batch", {"steps": steps, "expected_revision": self.REVISION})
+        self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+
+    def test_a_batch_clip_in_the_media_cache_is_refused_as_a_single_add_clips_is(self):
+        self.published()
+        cache = self.bridge.media_cache()
+        cache.mkdir(parents=True, exist_ok=True)
+        clip = cache / "frame.mp4"
+        clip.write_bytes(b"x")
+        clips = [{"path": str(clip), "start": 0, "duration": 1}]
+        with self.assertRaisesRegex(ToolError, "temporary file of the media cache"):
+            self.bridge.call("vegas_add_clips", {"clips": clips})
+        with self.assertRaisesRegex(ToolError, "temporary file of the media cache"):
+            self.bridge.call("vegas_batch", {"steps": [{"action": "add_clips", "clips": clips}], "expected_revision": self.REVISION})
+        self.assertEqual(list((self.home / "requests").glob("*.json")), [])
+
+    def test_duck_is_expanded_to_an_envelope_before_the_connector_sees_it(self):
+        self.online()
+        duck = {"speech": [{"start": 1, "end": 2, "text": "hi"}], "depth_db": -12}
+        receipt = self.bridge.call("vegas_set_audio", {"track_index": 1, "duck": duck, "expected_revision": self.REVISION})
+        request = read_json(self.home / "requests" / f"{receipt['job_id']}.json")
+        self.assertNotIn("duck", request["params"])
+        self.assertEqual(request["params"]["envelope"][0], {"time": 0, "volume_db": 0})
+        self.assertEqual(request["params"]["envelope"][-1]["time"], 3.0)
+        self.assertNotIn("trim_to_project", request["params"])   # a connector before 1.3.0 refuses a field it does not know
+        (self.home / "requests" / f"{receipt['job_id']}.json").unlink()
+        self.published()
+        receipt = self.bridge.call("vegas_set_audio", {"track_index": 1, "duck": duck, "expected_revision": self.REVISION})
+        self.assertIs(read_json(self.home / "requests" / f"{receipt['job_id']}.json")["params"]["trim_to_project"], True)
+
+    def test_duck_and_envelope_are_exclusive(self):
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_set_audio", {"track_index": 1, "duck": {"speech": [{"start": 1, "end": 2}]},
+                                              "envelope": [{"time": 0, "volume_db": 0}], "expected_revision": self.REVISION})
+
+    def test_ripple_takes_delta_or_close_gap_and_is_queued_as_a_ripple(self):
+        self.published()
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_ripple", {"start": 5, "delta": 1, "close_gap": True, "expected_revision": self.REVISION})
+        with self.assertRaisesRegex(ToolError, "not both"):
+            validate_tool("vegas_ripple", {"start": 5, "expected_revision": self.REVISION})
+        receipt = self.bridge.call("vegas_ripple", {"start": 5, "close_gap": True, "track_indices": [0, 1], "expected_revision": self.REVISION})
+        request = read_json(self.home / "requests" / f"{receipt['job_id']}.json")
+        self.assertEqual(request["action"], "ripple")
+        self.assertEqual(request["params"]["track_indices"], [0, 1])
 
     def test_preview_effect_paths_cover_the_reference_and_each_preset(self):
         self.online()

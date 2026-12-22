@@ -58,8 +58,29 @@ python -m cutbridge --storage --folder "D:\Edits\my-short\exports" --clean
 ```
 
 Only entries marked `removable` go: CutBridge's own temporary names, not
-written for a day. `cutbridge_direction` `verify` lists the sketches of
-discarded proposals (`coherence.discarded_sketches`) for you to delete.
+written for a day. A leftover that could not be removed is listed with its
+`error` and the bytes still on disk.
+
+The same command, with `--folder` only, also reads each workspace in the folder
+(itself or a direct child with a `journal`), its reports, the sketches of
+discarded proposals and whether `verify` is ok (a workspace that cannot be
+opened is listed with its `error`). It lists VEGAS side files by name
+(`.sfk`, `.sfvp0`, `.sfap0`, `.veg.bak`), and the media paths that direction
+documents and bake receipts name outside the folder, with whether each exists.
+Network and device paths are listed, never opened. `.veg` projects are not read.
+Unreadable folders are listed under `unreadable`, never counted as empty.
+
+To free the space of old reports or discarded sketches, archive them. A dry run
+comes first, and nothing moves without `--apply`:
+
+```powershell
+python -m cutbridge --storage --folder "D:\Edits\my-short" --archive "E:\old-cuts" --sketches
+python -m cutbridge --storage --folder "D:\Edits\my-short" --archive "E:\old-cuts" --sketches --apply
+```
+
+An archive on the same drive frees nothing. Archive to another drive, or delete
+the archive folder by hand when you no longer need it. The archive has one
+manifest per run, listing each source, its destination and its status.
 
 `cutbridge_check_render` decodes the whole file and blocks the MCP session until
 FFmpeg returns, so a long render can pass a short tool timeout in your client.

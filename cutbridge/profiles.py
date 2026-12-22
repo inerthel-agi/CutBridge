@@ -7,6 +7,7 @@ choice. Frames are counted at the file's nominal rate from its first decoded fra
 from collections import Counter
 import math
 import re
+import uuid
 from fractions import Fraction
 from pathlib import Path
 from statistics import median
@@ -15,6 +16,7 @@ from . import media
 from .schemas import ToolError
 
 MOMENTARY = re.compile(r"Parsed_ebur128_\d+ @ \w+\] t:\s*([\d.]+)\s+TARGET:\S+ LUFS\s+M:\s*(-?[\d.]+|-?inf|-?nan)", re.I)
+INTEGRATED = re.compile(r"Summary:.*?\bI:\s+(-?[\d.]+|-inf) LUFS", re.S)   # the same pass's summary: the integrated loudness
 STEP = Fraction(1, 2)       # seconds between loudness values
 WINDOW = Fraction(2, 5)     # seconds of sound in one momentary value
 FLOOR = -70.0               # LUFS: the absolute gate; quieter values are reported as this
@@ -24,13 +26,17 @@ MEASURES = {"cuts": {"version": 1, "method": "FFmpeg scdet scene changes"},
             # 2: covered gives the seconds the grid was measured over; no beat is read outside it.
             "cut_to_beat": {"version": 2, "method": "signed offset to the nearest beat of a constant-tempo grid"},
             # 2: the series starts at the first full window of the sound, wherever the sound starts; absent when there is none.
-            "loudness": {"version": 2, "method": "EBU R128 momentary (400 ms) every 0.5 s, first audio stream", "floor_lufs": FLOOR}}
+            # 3: integrated_lufs, the summary of the same ebur128 pass (the direction compares it with a declared target).
+            "loudness": {"version": 3, "method": "EBU R128 momentary (400 ms) every 0.5 s, first audio stream; integrated_lufs from "
+                                                 "the same pass", "floor_lufs": FLOOR}}
 # Track name -> FFmpeg signalstats value, averaged over the frames of each 0.5 s step.
 PICTURE = {"motion": "YDIF", "luma": "YAVG", "luma_low": "YLOW", "luma_high": "YHIGH", "saturation": "SATAVG"}
 PICTURE_MEASURE = {"version": 1, "method": "FFmpeg signalstats at 320 pixels wide, full-range values (0 to 255; saturation 0 to 181): motion is the mean "
                                            "luma difference from the previous frame, first frames of shots left out; luma_low and luma_high are the "
-                                           "10th and 90th percentiles"}
+                                           "10th and 90th percentiles; palette: the colours of every half second's picture, or of every k-th one when "
+                                           "more than 1200 remain (k the smallest that leaves at most 1200)"}
 PALETTE_SIZE, PALETTE_FRAMES, PALETTE_COLOURS = (32, 18), 1200, 6
+PICTURE_SHAPE = 2   # shape=2: one pass with the scenes and the count; per-frame motion, cuts applied when read; palette thinned after the pass
 SAME_COLOUR = 48   # RGB distance under which two groups of pixels count as one colour of the palette
 
 
@@ -89,8 +95,10 @@ def _momentary(path, sound_lead):
     no later value moves to the wrong time."""
     done = media._run([media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-i", str(path), "-map", "0:a:0",
                        "-af", "ebur128=framelog=info", "-f", "null", "-"], 1800)
+    log = done.stderr.decode("utf-8", "replace")
+    integrated = INTEGRATED.search(log)
     values = {}
-    for at, level in MOMENTARY.findall(done.stderr.decode("utf-8", "replace")):
+    for at, level in MOMENTARY.findall(log):
         tenth = round(float(at) * 10)     # ebur128 logs every 100 ms
         if tenth % 5 == 0 and tenth:
             number = float(level)
@@ -99,7 +107,9 @@ def _momentary(path, sound_lead):
     series = []
     while first + len(series) in values:
         series.append(values[first + len(series)])
-    return first, series
+    # The summary's integrated loudness of the whole first audio stream (the same pass, no second decode); absent at -inf.
+    value = float(integrated.group(1)) if integrated and integrated.group(1) != "-inf" else None
+    return first, series, (round(value, 1) if value is not None and value > FLOOR else None)
 
 
 def _sound(meta, lead):
@@ -164,46 +174,120 @@ def _palette(pixels):
     mean = lambda group: [total / group[0] for total in group[1:]]
     while left and len(found) < PALETTE_COLOURS:
         seed = mean(left[0])
-        near = [group for group in left if math.dist(seed, mean(group)) <= SAME_COLOUR]
-        left = [group for group in left if math.dist(seed, mean(group)) > SAME_COLOUR]
+        near, rest = [], []
+        for group in left:
+            (near if math.dist(seed, mean(group)) <= SAME_COLOUR else rest).append(group)
+        left = rest
         total = [sum(column) for column in zip(*near)]
         found.append({"color": "#" + "".join(f"{round(value):02x}" for value in mean(total)), "share": round(total[0] * 3 / len(pixels), 3)})
     return sorted(found, key=lambda item: -item["share"])
 
 
-def _picture(path, cache, rate, total, cuts, threshold):
-    """{step_seconds, motion, luma, ...: one value per 0.5 s, palette}: one more decoding pass, cached apart from the profile."""
+def _picture_key(path):
+    return media._key(path, "profile_picture", shape=PICTURE_SHAPE)
+
+
+def _decode(path, base, rate, scenes_duration=None, threshold=None, rgb="scale", fps=0):
+    """One decoding pass of the file: the picture measures of every frame, the palette's pictures and, when
+    scenes_duration is given, scdet over the file as media.detect runs it. base names this pass's temporary files.
+    Returns {picture, scenes, frames}; the caller stores them under their own keys."""
+    stats, colours = base.with_suffix(".stats.txt"), base.with_suffix(".rgb")
+    sample = max(1, round(rate / 2))   # about two pictures a second; the palette thins them after the pass
+    if scenes_duration is None:
+        graph = "[0:v:0]split[a][b];"
+        loglevel = ["-loglevel", "error"]
+    else:
+        graph = "[0:v:0]split=3[s][a][b];[s]trim=end=" + f"{float(scenes_duration):.6f}" + f",scdet=threshold={10 if threshold is None else threshold}[sc];"
+        loglevel = ["-loglevel", "level+info", "-nostats"]   # scdet reports at info level
+    graph += (f"[a]scale=320:-2:out_range=pc,format=yuv420p,signalstats,metadata=mode=print:file={stats.name}[c];"
+              f"[b]select='not(mod(n,{sample}))',scale={PALETTE_SIZE[0]}:{PALETTE_SIZE[1]},{rgb},format=rgb24[d]")
+    command = [media._tool("ffmpeg"), "-nostdin", "-hide_banner", *loglevel, "-y", "-i", str(path), "-filter_complex", graph,
+               "-map", "[c]", "-fps_mode", "passthrough", "-f", "null", "-"]
+    if scenes_duration is not None:
+        command += ["-map", "[sc]", "-f", "null", "-"]
+    command += ["-map", "[d]", "-fps_mode", "passthrough", "-f", "rawvideo", colours.name]
+    done = media._run(command, 1800, cwd=base.parent)
+    names = {f"lavfi.signalstats.{key}": name for name, key in PICTURE.items()}
+    motion, per_step, frame, step = {}, {name: {} for name in PICTURE if name != "motion"}, -1, 0
+    with stats.open(encoding="ascii", errors="replace") as lines:
+        for line in lines:
+            if line.startswith("frame:"):
+                frame = int(line[6:].split()[0])
+                step = int(Fraction(frame) / rate / STEP)
+                continue
+            key, _, value = line.partition("=")
+            name = names.get(key)
+            if name and frame >= 0:
+                if name == "motion":
+                    motion[frame] = float(value)
+                else:
+                    per_step[name].setdefault(step, []).append(float(value))
+    if frame < 0:
+        raise ToolError("FFmpeg measured no frame of this file.")
+    frames = frame + 1
+    steps = math.ceil(Fraction(frames) / rate / STEP)
+    # null: no frame of the step could be measured. Motion is kept per frame: the first frames of shots leave it out when read.
+    series = {name: [round(sum(values) / len(values), 1) if (values := per_step[name].get(k)) else None for k in range(steps)]
+              for name in per_step}
+    series = {"motion_frames": [motion.get(k) for k in range(frames)], **series}
+    data = colours.read_bytes()
+    count = len(data) // (PALETTE_SIZE[0] * PALETTE_SIZE[1] * 3)
+    keep = 1
+    while -(-count // keep) > PALETTE_FRAMES:   # the smallest step that leaves at most PALETTE_FRAMES pictures
+        keep += 1
+    size = PALETTE_SIZE[0] * PALETTE_SIZE[1] * 3
+    palette = _palette(b"".join(data[k * size:(k + 1) * size] for k in range(0, count, keep))) if count else []
+    scenes = None
+    if scenes_duration is not None:   # the same result media.detect gives for this file (its fps is the first video stream's)
+        scenes = media.scenes_result(path, done.stderr.decode("utf-8", "replace"), 0.0, float(scenes_duration),
+                                     10 if threshold is None else threshold, fps)
+    return {"picture": {"step_seconds": float(STEP), **series, "palette": palette}, "scenes": scenes, "frames": frames}
+
+
+def _seed(path, cache, meta, video, rate, threshold):
+    """One decoding pass for a cold picture profile: the scene changes, the picture and, when the container holds no frame
+    count, the count. Each goes under the key the normal reads use, so they find it; a part that is cached already is not
+    measured again. Nothing is seeded when the picture is cached, or when the scenes and the count are cached (then the
+    picture alone is one pass, as before)."""
+    scenes_key, count_key = media.scenes_key(path, meta, threshold), media.frames_key(path)
+    counted = bool(video.get("frames")) or media.is_cached(cache, count_key)
+    if media.is_cached(cache, _picture_key(path)) or (media.is_cached(cache, scenes_key) and counted):
+        return
+    scenes = not media.is_cached(cache, scenes_key)
+    from .evidence import _reads_as
+    base = cache / f".{_picture_key(path)}-{uuid.uuid4().hex}"   # a staging name of the cache: what a crash leaves is pruned
+    try:
+        found = _decode(path, base, rate, meta["duration"] if scenes else None, threshold, _reads_as(path, video)[0],
+                        video.get("fps") or 0)
+    finally:
+        for leftover in cache.glob(base.name + ".*"):
+            leftover.unlink(missing_ok=True)
+    media._cached(cache, _picture_key(path), lambda _: {"kind": "profile_picture", **found["picture"]})
+    if scenes:
+        media._cached(cache, scenes_key, lambda _: found["scenes"])
+    if not counted:
+        media._cached(cache, count_key, lambda _: {"kind": "video_frames", "frames": found["frames"]})
+
+
+def _picture(path, cache, rate, total, cuts):
+    """({step_seconds, motion, luma, ...: one value per 0.5 s}, palette): cached apart from the profile. The motion of a step
+    leaves out the first frames of shots (cuts), which is why the per-frame motion is kept and the cuts are applied here."""
     from .evidence import _reads_as
     video = _video(media.info(path, cache))
-    sampled = max(round(rate / 2), math.ceil(total / PALETTE_FRAMES), 1)   # about two pictures a second
-
-    def build(base):
-        stats, colours = base.with_suffix(".stats.txt"), base.with_suffix(".rgb")
-        rgb = _reads_as(path, video)[0]
-        graph = (f"[0:v:0]split[a][b];[a]scale=320:-2:out_range=pc,format=yuv420p,signalstats,metadata=mode=print:file={stats.name}[c];"
-                 f"[b]select='not(mod(n,{sampled}))',scale={PALETTE_SIZE[0]}:{PALETTE_SIZE[1]},{rgb},format=rgb24[d]")
-        media._run([media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path), "-filter_complex", graph,
-                    "-map", "[c]", "-fps_mode", "passthrough", "-f", "null", "-", "-map", "[d]", "-fps_mode", "passthrough", "-f", "rawvideo", str(colours)],
-                   1800, cwd=cache)
-        steps = [{name: [] for name in PICTURE} for _ in range(math.ceil(Fraction(total) / rate / STEP))]
-        names, first_frames, frame = {f"lavfi.signalstats.{key}": name for name, key in PICTURE.items()}, {0, *cuts}, -1
-        with stats.open(encoding="ascii", errors="replace") as lines:
-            for line in lines:
-                if line.startswith("frame:"):
-                    frame = int(line[6:].split()[0])
-                    continue
-                key, _, value = line.partition("=")
-                name, step = names.get(key), int(Fraction(frame) / rate / STEP) if key in names else 0
-                if name and step < len(steps) and not (name == "motion" and frame in first_frames):
-                    steps[step][name].append(float(value))
-        if frame < 0:
-            raise ToolError("FFmpeg measured no frame of this file.")
-        # null: no frame of the step could be measured (for motion, a step holding only first frames of shots).
-        series = {name: [round(sum(step[name]) / len(step[name]), 1) if step[name] else None for step in steps] for name in PICTURE}
-        return {"kind": "profile_picture", "step_seconds": float(STEP), **series, "palette": _palette(colours.read_bytes())}
-
-    found = media._cached(cache, media._key(path, "profile_picture", threshold=threshold), build)
-    return {key: value for key, value in found.items() if key not in ("kind", "cached")}
+    found = media._cached(cache, _picture_key(path), lambda base: {"kind": "profile_picture", **_decode(
+        path, base, rate, rgb=_reads_as(path, video)[0])["picture"]})
+    steps = math.ceil(Fraction(total) / rate / STEP)
+    first_frames, sums, counts = {0, *cuts}, [0.0] * steps, [0] * steps
+    for frame, value in enumerate(found["motion_frames"]):
+        index = int(Fraction(frame) / rate / STEP)
+        if value is not None and frame not in first_frames and index < steps:
+            sums[index] += value
+            counts[index] += 1
+    series = {"motion": [round(sums[k] / counts[k], 1) if counts[k] else None for k in range(steps)]}
+    for name in PICTURE:
+        if name != "motion":
+            series[name] = (found[name] + [None] * steps)[:steps]
+    return {"step_seconds": float(STEP), **series}, found["palette"]
 
 
 def _summary(start, end, rate, cuts, beat_offsets, loudness, first_end, picture=None):
@@ -220,9 +304,10 @@ def _summary(start, end, rate, cuts, beat_offsets, loudness, first_end, picture=
                                           if start / rate <= first_end + k * STEP <= end / rate])}
     if picture:
         result["average_shot_seconds"] = round(float(seconds / result["shots"]), 2)
+        start_s, end_s = start / rate, end / rate
         for name in ("motion", "luma", "saturation"):
             spreads[name] = _spread([value for k, value in enumerate(picture[name])
-                                     if value is not None and start / rate <= k * STEP and (k + 1) * STEP <= end / rate])
+                                     if value is not None and (k + 1) * STEP > start_s and k * STEP < end_s])
     return {**result, **{key: value for key, value in spreads.items() if value}}
 
 
@@ -232,6 +317,8 @@ def profile(path, cache, threshold=None, music=None, sequences=(), picture=False
     meta = media.info(path, cache)
     video = _video(meta)
     rate = nominal_rate(video)
+    if picture:
+        _seed(path, cache, meta, video, rate, threshold)   # a cold picture is one decoding pass with the scenes and the count
     total, frames_source = media.video_frames(path, cache, video)
     has_audio = any(stream["type"] == "audio" for stream in meta["streams"])
     video_lead, audio_lead = leads(meta)
@@ -263,11 +350,13 @@ def profile(path, cache, threshold=None, music=None, sequences=(), picture=False
         else:
             measures["cut_to_beat"]["absent"] = grid[1]
         if has_audio:
-            first, series = _momentary(path, audio_lead)
+            first, series, integrated = _momentary(path, audio_lead)
             if series:
                 # ebur128 times count from the file's start too; value k ends at first_end + k * step from the first video frame.
                 tracks["loudness"] = {"step_seconds": float(STEP), "first_end_seconds": float((first + 1) * STEP - video_lead),
                                       "momentary_lufs": series}
+                if integrated is not None:
+                    tracks["loudness"]["integrated_lufs"] = integrated
             else:
                 measures["loudness"]["absent"] = "no 400 ms window of the sound was measured"
         else:
@@ -280,15 +369,15 @@ def profile(path, cache, threshold=None, music=None, sequences=(), picture=False
     # shape=2: frames counted, never estimated from the duration (frames_source), and the beat grid's covered span.
     # shape=3: decoded frames, not packets. shape=4: the file's own beats read over the sound's interval.
     # shape=5: beat coverage ends with the decoded audio even when stream duration is unknown.
-    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=5)
+    # shape=6: tracks.loudness.integrated_lufs, from the ebur128 pass that already runs.
+    key = media._key(path, "profile", threshold=threshold, music=_music_key(music), shape=6)
     result = {key: value for key, value in media._cached(cache, key, build).items() if key not in ("kind", "cached")}
     tracks = result["tracks"]
     offsets, loudness = tracks.get("cut_to_beat", []), tracks.get("loudness", {}).get("momentary_lufs", [])
     first_end = Fraction(str(tracks.get("loudness", {}).get("first_end_seconds", float(STEP))))
     seen = None
     if picture:
-        seen = _picture(path, cache, rate, total, tracks["cuts"], threshold)
-        palette = seen.pop("palette")
+        seen, palette = _picture(path, cache, rate, total, tracks["cuts"])
         tracks["picture"] = seen
         result["measures"]["picture"] = dict(PICTURE_MEASURE)
     summaries = {"whole": _summary(0, result["frames"], rate, tracks["cuts"], offsets, loudness, first_end, seen)}
