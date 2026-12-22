@@ -364,6 +364,10 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("psnr_db", same)
         cropped = self.evidence(kind="diff", path=str(left), at=[3], beside=beside, width=320, crop={"x": 0.5, "y": 0, "width": 0.5, "height": 1})
         self.assertGreater(cropped["ssim"], sheet["ssim"])               # the box is outside the crop
+        self.assertEqual((cropped["width"], cropped["height"]), (960, 360))
+        cropped_box = self.evidence(kind="diff", path=str(left), at=[3], beside=beside, width=320, crop={"x": 0, "y": 0, "width": 0.5, "height": 1})
+        self.assertEqual((cropped_box["width"], cropped_box["height"]), (960, 360))
+        self.assertLess(cropped_box["ssim"], sheet["ssim"])              # the box fills twice as much without black padding
         self.assertEqual([path.name for path in self.bridge.media_cache().iterdir() if path.name.startswith(".")], [])
 
     def test_scopes_and_diff_refuse_missing_or_foreign_arguments(self):
