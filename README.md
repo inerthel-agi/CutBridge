@@ -1,5 +1,7 @@
 # CutBridge
 
+![CutBridge for VEGAS Pro, with an illustrated editing timeline](assets/cutbridge-banner.jpg)
+
 CutBridge connects MCP-compatible agents to VEGAS Pro 23 on Windows.
 Codex, Claude Code, and Gemini CLI can inspect media, edit a timeline, save a
 project, and render through a local VEGAS extension.
