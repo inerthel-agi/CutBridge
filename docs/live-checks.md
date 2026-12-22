@@ -144,7 +144,7 @@ MCP server.
 ## Checks for connector 1.3.0 (batch, ripple, ducking)
 
 Run on 2026-12-22 (`docs/verification.md`): all passed, one after a fix. Run the
-first four again after a VEGAS update: `vegas_batch` relies on what
+first five again after a VEGAS update: `vegas_batch` relies on what
 `Project.Undo()` does, which no simulated test can prove. Use a disposable
 project and compare `revision` before and after.
 
@@ -152,11 +152,11 @@ project and compare `revision` before and after.
 |---|---|---|
 | Batch rollback | `vegas_batch`: `add_clips` on a new `video_track`, `set_transition` and `add_effect` on `"$0.0"`, then `add_effect` with an unknown parameter. Repeat with the Video FX window of a clip open. | `failed_step: 3`, `rollback: requested`, no `revision_after`; the next `get_project` has `expected_revision`, no new track. No freeze. |
 | Batch undo | The same without the last step, then one `vegas_undo_last`. | One undo entry; the first revision returns. |
-| Changes the revision must see | On a clip with pan/crop keyframes: read `revision`, change only their `interpolation` with `vegas_set_event_motion`; the same for a keyframed effect parameter. Then a batch that makes only that change and fails at its next step. **Open** (since the review of 2026-12-22). | A new `revision` each time; `rollback: requested` and the first revision back. |
+| Changes the revision must see | On a clip with pan/crop keyframes: read `revision`, change only their `interpolation` with `vegas_set_event_motion`; the same for a keyframed effect parameter. Then a batch that makes only that change and fails at its next step. | A new `revision` each time; `rollback: requested` and the first revision back. |
 | Ripple distance | `vegas_ripple` `delta: 1` on a clip at 4 s. | It starts at 5.000 s (`Timecode.Nanos` counts 100 ns units). |
 | Ripple after a split | Split a grouped picture and sound at one time, insert 1 s there, close it with `close_gap`. | The left halves stay, the right halves move; in step after both. |
 | Looks | The user watches bakes of `film_halation`, `film_grain`, `color_grade` and a LUT in motion, on their own footage. **Open.** | The user's verdict, recorded in `docs/effects.md`. |
-| Large timelines | A batch and a ripple on a project of 1000 or more events. **Open.** | Done within the job's time; record the duration. |
+| Large timelines | A batch and a ripple on a project of 1000 or more events. | Done within the job's time; under a second for a ripple of 1500 events (2026-12-22). |
 
 ## Checks for connector 1.0.0 (tally panel)
 

@@ -4,11 +4,21 @@
 
 Installed with VEGAS closed, on disposable projects with generated media. First
 DLL SHA-256 `0334ecfa4a9af88a5bd05e4fcfe4a64b256065db2006b02e82ab567a3f5c05db`,
-then `ed92221df16c...` with the group fix below. Later builds were not run in
-VEGAS: they change the text of a batch error and, after a review of the pull
-request, make the revision cover keyframe interpolation and smoothness and every
-track envelope with its curves. Before that, a failed batch whose only change
-was one of these was reported `not_needed` and stayed applied.
+then `ed92221df16c...` with the group fix below, then
+`e8dc3bb0f7d44962fb15a23adcda933134a89c2f74113bb265e32f1d80698f3f` after a review
+of the pull request.
+
+- **Revision after the review.** It now covers keyframe interpolation and
+  smoothness and every track envelope with its curves. Before, a failed batch
+  whose only change was one of these was reported `not_needed` and stayed
+  applied. In VEGAS, changing only the interpolation of a pan/crop, then of an
+  effect's keyframes, gave a new revision, and undo the first one; a batch that
+  made only that change and then failed was rolled back. A batch whose one
+  completed step changed nothing answered `unknown`, the timeline intact.
+- **Long timeline.** 1536 events and 500 envelope points: `get_project` and one
+  edit 0.2 s each, a ripple that moved 1534 events and every point 0.5 s, 41
+  steps in a batch 3.7 s, a batch that failed after such a ripple 0.6 s. Undo and
+  rollback exact each time.
 
 - **Batch rollback.** A batch that failed at its fourth step, after a new track,
   a clip, a transition and an effect: `rollback: requested`, and the next
@@ -40,9 +50,8 @@ was one of these was reported `not_needed` and stayed applied.
   refused with nothing queued; `duck` worked, and was refused past the end of
   the project, as 1.2.0 does.
 
-Not verified: the wider revision in VEGAS (`docs/live-checks.md`, connector
-1.3.0) and its cost on a long timeline; the looks judged by the user, in motion or on real footage; ripple
-on a project with many tracks or nested groups; a batch on a long project.
+Not verified: the looks judged by the user, in motion or on real footage; ripple
+on a project with many tracks or nested groups.
 
 ## Batch, ripple, looks, kits and audit, 2026-12-22 (CutBridge and connector 1.3.0, not released)
 
