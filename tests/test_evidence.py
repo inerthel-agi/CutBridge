@@ -29,6 +29,13 @@ def gray(path, chain, width, height, select=None):
     return [sum(data[k:k + size]) / size for k in range(0, len(data), size)]
 
 
+def labels(path, x=0):
+    """Only the bright digits on a dark source, so a matching background cannot hide a wrong number."""
+    data = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-vf", f"crop=24:16:{x}:ih-16,format=gray",
+                           "-f", "rawvideo", "-"], check=True, capture_output=True, timeout=30).stdout
+    return [{j for j, value in enumerate(data[i:i + 384]) if value > 140} for i in range(0, len(data), 384)]
+
+
 def pixels(path):
     """A still decoded to grey: (width, height, bytes)."""
     probe = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
@@ -128,12 +135,6 @@ class EvidenceTests(unittest.TestCase):
         # Match both the flat ramp and the actual digits against a full-rate clip.
         reference = self.evidence(**{**args, "frames": 20})
 
-        def labels(path):
-            data = subprocess.run([FFMPEG, "-v", "error", "-i", path, "-vf", "crop=24:16:0:ih-16,format=gray",
-                                   "-f", "rawvideo", "-"], check=True, capture_output=True, timeout=30).stdout
-            # Only the bright digits, so a matching background cannot hide a wrong number.
-            return [{j for j, value in enumerate(data[i:i + 384]) if value > 140} for i in range(0, len(data), 384)]
-
         digits = labels(reference["path"])
         shown = labels(review["path"])
         levels = gray(review["path"], "crop=iw:ih/2:0:0", 8, 4)
@@ -143,6 +144,104 @@ class EvidenceTests(unittest.TestCase):
             self.assertAlmostEqual(levels[k], source[index], delta=2)
             closest = min(range(20), key=lambda j: len(shown[k] ^ digits[j]))
             self.assertEqual(closest, index)
+
+    def test_slow_motion_keeps_each_picture_and_number_and_changes_only_playback_time(self):
+        args = dict(kind="clip", path=str(self.ramp), start_frame=70, frames=12, width=320)
+        normal = self.evidence(**args)
+        self.assertEqual(self.evidence(**args, speed=1)["path"], normal["path"])
+        digits = labels(normal["path"])
+        levels = gray(normal["path"], "crop=iw:ih/2:0:0", 8, 4)
+        paths = {normal["path"]}
+        for speed, rate in ((0.25, "15/2"), (0.5, "15/1")):
+            slow = self.evidence(**args, speed=speed)
+            paths.add(slow["path"])
+            self.assertEqual((slow["rate"], slow["source_rate"], slow["speed"], slow["audio"]), (rate, "30/1", speed, False))
+            meta = media.info(Path(slow["path"]), self.bridge.media_cache())
+            self.assertEqual([s["type"] for s in meta["streams"]], ["video"])
+            self.assertAlmostEqual(meta["duration"], 12 / (30 * speed), delta=0.001)
+            shown = labels(slow["path"])
+            self.assertEqual(len(shown), 12)
+            self.assertEqual([min(range(12), key=lambda j: len(d ^ digits[j])) for d in shown], list(range(12)))
+            for k, level in enumerate(gray(slow["path"], "crop=iw:ih/2:0:0", 8, 4)):
+                self.assertAlmostEqual(level, levels[k], delta=2)
+            self.assertTrue(self.evidence(**args, speed=speed)["cached"])
+        self.assertEqual(len(paths), 3)
+
+    def test_beside_repeats_the_slower_picture_and_its_own_number_through_the_last_frame(self):
+        right = make(self.root / "slower.mov", "24", [87, 90], seconds=4, audio=False)
+        beside = {"path": str(right), "start_frame": 84}
+        clip = self.evidence(kind="clip", path=str(self.ramp), start_frame=70, frames=15, width=321, beside=beside, speed=0.25)
+        self.assertEqual((clip["width"], clip["height"], clip["rate"]), (640, 180, "15/2"))
+        self.assertEqual(clip["beside"], {**beside, "source_rate": "24/1"})
+        # Compare actual glyphs with the same frame numbers on a single dark source.
+        digits = labels(self.evidence(kind="clip", path=str(self.ramp), start_frame=70, frames=26, width=320)["path"])
+        for x, expected in ((0, list(range(70, 85))), (320, [84 + k * 24 // 30 for k in range(15)])):
+            shown = labels(clip["path"], x)
+            self.assertEqual([70 + min(range(26), key=lambda j: len(d ^ digits[j])) for d in shown], expected)
+        levels = gray(clip["path"], "crop=160:40:400:10", 8, 4)
+        self.assertEqual([v > 120 for v in levels], [4 <= k < 8 for k in range(15)])
+
+    def test_beside_samples_fractional_rate_and_keeps_only_the_left_sound(self):
+        right = make(self.root / "faster.mov", "60000/1001", [16, 22], seconds=2)
+        left = delayed_sound(self.root / "left.mov")
+        clip = self.evidence(kind="clip", path=str(left), start_frame=15, frames=10, fps=10, width=160, audio=True,
+                             beside={"path": str(right), "start_frame": 10})
+        # Right indices 10, 15, 21, 27... The right kick at 0.25 s must not replace the left tone.
+        self.assertEqual(clip["beside"]["source_rate"], "60000/1001")
+        self.assertEqual([v > 120 for v in gray(clip["path"], "crop=80:20:200:10", 4, 2)], [k == 2 for k in range(10)])
+        self.assertAlmostEqual(first_loud(clip["path"], 0.05), 0.3, delta=0.02)
+        silent = self.evidence(kind="clip", path=str(self.late), start_frame=59, frames=2, width=160, audio=True,
+                               beside={"path": str(right), "start_frame": 0})
+        self.assertFalse(silent["audio"])
+        self.assertEqual([v > 120 for v in gray(silent["path"], "crop=80:20:40:10", 4, 2)], [False, True])
+
+    def test_beside_fits_both_display_shapes_and_crops_both(self):
+        left = white_source(self.root / "left-white.mp4", "160x90")
+        wide = white_source(self.root / "wide.mp4", "160x90", "2/1")
+        args = dict(kind="clip", path=str(left), start_frame=0, frames=2, width=320, beside={"path": str(wide), "start_frame": 0})
+        clip = self.evidence(**args)
+        self.assertEqual(white_box(clip["path"], 400, 0, 240, 180), (240, 90))
+        cropped = self.evidence(**args, crop={"x": 0, "y": 0, "width": 0.5, "height": 1})
+        self.assertEqual(white_box(cropped["path"], 0, 0, 320, 150), (160, 150))
+        self.assertEqual(white_box(cropped["path"], 400, 0, 240, 180), (240, 180))
+
+    def test_beside_cache_tracks_the_other_file_and_start(self):
+        right = make(self.root / "alternate.mov", "30", [10], seconds=1, audio=False)
+        args = dict(kind="clip", path=str(self.ramp), start_frame=10, frames=4, width=160, fps=10, audio=True)
+        normal = self.evidence(**args)
+        self.assertEqual(Path(normal["path"]).stem, media._key(self.ramp, "evidence_clip", start=10, frames=4, width=160,
+                                                               fps=10, audio=True, crop=None, seek=2, sync=2))
+        beside = {"path": str(right), "start_frame": 0}
+        first = self.evidence(**args, beside=beside)
+        self.assertTrue(self.evidence(**args, beside=beside)["cached"])
+        moved = self.evidence(**args, beside={**beside, "start_frame": 1})
+        other = self.evidence(**args, beside={**beside, "path": str(self.ramp)})
+        os.utime(right, (right.stat().st_atime, right.stat().st_mtime + 10))
+        changed = self.evidence(**args, beside=beside)
+        self.assertEqual(len({c["path"] for c in (normal, first, moved, other, changed)}), 5)
+
+    def test_beside_and_speed_refusals_precede_encoding(self):
+        beside = {"path": str(self.ramp), "start_frame": 0}
+        args = dict(kind="clip", path=str(self.ramp), start_frame=0, frames=2)
+        invalid = [{"speed": v} for v in (0, -1, 0.75, 2, True, "0.5", float("nan"))]
+        invalid += [{"speed": 0.5, "audio": True}, {"speed": 0.25, "fps": 30}]
+        invalid += [{"beside": v} for v in ({}, {"path": str(self.ramp)}, {**beside, "path": "relative.mov"},
+                                            {**beside, "start_frame": -1}, {**beside, "start_frame": 1.5}, {**beside, "start": 0})]
+        with patch("cutbridge.media._run", side_effect=AssertionError("unexpected probe or encode")):
+            for options in invalid:
+                with self.subTest(options=options), self.assertRaisesRegex(ToolError, "speed|beside"):
+                    self.evidence(**args, **options)
+            for kind in (dict(kind="cuts", cuts=[10]), dict(kind="score")):
+                for option in (dict(beside=beside), dict(speed=1)):
+                    with self.assertRaisesRegex(ToolError, "got beside|got speed"):
+                        self.evidence(path=str(self.ramp), **kind, **option)
+        original = media.info(self.ramp, self.bridge.media_cache())
+        variable = {"duration": 1, "streams": [{"type": "video", "fps": 30, "variable_rate": True}]}
+        with patch("cutbridge.media._run", side_effect=AssertionError("unexpected encode")):
+            with self.assertRaisesRegex(ToolError, "beside: Frames"):
+                self.evidence(**args, fps=10, beside={**beside, "start_frame": 175})
+            with patch("cutbridge.media.info", side_effect=[original, variable]), self.assertRaisesRegex(ToolError, "beside: .*variable"):
+                self.evidence(**args, beside=beside)
 
     def test_fractional_source_rate_does_not_round_to_a_fixed_stride(self):
         source = make(self.root / "ntsc.mov", "60000/1001", [6, 12], seconds=1, audio=False)

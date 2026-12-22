@@ -16,9 +16,16 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
   and loudness when the audio is too short for a beat grid.
 - CutBridge recomputes cached profiles and evidence scores on first use
   to avoid reusing incorrect beat coverage.
-- The [editing guides](docs/editing/ROUTER.md) explain how to check energy
-  shifts by ear, review pacing at a lower frame rate and verify exact cuts
-  at the source rate. They also cover exposure flashes and vignette shading.
+- `cutbridge_evidence` clips accept `beside: {path, start_frame}` for
+  side-by-side review. Each side shows its own frame number at the same
+  elapsed time. Only the left file supplies audio.
+- Set `speed` to `0.25` or `0.5` to slow every primary frame for cut and
+  flash inspection. Omit `fps` and leave audio off. Existing clip cache
+  keys still work without the new options.
+- The [editing guides](docs/editing/ROUTER.md) cover music sections across
+  genres, exposure flashes and vignette shading. Gate 3 requires a
+  chronological watch log with frame-specific observations and separate
+  muted and sound passes on key sequences.
 
 ## 1.1.0 (2026-12-20)
 

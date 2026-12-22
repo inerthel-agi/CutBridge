@@ -27,6 +27,7 @@ PATH = {**TEXT, "description": "Absolute local path."}
 TIME = {"type": "number", "minimum": 0, "maximum": MAX_SECONDS}
 DURATION = {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_SECONDS}
 INDEX = {"type": "integer", "minimum": 0, "maximum": 100000}
+FRAME = {"type": "integer", "minimum": 0, "maximum": 2147483647}
 TRACK = {"type": "integer", "minimum": 0, "maximum": 31}
 BOOL = {"type": "boolean"}
 EVENT_ID = {"type": "string", "pattern": "^[0-9]{1,19}$",
@@ -221,14 +222,15 @@ TOOLS = [
          "intention adds sequence summaries. region_start places frame 0 in timeline seconds. Poll background jobs.",
          obj({"path": PATH, "threshold": {"type": "number", "minimum": 0, "maximum": 100}, "music": obj({"path": PATH, "start": TIME}, ("path",)),
               "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "background": BOOL}, ("path",))),
-    tool("cutbridge_evidence", "Cache files only, labelled by source frame (first decoded = 0). clip: up to 600 output frames from "
-         "start_frame, optional fps up to source rate, audio and crop. cuts: 2*around+1 frames per cut, up to 12 cuts. "
-         "score: cuts, beats and loudness above shot thumbnails.",
+    tool("cutbridge_evidence", "Cached files labelled by source frame (from 0). clip: up to 600 output frames, fps up to source rate, crop, beside by elapsed time, "
+         "left audio only. Slow speed excludes fps and audio. cuts: 2*around+1 per cut. score: cuts, beats, loudness and shots.",
          obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score"]}, "path": PATH,
-              "start_frame": {"type": "integer", "minimum": 0, "maximum": 2147483647}, "frames": {"type": "integer", "minimum": 1, "maximum": 600},
+              "start_frame": FRAME, "frames": {"type": "integer", "minimum": 1, "maximum": 600},
+              "beside": obj({"path": PATH, "start_frame": FRAME}, ("path", "start_frame")),
+              "speed": {"type": "number", "enum": [0.25, 0.5, 1], "default": 1},
               "fps": {"type": "integer", "minimum": 1, "maximum": 30},
               "width": {"type": "integer", "minimum": 160, "maximum": 960}, "audio": BOOL, "crop": CROP,
-              "cuts": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "integer", "minimum": 0, "maximum": 2147483647}},
+              "cuts": {"type": "array", "minItems": 1, "maxItems": 12, "items": FRAME},
               "around": {"type": "integer", "minimum": 1, "maximum": 4}, "threshold": {"type": "number", "minimum": 0, "maximum": 100},
               "music": obj({"path": PATH, "start": TIME}, ("path",))}, ("kind", "path"))),
     tool("cutbridge_memory", "The user's own feedback, kept per user (CUTBRIDGE_MEMORY, else memory/ beside the mailbox), never your inference: "
@@ -451,6 +453,8 @@ def validate(value, schema, label="arguments"):
             finite = False
         if not finite:
             raise ToolError(f"{label} must be a finite {kind}")
+        if "enum" in schema and value not in schema["enum"]:
+            raise ToolError(f"{label} must be one of: {', '.join(map(str, schema['enum']))} (got {_shown(value)})")
         if kind == "integer" and isinstance(value, float):
             # 2.0 is accepted and becomes 2; 2.5 and 1e300 are refused.
             if not value.is_integer() or abs(value) > 2**53:
@@ -645,7 +649,7 @@ def validate_tool(name, arguments):
             raise ToolError("arguments.region_start places the intention's sequences; pass intention too")
     elif name == "cutbridge_evidence":
         absolute_path(arguments["path"], file=True, label="arguments.path")
-        allowed = {"clip": {"start_frame", "frames", "fps", "width", "audio", "crop"}, "cuts": {"cuts", "around"},
+        allowed = {"clip": {"start_frame", "frames", "fps", "width", "audio", "crop", "beside", "speed"}, "cuts": {"cuts", "around"},
                    "score": {"threshold", "music"}}[arguments["kind"]]
         needed = {"clip": {"start_frame", "frames"}, "cuts": {"cuts"}, "score": set()}[arguments["kind"]]
         extra, missing = arguments.keys() - allowed - {"kind", "path"}, needed - arguments.keys()
@@ -653,6 +657,10 @@ def validate_tool(name, arguments):
             raise ToolError(f"kind {arguments['kind']} takes {', '.join(sorted(needed))}{' and optional ' if allowed - needed else ''}"
                             f"{', '.join(sorted(allowed - needed))} (got {', '.join(sorted(extra)) or 'no ' + ', '.join(sorted(missing))})")
         validate_crop(arguments.get("crop"), "arguments.crop")
+        if "beside" in arguments:
+            absolute_path(arguments["beside"]["path"], file=True, label="arguments.beside.path")
+        if arguments.get("speed", 1) != 1 and (arguments.get("audio") or "fps" in arguments):
+            raise ToolError("For slow speed, omit fps and set audio to false to inspect every source frame silently.")
         if "music" in arguments:
             absolute_path(arguments["music"]["path"], file=True, label="arguments.music.path")
     elif name == "cutbridge_frame_sheet":

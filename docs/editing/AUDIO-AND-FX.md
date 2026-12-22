@@ -22,6 +22,23 @@ Build audio on separate tracks with clear priority:
    abruptly mid-bar. Duck under speech with `vegas_set_audio` volume envelopes
    (around -18 dB under voice) and let it swell back up in pauses and endings.
 
+### Map the music in any genre
+
+Run `cutbridge_beat_grid(energy: true)` on at least 10 seconds of the music
+track. Compare `full_db` and `low_db` across complete four-beat groups in
+`bars`. Each `shifts` entry marks a change of at least 6 dB in either band.
+Listen on both sides. A bass entrance may mark a new section or a single
+accent. The grid assumes steady tempo and starts on a detected beat, which
+may fall mid-bar. Confirm phrasing and downbeats by ear, including quieter
+changes the threshold missed. Record confirmed `music_section` boundaries
+in `material` and translate file times to timeline markers.
+
+Compare sketches or a before/after with `cutbridge_evidence` (`kind: "clip"`,
+`beside: {path, start_frame}`). Match the same musical cue on each side.
+With `audio: true` only the left mix plays. Audition the other mix separately.
+For a flash or hit, omit `fps` and inspect the picture at `speed: 0.25` or
+`0.5` with audio off. Return to normal speed with sound for the timing decision.
+
 ### High-leverage sound habits
 
 - **J-cuts and L-cuts**: edit audio and video events independently
@@ -37,6 +54,27 @@ Build audio on separate tracks with clear priority:
   `cutbridge_profile` / `cutbridge_evidence` (`kind: "score"`). A healthy mix
   breathes; a flat brick has no contrast. Run `cutbridge_master_audio` (default
   -14 LUFS, -1 dBTP) as the final audio step on the finished render.
+
+### Audio endpoint recovery
+
+On [VEGAS Pro 23 build 302](../verification.md#audio-endpoint-follow-up-same-build-and-fixture),
+the AVC NVENC template cut sound short by a variable amount. If the mix
+should continue through the last frame, render the same region to a new
+48 kHz stereo PCM WAV with the same export approval rules. Check the WAV
+against known cues and the intended ending. If AAC import already shifted
+the mix, resolve that first using a PCM decode of the affected source in
+a separate project copy. Preserve the edit and its mix.
+
+For a verified stereo mix, copy the video and encode the WAV into a new MP4.
+Use the actual paths and leave the original intact.
+
+```powershell
+ffmpeg -n -i render.mp4 -i mix.wav -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -movflags +faststart repaired.mp4
+```
+
+Recheck the output with `cutbridge_check_render`, compare stream endpoints
+and verify the sync cues and tail. Padding a truncated track with silence
+cannot recover the lost sound. Avoid applying a fixed 65 ms shift.
 
 ## 2. Engine routing: VEGAS vs. GLSL shaders vs. PNG graphics
 

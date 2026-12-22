@@ -29,6 +29,10 @@ Record failures as `evaluation` findings with `register: "technical"`.
   - `cutbridge_detect` (`kind: "scenes"`): every planned cut lands within a
     frame; zero unintended `short_shots` (1–2 frame flash frames).
   - `cutbridge_detect` (`kind: "silence"`): zero unplanned audio holes.
+  - If sound should reach the last frame, compare `start_time + duration`
+    for the first audio and video streams in `cutbridge_media_info`. Check
+    a known sync cue too. A short AAC stream can pass the render check.
+    See [audio endpoint recovery](AUDIO-AND-FX.md#audio-endpoint-recovery).
   - `cutbridge_compare`: verify key moments (first frame of major shots, kills,
     titles) match their planned source frame (`offset` within 1 frame, `weak`
     false where applicable).
@@ -72,15 +76,33 @@ local clips for human review. Mark this gate incomplete.
   call `cutbridge_evidence` with the source `path`, `kind: "clip"`,
   `start_frame: 0`, `frames: 600`, `fps: 15` and `audio: true`. Stay within the
   source rate and 600 output frames (60 s at 10 fps, 40 s at 15 fps).
-  **Omit `fps`** for a second pass around exact cuts, flashes and 1–2 frame
-  hits. Sampled clips can skip them entirely.
-- **Watch the rendered video** (respecting `media_transfer`) and critique it as
-  a devil's advocate, citing exact burned-in frame numbers (`frame N`):
-  - Which passage drags or could lose 20% of its length without losing meaning?
-  - Where does a cut feel 1–3 frames early or late despite matching a beat?
-  - What looks generic or over-edited?
-  - Is every title, subtitle, and subject readable in motion (including after
-    any RIFE interpolation)?
+- **Watch each key sequence of the render twice** at normal speed. Watch
+  muted first. Follow the story and eye-trace across each cut. Check where
+  attention lands and whether subjects, titles and subtitles stay readable
+  in motion, including after interpolation. Then replay with sound. Check
+  impact timing, whether J-cuts anticipate the right action, where L-cuts
+  trail off and whether music or effects mask a word. Flag any pass you
+  could not perform.
+- **Before approving the edit, write a chronological watch log** that another
+  viewer can check against the render. Identify the version and pass. Use
+  `[frames A–B]` from the burned-in numbers for each observation. Describe
+  what changed on screen or in sound, its effect on the viewer and the exact
+  defect or doubt to test. Generic praise cannot pass this gate. If a concern
+  does not hold up, record what you checked and what ruled it out. Never
+  invent a defect. Consider where a passage could lose 20% without losing
+  meaning, an effect distracts or a cut feels 1–3 frames late despite landing
+  on the beat. A watch log might include these two entries.
+  - `[frames 410–425] Muted` — My eye follows the hand right. The name
+    appears left at 420 and disappears at 425 before I finish reading it.
+  - `[frames 420–438] Sound on` — The incoming voice starts at 420. The
+    outgoing applause covers the first syllable. Try ending the L-cut earlier.
+- **Recheck the doubt.** Use `beside: {path, start_frame}` on a clip to
+  compare A/B sketches or a before/after render from matching actions. Cite
+  each side's numbers. Only the left plays sound, so audition each mix separately.
+  For a cut, flash or 1–2 frame hit, put the suspect version on the left,
+  **omit `fps`** and use `speed: 0.25` or `0.5` with audio off. Sampled clips
+  can skip the hit entirely. Replay at normal speed with sound to judge sync
+  and record whether the fix worked.
 - **Blind review**. Use `evaluator.blind: true` only for an independent
   evaluator isolated from the editor's chat and reasoning. Share only the
   brief, sealed intention and permitted evidence files. Another model needs

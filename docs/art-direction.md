@@ -260,7 +260,7 @@ the bottom left; no file path is burned in.
 
 | `kind` | Arguments | File |
 |---|---|---|
-| `clip` | `start_frame`, `frames` (≤ 600), `fps`?, `width`? (160 to 960, default 480), `audio`?, `crop`? | An MP4 at the source rate by default. With `audio`, sound keeps its timing, including a delayed start. |
+| `clip` | `start_frame`, `frames` (≤ 600), `fps`?, `width`? (160 to 960, default 480), `audio`?, `crop`?, `beside`?, `speed`? | An MP4 at the source rate by default. With `audio`, sound keeps its timing, including a delayed start. |
 | `cuts` | `cuts` (≤ 12 frame numbers), `around`? (1 to 4, default 2) | A JPEG, one row per cut: the cut frame in the middle, moved inside the file near its edges |
 | `score` | `threshold`?, `music`? | A PNG of the profile over the picture's length (frames / rate): cuts as white lines; along the top, a lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from -70 to 0 LUFS where it was measured; above the middle frame of up to 16 shots |
 
@@ -271,9 +271,36 @@ fps: 10, audio: true` covers 60 seconds from second 3, labelled 90, 93, 96
 and so on. The whole interval must fit in the video. The reply gives the
 output `rate` and, when `fps` is set, the original `source_rate`.
 
-Output frame `k` shows source frame `start_frame + floor(k * source_rate / fps)`.
-Short flashes and cuts can fall between samples. Omit `fps` to check the
-surrounding frames at the source rate.
+**Compare two ranges.** For A/B sketches or a before/after, set
+`beside: {path, start_frame}`. Both fields are required. Give an absolute
+path to a constant-rate video and a zero-based frame number in that file.
+Both ranges may come from the same file. Align the starts on the same action.
+
+```json
+{"kind":"clip","path":"D:\\Edits\\A.mp4","start_frame":90,"frames":60,
+ "beside":{"path":"D:\\Edits\\B.mp4","start_frame":72},"width":320,"audio":true}
+```
+
+The left picture sets the review rate unless you pass `fps`. On each side,
+output frame `k` shows `start_frame + floor(k * source_rate / review_rate)`
+using that side's own start and rate. For 30 fps A and 24 fps B above, the
+first three pairs read 90/72, 91/72 and 92/73. Both videos must cover the
+whole two seconds. Each side has its own bottom-left label. The reply adds
+`beside` with the right path, start frame and `source_rate`.
+
+`width` applies per side and rounds down to even. Both pictures fit equal
+panels at the left video's display aspect, with padding where needed.
+`crop` applies the same fractions to both pictures before fitting.
+Only the left file supplies audio. Review the other mix separately.
+
+**Inspect a cut or flash.** Omit `fps` to retain every left frame. Set
+`speed` to `0.5` or `0.25` for silent slow motion. Both refuse `audio: true`
+and explicit `fps`. The default is `1`. Playback slows after matching the
+pictures, so the labels and frame count stay the same. For example, 30
+frames at 30 fps play for four seconds at `speed: 0.25` (`rate: "15/2"`).
+The reply includes `speed` and `source_rate` for slow motion. A faster
+right video can skip frames. Put the version under inspection on the left.
+Replay with sound at normal speed to judge sync.
 
 A finding cites what an evaluator reads on screen: `{kind: "frame", ref:
 "frame 930"}`.
@@ -422,10 +449,11 @@ that value, and `case` names it; anything else is `by: "agent"`.
 The decision goes in the journal: `kind: decision`, `refs` (the intention and
 the proposal), `revision` (the timeline revision after the change).
 
-**Comparing variants.** Show each variant at the same times: a
-`cutbridge_frame_sheet` whose labels are the sketch ids, or
-`cutbridge_fx_preview` with `beside` for an effect against the untouched
-source. Record the preference in words in an appraisal's `comparison {pair,
+**Comparing variants.** Watch sketches together with `cutbridge_evidence`
+and `beside` (starts in frames). Use `cutbridge_frame_sheet` with sketch IDs
+for stills or `cutbridge_fx_preview` with `beside` (starts in seconds) for
+an effect against the untouched source. Follow the muted and sound passes
+in [Gate 3](editing/DONE-CHECKS.md). Record the preference in words in an appraisal's `comparison {pair,
 preference}`. Technical measures (findings, `register: technical`), coherence
 with the intention (`register: coherence`) and appreciation (appraisals, in
 words) stay in three separate registers; no measure becomes a score.

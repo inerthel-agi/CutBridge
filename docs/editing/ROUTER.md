@@ -58,8 +58,11 @@ and entry text with the actual location, media and recipient.
 
 1. **Macro scan (cheap)**: `cutbridge_list_media`, `vegas_probe_media` /
    `cutbridge_media_info`, `cutbridge_contact_sheet`, `cutbridge_detect`
-   (`scenes` / `silence`), `cutbridge_audio_levels`, `cutbridge_beat_grid`, and
-   `cutbridge_transcribe` (when speech matters).
+   (`scenes` / `silence`), `cutbridge_audio_levels` and `cutbridge_transcribe`
+   (when speech matters). For music in any genre, use
+   `cutbridge_beat_grid(energy: true)` on the track. Listen around changes in
+   `bars` and `shifts` to confirm real sections before marking the timeline.
+   Keep unheard boundaries provisional.
 2. **Motion review**. If you can watch video, watch candidate moments and
    references. Review whole sequences for pacing and energy in 30–60 s clips
    at 10–15 fps. For a 60 s review from the start, call `cutbridge_evidence`
@@ -69,7 +72,9 @@ and entry text with the actual location, media and recipient.
    source frames. Set `frames` to seconds × review fps, up to 600 output frames
    (40 s at 15 fps or 60 s at 10 fps). Keep the interval inside the file.
    For exact cuts, flashes, sync or 1–2 frame hits, **omit `fps`** and inspect
-   the surrounding source frames. Cite the burned-in source numbers.
+   the surrounding source frames. Use silent `speed: 0.25` or `0.5` to resolve
+   a brief hit, then replay at normal speed with sound to check sync.
+   Cite the burned-in source numbers.
 3. Record selected moments, music sections, source limits and measured
    reference traits (`kind: "reference_trait"`) in a `material` document.
 
@@ -94,8 +99,10 @@ Pick the primary playbook and read it before planning:
 2. In guided mode, have the user validate candidate directions before
    sketching. When allowed, build a **6–12 second sketch** on a strong moment.
    Compare variants in one region render when possible. Each stored sketch
-   counts against the budget, even when variants share a render. Review the
-   result under the [media permissions](#media-permissions). Without sketches,
+   counts against the budget, even when variants share a render. Compare
+   sketches with `cutbridge_evidence` (`kind: "clip"`, `beside: {path, start_frame}`).
+   Align matching actions, even within one file. Review the result under the
+   [media permissions](#media-permissions). Without sketches,
    decide from the brief and available proposals.
 3. In **autonomous** mode, choose the direction and journal the decision.
    In **collaborative** mode, show the available options for the user to choose.
@@ -126,9 +133,9 @@ Pick the primary playbook and read it before planning:
    with `supersedes` to update an existing proposal. Journal the decision
    with the intention and current proposal IDs.
 4. After each major sequence, run the **Watch -> React -> Diagnose -> Fix** loop
-   on `cutbridge_evidence` (`kind: "clip"`, `audio: true`) and cite exact
-   burned-in frame numbers (`{kind: "frame", ref: "frame 930"}`) for perceived
-   timing, eye-trace, readability in motion, and emotional energy.
+   on `cutbridge_evidence` (`kind: "clip"`). Watch muted first, then with
+   `audio: true`. Keep the chronological [Gate 3 watch log](DONE-CHECKS.md)
+   and cite burned-in frame numbers (`{kind: "frame", ref: "frame 930"}`).
 
 ## 6. Done-checks, delivery, and gardener loop
 

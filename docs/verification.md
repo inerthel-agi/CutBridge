@@ -1,5 +1,74 @@
 # Verification record
 
+## Video review, live check 2026-12-20 (CutBridge 1.2.0, VEGAS Pro 23 build 302)
+
+Installed the local connector with VEGAS closed and started it with
+`Start-Vegas.ps1`. The heartbeat and local DLL matched SHA-256
+`15af80aa294d5aa9058f2b6828e953b2859a28265918e780cc87bbb86162d186`.
+`python scripts/smoke-vegas.py` passed the connection check. The attached
+MCP client still advertised the previous evidence schema. A fresh stdio
+server reported `restart_needed: false` and exposed both new fields.
+
+- **Live VEGAS.** Added a generated 360-frame motion and audio fixture to
+  an empty project. Preflight found no problems or warnings. The approved
+  AVC 1080p 29.97 NVENC render completed without warnings. Undo of the
+  fixture insertion restored the starting revision, zero tracks and zero
+  events. No project was saved.
+- **Render measurements.** `cutbridge_check_render` returned `ok: true`
+  with 360 frames at 30000/1001 fps, zero decode errors and no black
+  intervals. The flash landed at frame 90 and the cut at 180 (6.006 s).
+  The export measured −27.4 LUFS and −11.1 dBFS true peak. Its AAC stream
+  ended at 11.947 s, about 65 ms before the 12.012 s picture ended. The
+  10 fps review retained that audio endpoint. See the controlled exports below.
+- **Evidence through fresh MCP and FFmpeg.** Compared render frame 75
+  onward with a 4:3 reference starting at frame 60 at 24000/1001 fps.
+  At 1× and 0.25× the 960×270 pairs showed the flash at tick 15 on the
+  left and ticks 15–16 on the right. The 1× audio matched the render
+  (0.9999 correlation at zero lag over 0.98 s). The silent 30-frame clips
+  lasted 4.004 s at 0.25× and 2.002 s at 0.5×. The latter crossed the cut
+  at tick 15. All 150 labels matched independently numbered FFmpeg
+  references by decoded luma. Repeating the quarter-speed request hit
+  the cache. Slow audio, slow sampling and a short right range were refused.
+- **Music energy.** The rendered test pulses produced 120.05 BPM, five
+  complete groups and a shift at 6.275 s (+8.4 dB full, +12.6 dB low).
+
+Scope was the release's video review workflow. No subjective playback,
+personal footage or full historical connector regression matrix was tested.
+
+### Audio endpoint follow-up (same build and fixture)
+
+CutBridge passed the same 360-frame range to `Project.Render` for each
+template and moved the completed file without transcoding it. Both events
+started at zero and lasted 12.012 s (576,576 samples at 48 kHz). Repeating
+the AVC NVENC export reproduced all 560 AAC packets. A 6.006 s region
+starting at 3.003 s produced 5.930667 s of AAC, a different gap.
+
+To separate input and output timing, decoded the source AAC to a 48 kHz
+PCM WAV limited to 576,576 samples. Replaced only the test audio with
+that WAV in a second test project state. Both inputs gave the same output
+lengths. Offsets below compare the PCM-input exports with the source
+waveform at three pulse onsets. Positive values mean later sound.
+
+| VEGAS template | Audio samples | Duration | Waveform offset |
+|---|---:|---:|---:|
+| Wave 48 kHz 24-bit stereo PCM | 576,575 | 12.011979 s | 0 |
+| AVC Internet HD 1080p 29.97 fps | 576,512 | 12.010667 s | +44.000 ms |
+| Same AVC preset with NVENC | 573,440 | 11.946667 s | −21.333 ms |
+
+The 65.333 ms stream shortfall follows the VEGAS NVENC export path. The
+test does not isolate a particular encoder or muxer component. Importing
+the original AAC also delayed the WAV output by 2,048 samples relative to
+the PCM input. The original MP4 therefore played the pulses 21.333 ms late.
+The CPU template improved the endpoint but did not restore sync.
+
+With the aligned WAV mix and copied NVENC video, FFmpeg reported 12.012 s
+for both streams. The H.264 bitstream was byte-identical. Pulse offsets
+were zero and correlation with the source over the final 3,136 samples
+was 0.9998. The 10 fps, 120-frame review held 12.000 s of each stream.
+All render checks passed, including the original short audio. The check
+does not guarantee matching stream endpoints. Both test insertions were
+undone and the initial empty timeline revision was verified each time.
+
 ## Tally panel, connector 1.0.0, design-preview build 2026-12-06 (not in VEGAS)
 
 The CutBridge window was redrawn (state band, agent-to-project rail, two-column body). Not installed and not seen in
