@@ -131,7 +131,9 @@ what a check shows.
 
 ## Checks for the storage changes (1.2.0, Python side only)
 
-Offline tests only so far. The connector is unchanged; restart the MCP server.
+Run on 2026-12-22 from the command line (`docs/verification.md`); the first row
+is still open for each packaged client. The connector is unchanged; restart the
+MCP server.
 
 | Check | How | Expected |
 |---|---|---|

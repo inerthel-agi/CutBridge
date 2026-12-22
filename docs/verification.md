@@ -1,5 +1,36 @@
 # Verification record
 
+## Storage and review tools, live check 2026-12-22 (CutBridge 1.2.0, VEGAS Pro 23 build 302)
+
+Reinstalled the connector with VEGAS closed (`-Uninstall`, then install) and
+started VEGAS with `Start-Vegas.ps1`. The heartbeat and the installed DLL match
+SHA-256 `046eed4f2d1bddf8d0b85b4aae1bd605e2b5da8cb7c04b4a31b14b3e8cc1a3a9`.
+Every call went through `python` on the current sources, on generated media in
+a disposable project; pictures were measured, not opened (`media_transfer:
+none`).
+
+- **Cache.** VEGAS wrote two snapshots and an `Invert` preview in
+  `CutBridge\cache` of the profile; the server read them back (luma spread over
+  20, SSIM 0.015 against the reference). The preview left the revision
+  unchanged. `add_clips` and `replace_media` refused a cached snapshot.
+- **Outputs.** `save_project` and `render` into `work/` of this checkout were
+  refused and wrote nothing. A save to a missing `exports` folder created it.
+  The user approved the render in the panel: 7.9 s, 1080x1920,
+  `check_render` `ok: true`.
+- **Review tools on that render.** One cut at frame 120, as built; `step.rgb`
+  111.4 across it; `diff` against the source frame gave SSIM 0.9854 and
+  38.7 dB; `scopes`, `score` with motion and the HTML report were written.
+- **Guides on a VEGAS snapshot** changed only the reserved top, right and
+  bottom of the 9:16 picture, not its centre nor the grey bars.
+- **Old cache.** A saved project whose media is a snapshot of
+  `work/media-cache` reopened without a dialog and drew it. The folder kept its
+  581 files. A copy of an older edit was refused before opening: one of its
+  recordings had been moved. The open project stayed as it was.
+
+Not verified: snapshots through a packaged client (Codex, Claude) after its
+server restarts; a render over the size of the cache; keyboard or screen
+reader use of the report.
+
 ## Review and measurement tools, 2026-12-22 (CutBridge 1.2.0, connector unchanged)
 
 Simulated and offline only: **nothing was run in VEGAS**.
