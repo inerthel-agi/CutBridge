@@ -49,7 +49,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="Print connector status; exit 0 if ready, busy or rendering, else 2")
     mode.add_argument("--diagnose", action="store_true", help="Print a redacted Markdown report to paste into a bug report")
+    mode.add_argument("--storage", action="store_true", help="Print what CutBridge keeps on disk: media cache, mailbox, largest entries of work/")
     mode.add_argument("--call", metavar="TOOL", help="Call a tool for local diagnostics")
+    parser.add_argument("--folder", action="append", default=[], metavar="DIR",
+                        help="With --storage: also list the temporary files CutBridge left in this output folder (repeatable, not recursive)")
+    parser.add_argument("--clean", action="store_true",
+                        help="With --storage: delete expired cache files, and in each --folder CutBridge's temporary files older than a day")
     parser.add_argument("--arguments", default="{}", metavar="JSON", help="JSON object for --call")
     parser.add_argument("--arguments-file", metavar="FILE", help="Read the --call arguments from a UTF-8 JSON file")
     parser.add_argument("--wait", action="store_true", help="With --call: poll the queued job; exit 0 completed, 1 failed, 2 unresolved")
@@ -63,6 +68,8 @@ def main():
     options = parser.parse_args()
     if not 0 <= options.wait_default <= 50:
         parser.error("--wait-default must be between 0 and 50")
+    if (options.folder or options.clean) and not options.storage:
+        parser.error("--folder and --clean need --storage")
     if options.media_transfer:
         os.environ["CUTBRIDGE_MEDIA_TRANSFER"] = options.media_transfer
     # Error text can contain any character; never let a legacy console code page raise while reporting.
@@ -77,6 +84,9 @@ def main():
                 return 0
             result = bridge.status()
             code = 0 if result["state"] in READY_STATES else 2
+        elif options.storage:
+            from .storage import storage
+            result = storage(Bridge(options.home, create=False), options.folder, options.clean)
         elif options.call:
             bridge = Bridge(options.home)
             result = bridge.call(options.call, parse_arguments(options))

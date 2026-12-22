@@ -106,6 +106,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `CUTBRIDGE_HOME` | Path | Project `work/bridge` | Shared mailbox. Use the same value for the agent and VEGAS, on a local disk outside AppData. |
 | `CUTBRIDGE_OUTPUT_ROOT` | Path | None | Confines every output path (render, save, download), even with `overwrite=true`. Unless `CUTBRIDGE_CACHE_DIR` is set, frames and contact sheets are then generated in its `cutbridge-media-cache` folder. The mailbox (`CUTBRIDGE_HOME`) is not moved. |
 | `CUTBRIDGE_CACHE_DIR` | Path | `%USERPROFILE%\CutBridge\cache` | Media cache: frames, sheets, snapshots and measurements, 512 MiB at most. Must be outside the CutBridge folder; keep it outside AppData. |
+| `CUTBRIDGE_CACHE_DAYS` | Whole number, 0 to 3650 | 30 | Delete media cache files unused for that many days. 0 keeps them until the size limit. |
 | `CUTBRIDGE_UNC_HOSTS` | Names, comma-separated | None | Network file servers allowed in paths. Other UNC and `\\?\` paths are refused. |
 | `CUTBRIDGE_VEGAS_APP` | Path | None | VEGAS application folder used by the scripts. |
 | `CUTBRIDGE_EFFECTS` | Path | `effects` next to the mailbox folder | Folder of the user's effects, searched before the built-in ones (`docs/effects.md`). |
@@ -114,6 +115,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `--home` | Path | `CUTBRIDGE_HOME` or default | Override the server mailbox. VEGAS must use that same path. |
 | `--status` | Boolean | Off | Print connection status and exit. |
 | `--diagnose` | Boolean | Off | Print a Markdown report with paths replaced, for an issue. |
+| `--storage` | Boolean | Off | Print what CutBridge keeps on disk and exit. |
+| `--folder` | Path, repeatable | None | With `--storage`, also list the temporary files CutBridge left in that output folder. |
+| `--clean` | Boolean | Off | With `--storage`, delete expired cache files and, in each `--folder`, CutBridge's temporary files older than a day. |
 | `--call` | Tool name | None | Call one tool from the command line. |
 | `--arguments`, `--arguments-file` | JSON object, file | `{}` | Arguments for `--call`. |
 | `--wait`, `--timeout` | Boolean, seconds | Off | With `--call`, poll the job; exit 0 completed, 1 failed, 2 unresolved. |

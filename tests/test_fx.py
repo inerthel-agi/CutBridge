@@ -43,6 +43,8 @@ vec4 hook() {
 SHADERC_LOG = ("[libplacebo @ 0000016e6b121700] shaderc output:\ninput:6: error: 'nope' : undeclared identifier\n\n"
                "[libplacebo @ 0000016e6b121700] shaderc compile status 'error' (1 errors, 0 warnings)\n")
 
+os.environ.pop("CUTBRIDGE_CACHE_DIR", None)   # a developer's own cache must not receive test files
+
 
 def placebo_works():
     try:

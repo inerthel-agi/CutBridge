@@ -27,6 +27,7 @@ from .bridge import publish_new, write_json
 from .schemas import ToolError, output_path, within_output_root
 
 CACHE_LIMIT = 512 * 1024 * 1024
+CACHE_DAYS = 30  # an unused cache file is deleted after this many days; CUTBRIDGE_CACHE_DAYS changes it
 MAX_WINDOWS = 1000
 FONT = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf"
 SHOWINFO = re.compile(r"Parsed_showinfo_\d+ @ \w+\] n:\s*\d+ pts:\s*-?\d+ pts_time:(-?[\d.]+)")
@@ -35,8 +36,9 @@ LEVEL = re.compile(r"pts_time:(\S+)\s+lavfi\.astats\.Overall\.RMS_level=(\S+)")
 # Only files CutBridge wrote: <24 hex>.json / .jpg / .png / .mp4 (fx_preview clips), and the VEGAS snapshots and previews the
 # server named (bridge.py: snapshot-<12 hex>-NN.png, preview-<12 hex>-NN.png). Anything else in the folder is never touched.
 CACHE_NAME = re.compile(r"[0-9a-f]{24}\.(?:json|jpg|png|mp4)|(?:snapshot|preview)-[0-9a-f]{12}-\d{2}\.png")
-# A builder's staging file (_cached); one older than an hour was left by a crash.
-STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\.(?:jpg|png|mp4)")
+# A builder's staging files (_cached), its shader, labels and measurements included, and write_json's; one older than an hour
+# was left by a crash.
+STAGING_NAME = re.compile(r"\.[0-9a-f]{24}-[0-9a-f]{32}\..+|\.cutbridge-[^.]+\.tmp")
 STALE_STAGING = 3600
 FILE_KINDS = ("image", "video")   # cached results published as a file beside their metadata
 CACHE_VERSION = 4  # bump when a stored result changes shape (3: images published complete, never written in place; 4: unexpected_black capped, with its total)
@@ -81,10 +83,17 @@ def _touch(*paths):
             pass
 
 
+def cache_days():
+    """Days an unused cache file is kept; 0 means no age limit. A value that is not a whole number up to 3650 counts as the default."""
+    text = os.environ.get("CUTBRIDGE_CACHE_DAYS", "").strip()
+    return int(text) if re.fullmatch(r"[0-9]{1,4}", text) and int(text) <= 3650 else CACHE_DAYS
+
+
 def _prune(cache):
-    """Delete the oldest cache files CutBridge created until the folder fits CACHE_LIMIT, and staging images a
-    crashed builder left more than an hour ago; never anything else."""
-    entries, total = [], 0
+    """Delete the cache files CutBridge created that were not used for cache_days(), then the oldest until the folder fits
+    CACHE_LIMIT, and staging files a crashed builder left more than an hour ago; never anything else."""
+    entries, total, days = [], 0, cache_days()
+    oldest = time.time() - days * 86400 if days else -math.inf
     try:
         with os.scandir(cache) as scan:
             for entry in scan:
@@ -95,6 +104,9 @@ def _prune(cache):
                         continue
                     if CACHE_NAME.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
                         metadata = entry.stat()
+                        if metadata.st_mtime < oldest:   # a hit renews the date (_touch)
+                            os.unlink(entry.path)
+                            continue
                         entries.append((metadata.st_mtime, metadata.st_size, entry.path))
                         total += metadata.st_size
                 except OSError:

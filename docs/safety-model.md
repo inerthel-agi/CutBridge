@@ -21,6 +21,14 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   `CUTBRIDGE_CACHE_DIR`, inside the output root or not. The mailbox itself
   (requests, replies, session files) is operational data and stays where
   `CUTBRIDGE_HOME` puts it.
+- **CutBridge deletes only its own temporary files.** In the media cache:
+  files unused for 30 days (`CUTBRIDGE_CACHE_DAYS`) or over the size limit. In
+  your output folders: nothing by itself. `python -m cutbridge --storage
+  --clean --folder <folder>`, which you run by hand and no MCP tool runs,
+  deletes there the staging files a crash left more than a day ago,
+  recognised by CutBridge's own names. Projects, renders, bakes and sketches
+  are never deleted. A `<name>.cutbridge-<job>.partial.<ext>` file is listed and
+  kept: it can be a complete render.
 - **Downloads** (`cutbridge_download_asset`) fetch public HTTPS URLs only, up to
   a size limit, and write a new file. The suffix must be a media, subtitle, font
   or LUT type. Never an executable, script, archive or JSON file.

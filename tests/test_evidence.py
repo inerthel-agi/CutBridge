@@ -19,6 +19,8 @@ from test_profiles import cuts_at, make, shifted
 FFMPEG = shutil.which("ffmpeg")
 HAVE_FFMPEG = bool(FFMPEG and shutil.which("ffprobe"))
 
+os.environ.pop("CUTBRIDGE_CACHE_DIR", None)   # a developer's own cache must not receive test files
+
 
 def gray(path, chain, width, height, select=None):
     """Mean luma per decoded frame after chain (the label at the bottom left is cropped away by the callers)."""

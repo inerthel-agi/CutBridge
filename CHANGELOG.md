@@ -42,6 +42,15 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
   an existing project folder.
 - The live check scripts write to `CutBridge\checks` in your profile instead
   of `work/`.
+- CutBridge deletes media cache files unused for 30 days. Set
+  `CUTBRIDGE_CACHE_DAYS` to change that, or `0` to keep them until the size
+  limit. The cache is now also cleaned before each snapshot, along with every
+  temporary file a crash left in it.
+- `python -m cutbridge --storage` prints what CutBridge keeps on disk. Add
+  `--folder` to list temporary files left next to your outputs, and `--clean`
+  to delete those older than a day.
+- `cutbridge_direction` `verify` lists the sketches of discarded proposals in
+  `coherence.discarded_sketches`.
 
 ## 1.1.0 (2026-12-20)
 

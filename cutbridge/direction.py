@@ -712,10 +712,22 @@ def _coherence(ws, docs, bridge):
                 shape = _shape(first["output"]["path"], bridge)
                 comparisons.append({"pair": pair, "same_region": first.get("region") == second.get("region"),
                                     "same_shape": shape is not None and shape == _shape(second["output"]["path"], bridge)})
+    discarded = []
+    for doc_id, document in of("sketch"):
+        proposal = document.get("proposal")
+        while proposal in docs and "superseded_by" in docs[proposal]:   # the decision is in the proposal's last version
+            proposal = docs[proposal]["superseded_by"]
+        if proposal in current and current[proposal][1].get("status") == "discarded":
+            path = document["output"]["path"]
+            try:
+                size = Path(path).stat().st_size if within_output_root(Path(path)) else None
+            except OSError:
+                size = None
+            discarded.append({"id": doc_id, "path": path, "bytes": size})
     briefs = of("brief")
     declared = briefs[-1][1].get("budget", {}) if briefs else {}
     recorded = {"directions": sum(1 for _, document in of("proposal") if document.get("scope") == "direction"), "sketches": len(sketches)}
-    return {"bindings": bindings, "comparisons": comparisons,
+    return {"bindings": bindings, "comparisons": comparisons, "discarded_sketches": discarded,
             "budget": {name: {"declared": declared.get(name), "recorded": count} for name, count in recorded.items()}}
 
 

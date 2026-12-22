@@ -18,6 +18,8 @@ TOKEN = "0123456789abcdef0123456789abcdef"
 REV = "0123456789abcdef"
 HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
+os.environ.pop("CUTBRIDGE_CACHE_DIR", None)   # a developer's own cache must not receive test files
+
 
 def info(duration=10.0, fps=30.0, variable=False):
     return {"kind": "info", "duration": duration,
@@ -217,6 +219,23 @@ class DirectionTests(unittest.TestCase):
         self.assertEqual(coherence["budget"], {"directions": {"declared": 2, "recorded": 1}, "sketches": {"declared": 1, "recorded": 2}})
         from test_profiles import VERDICT, words
         self.assertEqual(words(coherence) & VERDICT, set())
+
+    def test_verify_lists_the_sketches_of_discarded_proposals_and_deletes_nothing(self):
+        proposals = [self.put("proposal", scope="direction", kind="alternative", starting_point=name, status="sketched") for name in ("Red.", "Blue.", "Green.")]
+        gone = self.root / "edit" / "gone.mp4"
+        gone.write_bytes(b"later deleted by the user")
+        sketches = [self.put("sketch", proposal=proposal["id"], output=self.source(path), kind="vegas_render")["id"]
+                    for proposal, path in zip(proposals, (self.clip, gone, self.clip))]
+        gone.unlink()
+        self.assertEqual(self.call("verify")["coherence"]["discarded_sketches"], [])
+        for proposal in proposals[:2]:   # the decision is a new version; the sketch still names the first one
+            self.put("proposal", scope="direction", kind="alternative", starting_point="Same.", status="discarded", reason="Reads as calm.",
+                     supersedes=proposal["id"])
+        report = self.call("verify")
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(report["coherence"]["discarded_sketches"], [
+            {"id": sketches[0], "path": str(self.clip), "bytes": self.clip.stat().st_size}, {"id": sketches[1], "path": str(gone), "bytes": None}])
+        self.assertTrue(self.clip.is_file())
 
     def test_workspace_stays_inside_the_output_root(self):
         allowed = self.root / "allowed"

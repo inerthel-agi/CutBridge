@@ -466,6 +466,7 @@ nothing; `ok` stays about the journal's integrity.
 |---|---|
 | `bindings` | Per proposal with `experimental.binding`: `unknown_tokens` (names in `applies` or `exceptions` that no current intention's `fx.tokens` declares) and, per `applied` entry, a `status`: `verified` when a bake's receipt has that `bake_key` (with `chain_differs` when `resolved.chain` is not the receipt's chain) or when a VEGAS job's reply is completed with that `revision_after`; else `key_mismatch`, `receipt_missing`, `receipt_unreadable`, `mismatch` (with the reply's `state`), `unverifiable` (no reply: the mailbox may have been cleaned) or `not_checked`. A binding not in the documented shape gives `binding_unreadable` |
 | `comparisons` | Per appraisal comparing two sketches: `same_region` and `same_shape` (width, height and rate of their outputs) |
+| `discarded_sketches` | Per sketch whose proposal's last version is `discarded`: its `id`, its output's `path` and `bytes` (`null` when the file is gone). Nothing deletes them |
 | `budget` | `directions` (proposals with scope `direction`) and `sketches`: `declared` in the latest brief, `recorded` in the workspace |
 
 A bake receipt is read only beside a file named like a baked clip

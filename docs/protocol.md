@@ -743,6 +743,12 @@ destination and its sidecar must not exist.
   redirect AppData. `cutbridge_status` reports it as `cache_dir`, or says why
   the setting is refused in `cache_error`. `add_clips` and `replace_media`
   refuse a file of the cache before queueing: it would be deleted later.
+- Media cache lifetime: files unused for `CUTBRIDGE_CACHE_DAYS` days (30 by
+  default, 0 for no age limit, any other value counts as the default) go
+  first, then the least recently used until the folder fits 512 MiB. It runs
+  after a new result is stored and before `snapshot` and `preview_effect`,
+  whose pictures VEGAS writes. Staging files a crash left go after an hour.
+  Only names the server chose are ever deleted.
 - Media cache: each build writes under its own staging name. An image gets its
   cache name only when complete (a hard link that never replaces a concurrent
   builder's image), then its metadata by an atomic replace. Two processes

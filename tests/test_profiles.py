@@ -25,6 +25,8 @@ RATES = ("24000/1001", "30", "60000/1001", "60")
 VERDICT = {"good", "bad", "weak", "strong", "poor", "error", "defect", "problem", "wrong", "ok", "quality", "verdict", "score",
            "better", "worse", "should", "must", "late", "early", "sloppy", "clean"}
 
+os.environ.pop("CUTBRIDGE_CACHE_DIR", None)   # a developer's own cache must not receive test files
+
 
 def words(value):
     """The words of a result as JSON, without its paths and hex ids: those are random, and a run such as "bad" inside one is no

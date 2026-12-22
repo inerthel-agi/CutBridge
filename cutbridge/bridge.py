@@ -1066,6 +1066,15 @@ class Bridge:
             return absolute_path(root, directory=True, trusted=True, label="CUTBRIDGE_OUTPUT_ROOT") / "cutbridge-media-cache"
         return user_folder() / "cache" if inside_dir(self.home, SERVER_ROOT) else self.home.parent / "media-cache"
 
+    def _snapshot_folder(self):
+        """The media cache, ready for PNG files VEGAS writes. Pruned here: they are most of its bytes, and only the media tools'
+        own results prune it after they are stored."""
+        from .media import _prune
+        folder = self.media_cache()
+        folder.mkdir(parents=True, exist_ok=True)
+        _prune(folder)
+        return folder
+
     def call(self, name, arguments, default_wait=0.0, author=None):
         """Run one tool. A tool that queued a VEGAS job then waits up to default_wait seconds for its terminal reply.
 
@@ -1116,16 +1125,14 @@ class Bridge:
             return receipt
         if name == "vegas_snapshot":
             # The connector writes the PNG files; the server chooses new names in the media cache (pruned like its entries).
-            folder = self.media_cache()
-            folder.mkdir(parents=True, exist_ok=True)
+            folder = self._snapshot_folder()
             stamp = uuid.uuid4().hex[:12]
             shots = [{"time": at, "path": str(folder / f"snapshot-{stamp}-{index:02d}.png")} for index, at in enumerate(arguments["times"])]
             params = {"shots": shots, **({"project_token": arguments["project_token"]} if "project_token" in arguments else {})}
             return self.submit("snapshot", params, busy_wait)
         if name == "vegas_preview_effect":
             # One new PNG per time for the reference, then per preset (or once for the plug-in defaults), in that order.
-            folder = self.media_cache()
-            folder.mkdir(parents=True, exist_ok=True)
+            folder = self._snapshot_folder()
             stamp = uuid.uuid4().hex[:12]
             count = len(arguments["times"]) * (max(1, len(arguments.get("presets", []))) + 1)
             return self.submit("preview_effect", {**arguments, "paths": [str(folder / f"preview-{stamp}-{index:02d}.png") for index in range(count)]}, busy_wait)

@@ -36,6 +36,8 @@ for j in range(count):
 sys.stderr.write("[0 Stand-in GPU]  fp16-p/s/a=1/1/1\n")
 '''
 
+os.environ.pop("CUTBRIDGE_CACHE_DIR", None)   # a developer's own cache must not receive test files
+
 
 def mean_luma(video, index):
     """Mean luma (0..255) of one frame, decoded by ffmpeg."""

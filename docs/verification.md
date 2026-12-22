@@ -1,5 +1,32 @@
 # Verification record
 
+## Storage outside the CutBridge folder, 2026-12-22 (CutBridge 1.2.0, connector unchanged)
+
+Simulated and offline only: **nothing was run in VEGAS**. VEGAS was closed.
+
+- **Python tests.** 529 tests pass on Python 3.14 with FFmpeg 8.1 (16 new).
+  The storage, schema, server, direction and command-line files also pass on
+  3.11 and 3.13. `Build-Vegas.ps1` builds; `Test-Vegas.ps1` passes its 132
+  protocol, 44 session, 437 rule and 128 mailbox checks (simulated). Tool list
+  63562 bytes, unchanged.
+- **Command line on generated media.** A contact sheet to a folder of this
+  checkout is refused and writes nothing; the same call to a missing
+  `exports` folder of an edit creates it. `--storage --clean` on
+  that folder finds nothing to remove and deletes nothing.
+- **Real transcription** with a user-supplied `ggml-small.bin` and a cache path
+  holding a quote (`O'Brien`): cues returned, no staging file left. Such a path
+  removed frame sheet labels before, and would have ended the filter option.
+- **Existing data.** On a checkout with 18.4 GB under `work/`, `--storage`
+  answers in 0.3 s and changes nothing. Eleven saved projects there name two
+  snapshots of the old cache as media, one of them the next file the size
+  limit would have deleted. Hence the refusal of cache files as timeline
+  media, and the old cache left in place.
+
+Not verified: a VEGAS snapshot and an effect preview written to the new cache,
+then read from each packaged client; saves and renders refused and accepted
+through VEGAS; opening an older project. See `docs/live-checks.md`, "Checks for
+the storage changes".
+
 ## Video review, live check 2026-12-20 (CutBridge 1.2.0, VEGAS Pro 23 build 302)
 
 Installed the local connector with VEGAS closed and started it with

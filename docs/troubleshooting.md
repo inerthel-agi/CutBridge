@@ -34,8 +34,9 @@ placeholders. Paste that into an issue, not `--status` output or mailbox files.
 - The media cache, whose path `cutbridge_status` gives as `cache_dir`:
   `CutBridge\cache` in your profile, `cutbridge-media-cache` inside
   `CUTBRIDGE_OUTPUT_ROOT` when it is set, or `CUTBRIDGE_CACHE_DIR`. Frames,
-  sheets, snapshots and measurements, 512 MiB at most. CutBridge deletes only
-  its own cache files.
+  sheets, snapshots and measurements, 512 MiB at most, deleted after 30 days
+  without use (`CUTBRIDGE_CACHE_DAYS`). CutBridge deletes only its own cache
+  files.
 - `work/media-cache`: the cache of 1.1.0 and earlier. CutBridge no longer
   reads or cleans it. A project may still use one of its snapshots as media:
   open your projects before deleting it.
@@ -45,6 +46,20 @@ placeholders. Paste that into an issue, not `--status` output or mailbox files.
   user feedback cases recorded by `cutbridge_memory`. Set `CUTBRIDGE_MEMORY` to
   keep one folder across moves or clones.
 - `work/connector-backup-<UTC time>.dll`: the five latest previous connectors.
+
+`python -m cutbridge --storage` prints the size of each, the largest entries of
+`work/` and the free space, and changes nothing. A killed interpolation can
+leave a hidden folder of many gigabytes next to its output. To find what
+crashes left in an output folder, then delete it:
+
+```powershell
+python -m cutbridge --storage --folder "D:\Edits\my-short\exports"
+python -m cutbridge --storage --folder "D:\Edits\my-short\exports" --clean
+```
+
+Only entries marked `removable` go: CutBridge's own temporary names, not
+written for a day. `cutbridge_direction` `verify` lists the sketches of
+discarded proposals (`coherence.discarded_sketches`) for you to delete.
 
 `cutbridge_check_render` decodes the whole file and blocks the MCP session until
 FFmpeg returns, so a long render can pass a short tool timeout in your client.

@@ -16,6 +16,8 @@ from cutbridge.bridge import EXPECTED_CONNECTOR, SERVER_ROOT, Bridge, default_ho
 from cutbridge.schemas import TOOL_MAP, ToolError, validate_tool
 from cutbridge.server import MCPServer, image_block
 
+os.environ.pop("CUTBRIDGE_CACHE_DIR", None)   # a developer's own cache must not receive test files
+
 
 REV = "0123456789abcdef"
 
@@ -500,6 +502,20 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(path.suffix, ".png")
             self.assertFalse(path.exists())
         self.assertNotEqual(shots[0]["path"], shots[1]["path"])
+
+    def test_the_cache_is_pruned_before_vegas_adds_pictures(self):
+        self.online()
+        cache = self.bridge.media_cache()
+        cache.mkdir()
+        old = cache / "snapshot-0123456789ab-00.png"
+        for name, arguments in (("vegas_snapshot", {"times": [1]}), ("vegas_preview_effect", {"event_id": "7", "plugin": "Glow", "times": [1]})):
+            old.write_bytes(b"x")
+            os.utime(old, (1000, 1000))
+            with self.subTest(name=name):
+                self.assertEqual(self.bridge.call(name, arguments)["state"], "pending")
+                self.assertFalse(old.exists())
+            for request in (self.home / "requests").glob("*.json"):
+                request.unlink()
 
     def test_an_action_the_connector_does_not_publish_is_refused_before_queueing(self):
         write_json(self.home / "heartbeat.json", {"connector": "VEGAS", "version": EXPECTED_CONNECTOR, "updated_utc": timestamp(utc_now()),

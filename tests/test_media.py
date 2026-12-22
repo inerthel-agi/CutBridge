@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,8 @@ from cutbridge.bridge import Bridge, write_json
 from cutbridge.schemas import ToolError, validate_tool
 
 FFMPEG = shutil.which("ffmpeg")
+
+os.environ.pop("CUTBRIDGE_CACHE_DIR", None)   # a developer's own cache must not receive test files
 
 
 def encoders():
@@ -832,6 +835,38 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(fresh.exists(), "a builder may still be writing it")
         self.assertTrue(lookalike.exists(), "not a CutBridge staging name")
+
+    def test_every_kind_of_staging_file_left_by_a_crash_is_pruned(self):
+        base = f".{'1' * 24}-{'2' * 32}"
+        old = [self.cache / name for name in (f"{base}.hook", f"{base}.fx.gray", f"{base}.psnr.txt", f"{base}.label0.txt", f"{base}.srt",
+                                              f"{base}.pgm", ".cutbridge-ab12cd34.tmp")]
+        others = [self.cache / name for name in (f"{base}", ".cutbridge-notes.txt", "11.hook")]
+        for path in old + others:
+            path.write_bytes(b"x")
+            os.utime(path, (1000, 1000))
+        self.entry("a")
+        self.assertEqual([path.name for path in old if path.exists()], [])
+        self.assertEqual([path.name for path in others if not path.exists()], [])
+
+    def test_unused_files_expire_after_the_days_the_user_sets(self):
+        ages = {"b": 40, "c": 20, "d": 3}
+        for setting, kept in ((None, "cd"), ("7", "d"), ("0", "bcd"), ("soon", "cd"), ("-1", "cd"), ("9999", "cd")):
+            with self.subTest(setting=setting), patch.dict(os.environ):
+                os.environ.pop("CUTBRIDGE_CACHE_DAYS", None)
+                for name in ages:
+                    self.entry(name)
+                note = self.cache / "my-notes.txt"
+                note.write_text("keep")
+                os.utime(note, (1000, 1000))
+                for name, days in ages.items():
+                    for suffix in (".json", ".jpg"):
+                        at = time.time() - days * 86400
+                        os.utime(self.cache / (name * 24 + suffix), (at, at))
+                if setting is not None:
+                    os.environ["CUTBRIDGE_CACHE_DAYS"] = setting
+                media._prune(self.cache)
+                self.assertEqual("".join(name for name in ages if (self.cache / (name * 24 + ".jpg")).exists()), kept)
+                self.assertTrue(note.exists())
 
     def test_a_video_is_published_cached_and_pruned_like_an_image(self):
         key = "c" * 24
