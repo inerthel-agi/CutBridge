@@ -49,12 +49,20 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="Print connector status; exit 0 if ready, busy or rendering, else 2")
     mode.add_argument("--diagnose", action="store_true", help="Print a redacted Markdown report to paste into a bug report")
-    mode.add_argument("--storage", action="store_true", help="Print what CutBridge keeps on disk: media cache, mailbox, largest entries of work/")
+    mode.add_argument("--storage", action="store_true", help="Print what CutBridge keeps on disk: media cache, mailbox, largest entries of work/, "
+                      "and with --folder the workspaces, side files and media outside each folder")
     mode.add_argument("--call", metavar="TOOL", help="Call a tool for local diagnostics")
     parser.add_argument("--folder", action="append", default=[], metavar="DIR",
-                        help="With --storage: also list the temporary files CutBridge left in this output folder (repeatable, not recursive)")
+                        help="With --storage: a project folder to audit (repeatable). Its workspaces (the folder itself or a direct child with "
+                             "a journal) are read; VEGAS side files and media paths are searched recursively; temporary files are listed "
+                             "only directly inside it")
     parser.add_argument("--clean", action="store_true",
                         help="With --storage: delete expired cache files, and in each --folder CutBridge's temporary files older than a day")
+    parser.add_argument("--archive", metavar="DIR", help="With --storage and --folder: move old reports (and with --sketches, discarded "
+                        "sketches) into DIR. Dry run unless --apply; deletes nothing")
+    parser.add_argument("--older-than", type=int, metavar="DAYS", help="With --archive: only items older than DAYS (1 to 3650, default 30)")
+    parser.add_argument("--sketches", action="store_true", help="With --archive: also archive sketches of discarded proposals")
+    parser.add_argument("--apply", action="store_true", help="With --archive: perform the moves (without it, only the plan is printed)")
     parser.add_argument("--arguments", default="{}", metavar="JSON", help="JSON object for --call")
     parser.add_argument("--arguments-file", metavar="FILE", help="Read the --call arguments from a UTF-8 JSON file")
     parser.add_argument("--wait", action="store_true", help="With --call: poll the queued job; exit 0 completed, 1 failed, 2 unresolved")
@@ -70,6 +78,14 @@ def main():
         parser.error("--wait-default must be between 0 and 50")
     if (options.folder or options.clean) and not options.storage:
         parser.error("--folder and --clean need --storage")
+    if options.archive is not None and not (options.storage and options.folder):
+        parser.error("--archive needs --storage and --folder")
+    if options.clean and options.archive is not None:
+        parser.error("--clean and --archive cannot be used together")
+    if (options.older_than is not None or options.sketches or options.apply) and options.archive is None:
+        parser.error("--older-than, --sketches and --apply need --archive")
+    if options.older_than is not None and not 1 <= options.older_than <= 3650:
+        parser.error("--older-than must be between 1 and 3650 days")
     if options.media_transfer:
         os.environ["CUTBRIDGE_MEDIA_TRANSFER"] = options.media_transfer
     # Error text can contain any character; never let a legacy console code page raise while reporting.
@@ -86,7 +102,10 @@ def main():
             code = 0 if result["state"] in READY_STATES else 2
         elif options.storage:
             from .storage import storage
-            result = storage(Bridge(options.home, create=False), options.folder, options.clean)
+            result = storage(Bridge(options.home, create=False), options.folder, options.clean, options.archive,
+                             30 if options.older_than is None else options.older_than, options.sketches, options.apply)
+            if any(item["status"].startswith(("failed", "copied_source_kept")) for item in result.get("archive", {}).get("items", [])):
+                code = 1
         elif options.call:
             bridge = Bridge(options.home)
             result = bridge.call(options.call, parse_arguments(options))

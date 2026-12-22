@@ -29,6 +29,19 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   recognised by CutBridge's own names. Projects, renders, bakes and sketches
   are never deleted. A `<name>.cutbridge-<job>.partial.<ext>` file is listed and
   kept: it can be a complete render.
+- **`--archive` moves, it never deletes.** `python -m cutbridge --storage --folder
+  <project> --archive <DIR>` lists the reports of each workspace (and with
+  `--sketches`, the sketches of discarded proposals) older than `--older-than`
+  days (default 30). Without `--apply` it prints the plan and changes nothing.
+  With `--apply` it moves each item to `<DIR>\<workspace id>\reports` or
+  `sketches`, after a copy and a byte comparison when DIR is on another drive,
+  and writes a manifest in DIR. The newest report of a workspace is always kept.
+  A sketch is moved only when its workspace verifies, its file still matches its
+  record, no other document names it and VEGAS is not online. Its rights file,
+  its bake receipt and its VEGAS side files (`.sfk`, `.sfap0`, `.sfvp0`) move
+  with it; any other file beside it stays. Nothing is freed on the same drive by a move:
+  to get the space back, delete the archive folder yourself, or archive to
+  another drive. No MCP tool runs it.
 - **Downloads** (`cutbridge_download_asset`) fetch public HTTPS URLs only, up to
   a size limit, and write a new file. The suffix must be a media, subtitle, font
   or LUT type. Never an executable, script, archive or JSON file.
