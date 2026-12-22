@@ -87,11 +87,11 @@ class SubtitleTests(unittest.TestCase):
             model.write_bytes(b"model")
             commands = []
 
-            def fake_run(command, timeout):
+            def fake_run(command, timeout, cwd=None):
                 commands.append(command)
                 chain = command[command.index("-af") + 1]
                 out = chain.split("destination='")[1].split("'")[0].replace("\\:", ":")
-                Path(out).write_text("1\n00:00:00,500 --> 00:00:01,250\nBonjour\n", "utf-8")
+                Path(cwd, out).write_text("1\n00:00:00,500 --> 00:00:01,250\nBonjour\n", "utf-8")
                 return subprocess.CompletedProcess(command, 0, b"", b"")
 
             meta = {"duration": 30.0, "streams": [{"type": "audio"}]}

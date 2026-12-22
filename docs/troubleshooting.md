@@ -31,10 +31,14 @@ placeholders. Paste that into an issue, not `--status` output or mailbox files.
   mailbox. Replies contain local file paths and are removed after seven days when
   the connector starts. Stop the connector before deleting them. Do not attach
   them to an issue.
-- `work/media-cache` (next to the mailbox folder), or
-  `cutbridge-media-cache` inside `CUTBRIDGE_OUTPUT_ROOT` when it is set: frames,
-  sheets and level measurements, 512 MiB at most. CutBridge deletes only its
-  own cache files.
+- The media cache, whose path `cutbridge_status` gives as `cache_dir`:
+  `CutBridge\cache` in your profile, `cutbridge-media-cache` inside
+  `CUTBRIDGE_OUTPUT_ROOT` when it is set, or `CUTBRIDGE_CACHE_DIR`. Frames,
+  sheets, snapshots and measurements, 512 MiB at most. CutBridge deletes only
+  its own cache files.
+- `work/media-cache`: the cache of 1.1.0 and earlier. CutBridge no longer
+  reads or cleans it. A project may still use one of its snapshots as media:
+  open your projects before deleting it.
 - `Documents\Vegas Application Extensions`: `CutBridge.Vegas.dll`,
   `CutBridge.home` and the build digest.
 - `work/memory` (next to the mailbox folder), or `CUTBRIDGE_MEMORY` when set:

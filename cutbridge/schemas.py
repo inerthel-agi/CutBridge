@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 
+SERVER_ROOT = Path(__file__).resolve().parent.parent  # the CutBridge folder
 MAX_SECONDS = 2592000  # Protocol.Seconds/Number ceiling in vegas/Protocol.cs
 MAX_EVENT_ID = 2**63 - 1
 MEDIA_EXTENSIONS = frozenset(".mp4 .mov .mxf .avi .mkv .webm .m4v .mts .m2ts .mpg .mpeg .wmv .wav .mp3 .flac .aac .m4a .ogg .aiff .aif .wma .png .jpg .jpeg .gif .bmp .tif .tiff .webp".split())

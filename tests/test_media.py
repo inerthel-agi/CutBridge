@@ -1149,6 +1149,14 @@ class AnalysisToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "not before the end"):
             self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.square), "time": 5}]})
 
+    def test_frame_sheet_labels_survive_a_quote_in_the_cache_path(self):
+        cache = Path(self.temp.name) / "O'Brien" / "cache"   # the default cache is in the user's profile
+        items = [{"path": self.pattern, "time": 1, "label": "it's 50% : a\\b"}]
+        labelled, plain = media.frame_sheet(cache, items), media.frame_sheet(cache, items, labels=False)
+        self.assertTrue(labelled["labels_burned"])
+        self.assertNotEqual(Path(labelled["path"]).read_bytes(), Path(plain["path"]).read_bytes())
+        self.assertEqual([path.name for path in cache.iterdir() if path.name.startswith(".")], [], "no staging file left")
+
     def test_frame_sheet_can_write_to_an_output_path(self):
         out_dir = Path(self.temp.name) / "saved-sheets"
         out_dir.mkdir(exist_ok=True)

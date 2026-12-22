@@ -1,8 +1,8 @@
 """Media inspection with FFmpeg/FFprobe: verified metadata, exact frames, contact sheets, audio levels.
 
-Results are measurements, not interpretation. Images are written to a cache next to
-the mailbox, or inside CUTBRIDGE_OUTPUT_ROOT when it is set; tools return paths and
-sizes so the agent decides what to look at.
+Results are measurements, not interpretation. Images are written to a cache
+(Bridge.media_cache says where); tools return paths and sizes so the agent decides
+what to look at.
 Frames are selected by decoded timestamp (`-ss` input seek or `select`), never by
 the `fps` filter: on screen recordings it stamped frames that were not the frame
 at that time (measured on a 60 fps capture, about one second off).
@@ -124,7 +124,8 @@ def _cached(cache, key, build):
     """
     cache.mkdir(parents=True, exist_ok=True)
     store = cache / f"{key}.json"
-    if not within_output_root(store):
+    # CUTBRIDGE_CACHE_DIR is the user's explicit choice, inside the output root or not.
+    if not os.environ.get("CUTBRIDGE_CACHE_DIR") and not within_output_root(store):
         raise ToolError(f"The media cache {cache} resolves outside CUTBRIDGE_OUTPUT_ROOT (a link?); it was not used.")
     if store.is_file():
         try:
@@ -338,7 +339,7 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=Non
         _media_time(item["path"], cache, item["time"])
     columns = min(columns, len(items))
     tile_height = round(tile_width * 9 / 16 / 2) * 2
-    use_labels = labels and FONT.is_file() and "'" not in str(cache)
+    use_labels = labels and FONT.is_file()
     signature = [[str(item["path"]), Path(item["path"]).stat().st_size, Path(item["path"]).stat().st_mtime_ns, item["time"],
                   item.get("crop"), item.get("label")] for item in items]
 
@@ -353,13 +354,14 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=Non
                 chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
             chain += f",{_fit(tile_width, tile_height)},pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,showinfo"
             if use_labels:
-                # The label is the caller's text: read from a file with expansion off, so no character is interpreted.
+                # The label is the caller's text: read from a file with expansion off, so no character is interpreted. The file is
+                # named without its folder (FFmpeg runs in the cache): a quote in that path (O'Brien) would end the option.
                 text = base.with_name(f"{base.name}.label{k}.txt")
                 text.write_text(item.get("label") or f"{k + 1}  {Path(item['path']).name[:28]}  {item['time']:.2f}s", "utf-8")
-                chain += _drawtext(f"textfile='{_filter_path(text)}':expansion=none")
+                chain += _drawtext(f"textfile='{text.name}':expansion=none")
             branches.append(chain + f",setpts=PTS-STARTPTS[t{k}]")
         graph, label = _xstack(branches, columns)
-        done = _run([*command, "-filter_complex", graph, "-map", label, "-frames:v", "1", "-q:v", "4", str(out)], 300)
+        done = _run([*command, "-filter_complex", graph, "-map", label, "-frames:v", "1", "-q:v", "4", str(out)], 300, cwd=cache)
         found = sorted((int(index), float(value)) for index, value in SHOWINFO_N.findall(done.stderr.decode("utf-8", "replace")))
         if len(found) < len(items) or not out.is_file():
             raise ToolError("Not every tile produced a frame (a gap in a file?); check the times")
@@ -823,11 +825,11 @@ def transcribe(path, cache, model, language="auto", start=0.0, end=None, max_len
     def build(base):
         out = Path(f"{base}.srt")
         options = [f"model='{_filter_path(model)}'", f"language={language}", "format=srt", f"max_len={max_len}",
-                   f"use_gpu={'true' if use_gpu else 'false'}", f"destination='{_filter_path(out)}'"]
+                   f"use_gpu={'true' if use_gpu else 'false'}", f"destination='{out.name}'"]   # FFmpeg runs in the cache, as in frame_sheet
         # whisper.cpp takes 16 kHz mono; the filter reads timestamps from the trimmed input, so start is added back.
         _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-nostats", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
               "-i", str(path), "-map", "0:a:0", "-af", "aresample=16000,aformat=channel_layouts=mono,whisper=" + ":".join(options),
-              "-f", "null", "-"], 3600)
+              "-f", "null", "-"], 3600, cwd=cache)
         if not out.is_file():
             raise ToolError("ffmpeg's whisper filter wrote no transcript; check the model file")
         cues = [{**cue, "start": round(cue["start"] + start, 3), "end": round(cue["end"] + start, 3)}

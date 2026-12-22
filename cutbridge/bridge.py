@@ -20,7 +20,7 @@ else:
     import fcntl
 
 from . import __version__
-from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, ToolError, absolute_path, inside_dir, validate_tool
+from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, SERVER_ROOT, ToolError, absolute_path, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
 EXPECTED_CONNECTOR = "1.2.0"
@@ -212,6 +212,12 @@ def default_home():
     return Path(__file__).resolve().parent.parent / "work" / "bridge"
 
 
+def user_folder():
+    """CutBridge's own folder in the user's profile: the default media cache and the live scripts' files. Not in AppData:
+    packaged clients redirect writes there, and VEGAS, which writes the snapshots, would see another directory."""
+    return Path.home() / "CutBridge"
+
+
 def source_digest():
     """Fingerprint of this package's code, to detect an MCP process older than the files on disk."""
     digest = hashlib.sha256()
@@ -225,7 +231,6 @@ STARTUP_DIGEST = source_digest()
 
 DISCONNECTED_DETAIL = ("In VEGAS open Tools > Extensions > CutBridge (needed after every VEGAS launch); "
                        "if the entry is missing, run scripts/Install-Vegas.ps1.")
-SERVER_ROOT = Path(__file__).resolve().parent.parent
 
 
 def install_command():
@@ -378,6 +383,10 @@ class Bridge:
                   "heartbeat_age_seconds": None, "connector": None, "server": self._server_info(), "media_transfer": transfer}
         if note:
             result["media_transfer_note"] = note
+        try:
+            result["cache_dir"] = str(self.media_cache())
+        except (ToolError, RuntimeError) as error:   # a wrong setting is reported here and refused by the tools that need the cache
+            result["cache_error"] = str(error)
         active = self._active_vegas_job(details=True)
         if active:
             result["active_job"] = active
@@ -1040,13 +1049,22 @@ class Bridge:
     def media_cache(self):
         """Where media tools write generated frames and sheets (and their measurements).
 
-        Inside CUTBRIDGE_OUTPUT_ROOT when it is set, so the output boundary holds for generated images too (CB-07);
-        otherwise next to the mailbox, as before. Operational data (requests, replies, sessions) stays in the mailbox.
+        CUTBRIDGE_CACHE_DIR when the user chose a folder. Else inside CUTBRIDGE_OUTPUT_ROOT when it is set, so the output
+        boundary holds for generated images too (CB-07). Else next to a mailbox kept outside the CutBridge folder, or in the
+        user's profile for the default mailbox. Operational data (requests, replies, sessions) stays in the mailbox.
         """
+        chosen = os.environ.get("CUTBRIDGE_CACHE_DIR")
+        if chosen:
+            folder = absolute_path(chosen, trusted=True, label="CUTBRIDGE_CACHE_DIR")
+            if inside_dir(folder, SERVER_ROOT):
+                raise ToolError(f"CUTBRIDGE_CACHE_DIR cannot be inside the CutBridge folder ({SERVER_ROOT}); choose another folder.")
+            if not folder.is_dir() and not folder.parent.is_dir():
+                raise ToolError(f"CUTBRIDGE_CACHE_DIR: parent directory does not exist: {folder.parent}")
+            return folder
         root = os.environ.get("CUTBRIDGE_OUTPUT_ROOT")
-        if not root:
-            return self.home.parent / "media-cache"
-        return absolute_path(root, directory=True, trusted=True, label="CUTBRIDGE_OUTPUT_ROOT") / "cutbridge-media-cache"
+        if root:
+            return absolute_path(root, directory=True, trusted=True, label="CUTBRIDGE_OUTPUT_ROOT") / "cutbridge-media-cache"
+        return user_folder() / "cache" if inside_dir(self.home, SERVER_ROOT) else self.home.parent / "media-cache"
 
     def call(self, name, arguments, default_wait=0.0, author=None):
         """Run one tool. A tool that queued a VEGAS job then waits up to default_wait seconds for its terminal reply.
@@ -1082,6 +1100,12 @@ class Bridge:
         if name in ("vegas_add_clips", "vegas_probe_media", "vegas_replace_media"):
             paths = ([clip["path"] for clip in arguments["clips"]] if name == "vegas_add_clips"
                      else [item["path"] for item in arguments["items"]] if name == "vegas_replace_media" else arguments["paths"])
+            if name != "vegas_probe_media":
+                cache = self.media_cache()
+                for path in paths:
+                    if inside_dir(path, cache):   # pruned later, the project would open on a Missing Media dialog
+                        raise ToolError(f"{path} is a temporary file of the media cache, which CutBridge deletes. Copy it next to the project, "
+                                        "then use the copy. Nothing was queued.")
             refusals, warnings = self.format_problems(paths)
             if refusals:
                 raise ToolError("Refused before VEGAS: these formats open a modal dialog and block the connector. " + " | ".join(refusals))

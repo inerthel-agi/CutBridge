@@ -318,8 +318,9 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
 - `cutbridge_extract_frame {path,time,width?,format?}`: one still. Returns its
   path, the observed frame time and, when the image is 1 MiB or smaller and the
   user's `media_transfer` setting is not `none`, an image block (the same holds
-  for `cutbridge_contact_sheet` and `cutbridge_fx_preview`). Frames are temporary cache files: copy one before using it as a
-  clip. The tool itself looks at nothing.
+  for `cutbridge_contact_sheet` and `cutbridge_fx_preview`). Frames are temporary cache files: `vegas_add_clips` and
+  `vegas_replace_media` refuse them. Copy one next to the project and use the
+  copy. The tool itself looks at nothing.
 - `cutbridge_contact_sheet {path,start?,end?,count?,fps?,columns?,tile_width?,output?}`: up
   to 36 frames in one JPEG with burned timecodes, plus the observed `times` in
   reading order. Without `fps`, `count` frames are spread evenly over `[start, end)`
@@ -468,9 +469,8 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   the user supplies. `max_len` limits the characters per cue (0 = whole
   segments). Cached like the other tools; a long file can take minutes.
 
-Images and levels are cached in the `media-cache` folder next to the mailbox
-folder (in `cutbridge-media-cache` inside `CUTBRIDGE_OUTPUT_ROOT` when that is
-set), by file path, size, modification time and parameters (`cached: true` on
+Images and levels are cached in the folder `cutbridge_status` reports as
+`cache_dir`, by file path, size, modification time and parameters (`cached: true` on
 a hit; 512 MiB cap, least recently used removed first; only CutBridge's own
 files are deleted). Calls run synchronously and block this MCP session until
 FFmpeg returns: normally a second or a few, but `cutbridge_check_render` decodes

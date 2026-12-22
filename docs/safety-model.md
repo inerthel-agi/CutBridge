@@ -14,9 +14,10 @@ What an agent connected to CutBridge can do, and what to approve by hand.
 - **Output goes to any writable absolute path.** Render, project save and
   downloads are not confined to a folder unless you set `CUTBRIDGE_OUTPUT_ROOT`
   (it then applies even with `overwrite=true`). Frames and contact sheets are
-  generated in a cache: next to the mailbox by default, in
+  generated in a cache: `CutBridge\cache` in your profile by default, in
   `CUTBRIDGE_OUTPUT_ROOT\cutbridge-media-cache` when the root is set (refused if
-  that folder is a link leading outside the root). The mailbox itself
+  that folder is a link leading outside the root), or in the folder you name in
+  `CUTBRIDGE_CACHE_DIR`, inside the output root or not. The mailbox itself
   (requests, replies, session files) is operational data and stays where
   `CUTBRIDGE_HOME` puts it.
 - **Downloads** (`cutbridge_download_asset`) fetch public HTTPS URLs only, up to

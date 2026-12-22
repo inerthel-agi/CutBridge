@@ -26,6 +26,14 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
   genres, exposure flashes and vignette shading. Gate 3 requires a
   chronological watch log with frame-specific observations and separate
   muted and sound passes on key sequences.
+- With the default mailbox, the media cache moves out of the CutBridge
+  folder to `CutBridge\cache` in your profile. Set `CUTBRIDGE_CACHE_DIR` to
+  choose another folder. `cutbridge_status` reports it as `cache_dir`. The
+  old `work/media-cache` stays in place, unused: a project may still show one
+  of its snapshots.
+- `vegas_add_clips` and `vegas_replace_media` refuse files of the media cache.
+  CutBridge deletes them over time, which would leave the project with
+  missing media.
 
 ## 1.1.0 (2026-12-20)
 

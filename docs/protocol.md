@@ -724,12 +724,19 @@ destination and its sidecar must not exist.
   paths are refused before any disk access, except UNC hosts listed in
   `CUTBRIDGE_UNC_HOSTS` (comma-separated names; no `host@port`, `@SSL` or
   `DavWWWRoot`). `CUTBRIDGE_OUTPUT_ROOT`, when set, confines every output path
-  (render, save, download) even with `overwrite=true`. Media tools then keep
-  their cache, frames and contact sheets included, in
-  `<root>\cutbridge-media-cache`, on cache hits too. The root must exist; a
-  cache folder that resolves outside it (a link) is refused. Unset, the cache
-  stays in `media-cache` next to the mailbox. Mailbox and session files are
-  operational data and stay in `CUTBRIDGE_HOME`.
+  (render, save, download) even with `overwrite=true`. Mailbox and session
+  files are operational data and stay in `CUTBRIDGE_HOME`.
+- Media cache folder, first match: `CUTBRIDGE_CACHE_DIR` (created when its
+  parent exists, refused inside the CutBridge folder; the user's own choice, so
+  it may lie outside `CUTBRIDGE_OUTPUT_ROOT`); `<root>\cutbridge-media-cache`
+  when `CUTBRIDGE_OUTPUT_ROOT` is set (the root must exist, and a cache folder
+  that resolves outside it, a link, is refused, on cache hits too);
+  `media-cache` next to a mailbox kept outside the CutBridge folder;
+  `CutBridge\cache` in the user's profile for the default mailbox. Never
+  AppData by default: VEGAS writes the snapshots there, and packaged clients
+  redirect AppData. `cutbridge_status` reports it as `cache_dir`, or says why
+  the setting is refused in `cache_error`. `add_clips` and `replace_media`
+  refuse a file of the cache before queueing: it would be deleted later.
 - Media cache: each build writes under its own staging name. An image gets its
   cache name only when complete (a hard link that never replaces a concurrent
   builder's image), then its metadata by an atomic replace. Two processes

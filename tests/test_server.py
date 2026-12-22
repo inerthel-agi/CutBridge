@@ -11,7 +11,8 @@ import uuid
 from datetime import timedelta
 from unittest.mock import patch
 
-from cutbridge.bridge import EXPECTED_CONNECTOR, Bridge, default_home, read_json, strict_json, timestamp, utc_now, write_json
+from cutbridge import media
+from cutbridge.bridge import EXPECTED_CONNECTOR, SERVER_ROOT, Bridge, default_home, read_json, strict_json, timestamp, utc_now, write_json
 from cutbridge.schemas import TOOL_MAP, ToolError, validate_tool
 from cutbridge.server import MCPServer, image_block
 
@@ -58,6 +59,53 @@ class ServerTests(unittest.TestCase):
         with patch.dict(os.environ, {"CUTBRIDGE_HOME": "relative"}, clear=True):
             with self.assertRaises(ToolError):
                 default_home()
+
+    def test_the_media_cache_leaves_the_cutbridge_folder_and_follows_the_settings_in_order(self):
+        base = Path(self.temp.name)
+        chosen, root = base / "chosen", base / "output"
+        root.mkdir()
+        with patch.dict(os.environ):
+            for key in ("CUTBRIDGE_CACHE_DIR", "CUTBRIDGE_OUTPUT_ROOT"):
+                os.environ.pop(key, None)
+            default = Bridge(SERVER_ROOT / "work" / "bridge", create=False)   # the default mailbox, whatever CUTBRIDGE_HOME says
+            self.assertEqual(default.media_cache(), Path.home() / "CutBridge" / "cache")
+            self.assertNotIn("appdata", str(default.media_cache()).lower())   # packaged clients redirect it, VEGAS does not
+            self.assertEqual(self.bridge.media_cache(), self.home.parent / "media-cache")   # a mailbox kept elsewhere: as before
+            os.environ["CUTBRIDGE_OUTPUT_ROOT"] = str(root)
+            self.assertEqual(default.media_cache(), root / "cutbridge-media-cache")
+            os.environ["CUTBRIDGE_CACHE_DIR"] = str(chosen)   # outside the output root: the user's explicit choice
+            self.assertEqual(default.media_cache(), chosen)
+            self.assertEqual(self.bridge.status()["cache_dir"], str(chosen))
+            self.assertFalse(chosen.exists(), "asking where the cache is creates nothing")
+            build = lambda staged: {"kind": "info"}
+            self.assertFalse(media._cached(default.media_cache(), "a" * 24, build)["cached"])
+            self.assertTrue(media._cached(default.media_cache(), "a" * 24, build)["cached"])
+            for wrong, message in ((str(SERVER_ROOT / "work" / "cache"), "inside the CutBridge folder"), (str(base / "no" / "cache"), "does not exist"),
+                                   ("relative", "absolute")):
+                os.environ["CUTBRIDGE_CACHE_DIR"] = wrong
+                with self.subTest(wrong=wrong), self.assertRaisesRegex(ToolError, message):
+                    self.bridge.media_cache()
+                status = self.bridge.status()   # a wrong setting never hides the connector's state
+                self.assertRegex(status["cache_error"], message)
+                self.assertEqual(status["state"], "disconnected")
+
+    def test_cache_files_are_refused_as_timeline_media(self):
+        cache = self.bridge.media_cache()
+        cache.mkdir()
+        snapshot = cache / "snapshot-0123456789ab-00.png"
+        snapshot.write_bytes(b"png")
+        self.online()
+        with patch.dict(os.environ):
+            for key in ("CUTBRIDGE_CACHE_DIR", "CUTBRIDGE_OUTPUT_ROOT"):
+                os.environ.pop(key, None)
+            for name, arguments in (("vegas_add_clips", {"clips": [{"path": str(snapshot), "start": 0, "duration": 1}]}),
+                                    ("vegas_replace_media", {"items": [{"event_id": "1", "path": str(snapshot)}]})):
+                with self.subTest(name=name), self.assertRaisesRegex(ToolError, "Copy it next to the project"):
+                    self.bridge.call(name, arguments)
+            self.assertEqual(list((self.home / "requests").iterdir()), [])
+            copy = Path(self.temp.name) / "freeze.png"
+            copy.write_bytes(b"png")
+            self.assertEqual(self.bridge.call("vegas_add_clips", {"clips": [{"path": str(copy), "start": 0, "duration": 1}]})["state"], "pending")
 
     def test_initialize_and_tool_schemas(self):
         result = self.initialize()["result"]
