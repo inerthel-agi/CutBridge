@@ -227,8 +227,10 @@ TOOLS = [
          obj({"path": PATH, "threshold": {"type": "number", "minimum": 0, "maximum": 100}, "music": obj({"path": PATH, "start": TIME}, ("path",)),
               "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "background": BOOL}, ("path",))),
     tool("cutbridge_evidence", "Cached files labelled by source frame (from 0). clip: up to 600 output frames, fps up to source rate, crop, beside by elapsed time, "
-         "left audio only. Slow speed excludes fps and audio. cuts: 2*around+1 per cut, with luma, step across the cut and offset to music beats. score: cuts, beats, loudness and shots.",
-         obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score"]}, "path": PATH,
+         "left audio only. Slow speed excludes fps and audio. cuts: 2*around+1 per cut, with luma, step across the cut and offset to music beats. score: cuts, beats, loudness and shots. "
+         "scopes: waveform, vectorscope and RGB parade of frames at. diff: frame at against beside, with a difference map, SSIM and PSNR.",
+         obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score", "scopes", "diff"]}, "path": PATH,
+              "at": {"type": "array", "minItems": 1, "maxItems": 4, "items": FRAME},
               "start_frame": FRAME, "frames": {"type": "integer", "minimum": 1, "maximum": 600},
               "beside": obj({"path": PATH, "start_frame": FRAME}, ("path", "start_frame")),
               "speed": {"type": "number", "enum": [0.25, 0.5, 1], "default": 1},
@@ -694,12 +696,14 @@ def validate_tool(name, arguments):
     elif name == "cutbridge_evidence":
         absolute_path(arguments["path"], file=True, label="arguments.path")
         allowed = {"clip": {"start_frame", "frames", "fps", "width", "audio", "crop", "beside", "speed"}, "cuts": {"cuts", "around", "music"},
-                   "score": {"threshold", "music"}}[arguments["kind"]]
-        needed = {"clip": {"start_frame", "frames"}, "cuts": {"cuts"}, "score": set()}[arguments["kind"]]
+                   "score": {"threshold", "music"}, "scopes": {"at", "crop"}, "diff": {"at", "beside", "width", "crop"}}[arguments["kind"]]
+        needed = {"clip": {"start_frame", "frames"}, "cuts": {"cuts"}, "score": set(), "scopes": {"at"}, "diff": {"at", "beside"}}[arguments["kind"]]
         extra, missing = arguments.keys() - allowed - {"kind", "path"}, needed - arguments.keys()
         if extra or missing:
             raise ToolError(f"kind {arguments['kind']} takes {', '.join(sorted(needed))}{' and optional ' if allowed - needed else ''}"
                             f"{', '.join(sorted(allowed - needed))} (got {', '.join(sorted(extra)) or 'no ' + ', '.join(sorted(missing))})")
+        if arguments["kind"] == "diff" and len(arguments["at"]) != 1:
+            raise ToolError("kind diff compares one frame: at takes a single frame number")
         validate_crop(arguments.get("crop"), "arguments.crop")
         if "beside" in arguments:
             absolute_path(arguments["beside"]["path"], file=True, label="arguments.beside.path")

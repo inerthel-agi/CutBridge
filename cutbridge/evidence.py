@@ -18,6 +18,9 @@ ENCODERS = (("libx264", ["-crf", "23", "-preset", "veryfast"]), ("mpeg4", ["-q:v
 SCORE_WIDTH, TRACK_HEIGHT, LOUDNESS_HEIGHT, BEAT_HEIGHT = 1280, 160, 100, 12
 THUMBNAILS, THUMB_SIZE = 16, (80, 45)
 CUT_SIZE = (64, 36)   # rgb copy of each frame of a cut row: means need no more
+SCOPE_WIDTH, SCOPE_HEIGHT = 480, 256   # FFmpeg's scopes plot 8-bit values one row (or column) each
+LUMA_MIX = "rr=.2126:rg=.7152:rb=.0722:gr=.2126:gg=.7152:gb=.0722:br=.2126:bg=.7152:bb=.0722"   # BT.709 luma in every channel
+HEAT_GAIN = 4   # the difference map saturates at 255 / 4 levels: fixed, so two maps compare
 
 
 def _facts(path, cache):
@@ -89,7 +92,7 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None, fp
         inputs = [*_seek(start_frame, rate, video), "-i", str(path)]
         # Pick the source frame on screen at each output time before scaling. Keep the ratio exact for NTSC rates.
         select = f"select='eq(n,floor(selected_n*{step}))'," if step != 1 else ""
-        region = f"crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}," if crop else ""
+        region = _region(crop)
         scale = f"scale={width}:-2"
         size = max(12, width // 30)
         if beside:
@@ -204,6 +207,101 @@ def cut_rows(path, cache, cuts, around=2, tile_width=192, music=None):
     return result
 
 
+def _reads_as(path, video):
+    """(scale filter reading the file's YUV as RGB, how): with the file's own matrix tag, else the usual one for its size, since
+    FFmpeg reads an untagged HD file as BT.601 and shifts its colours."""
+    from .fx import _probe
+    space = _probe(path)[0].get("color_space")
+    if space:
+        return "scale", {"value": space, "source": "file"}
+    assumed = "bt709" if max(video["width"], video["height"]) >= 1280 else "smpte170m"
+    return f"scale=in_color_matrix={assumed}", {"value": assumed, "source": "assumed"}
+
+
+def _region(crop):
+    return f"crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}," if crop else ""
+
+
+def scopes(path, cache, at, crop=None):
+    """One row per frame: the picture, its luma waveform, its vectorscope and its RGB parade."""
+    _, video, rate, total = _facts(path, cache)
+    for frame in at:
+        _inside(frame, 1, total)
+    rgb, matrix = _reads_as(path, video)
+    width, height = SCOPE_WIDTH, SCOPE_HEIGHT
+
+    def build(base):
+        out = base.with_suffix(".png")
+        command, rows = [media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y"], []
+        wave = "waveform=mode=column:intensity=0.12:graticule=green:flags=numbers+dots:opacity=0.6"
+        for index, frame in enumerate(at):
+            command += [*_seek(frame, rate, video), "-i", str(path)]
+            rows.append(f"[{index}:v:0]{_frames(frame, 1, rate)},{_region(crop)}split=4[p{index}][w{index}][v{index}][r{index}];"
+                        f"[p{index}]{media._fit(width, height)},{rgb},format=rgb24,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x181818,"
+                        f"{_number(frame, 16)}[a{index}];"
+                        # Luma and chroma are plotted as stored: no matrix applies to them.
+                        f"[w{index}]scale={width}:{height},format=yuv444p,{wave}:display=overlay:components=1,format=rgb24,setsar=1[b{index}];"
+                        f"[v{index}]scale={width}:{height},format=yuv444p,vectorscope=mode=color4:intensity=0.03:graticule=green:flags=name:opacity=0.8,"
+                        f"scale=in_color_matrix=bt709,format=rgb24,setsar=1[c{index}];"
+                        f"[r{index}]scale={width // 3}:{height},{rgb},format=gbrp,{wave}:display=parade:components=7,format=rgb24,setsar=1[d{index}];"
+                        f"[a{index}][b{index}][c{index}][d{index}]hstack=inputs=4[s{index}]")
+        stack = "" if len(at) == 1 else ";" + "".join(f"[s{index}]" for index in range(len(at))) + f"vstack=inputs={len(at)}[sheet]"
+        media._run([*command, "-filter_complex", ";".join(rows) + stack, "-map", "[sheet]" if stack else "[s0]", "-frames:v", "1", str(out)], 300)
+        w, h = media._size(out)
+        return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "frames": list(at),
+                "rate": f"{rate.numerator}/{rate.denominator}", "matrix": matrix,
+                "layout": "one row per frame, left to right: the picture; luma waveform (stored values, 16 is black and 235 white in limited range); "
+                          "vectorscope (boxes: the primaries at 75 and 100 %); red, green and blue parade (RGB, 0 to 255)"}
+    return media._cached(cache, media._key(path, "evidence_scopes", at=list(at), crop=crop), build)
+
+
+def difference(path, cache, frame, beside, width=480, crop=None):
+    """One frame beside another, and a map of where they differ, with SSIM and PSNR over the whole picture."""
+    from .fx import STAT
+    _, video, rate, total = _facts(path, cache)
+    _inside(frame, 1, total)
+    other, first = Path(beside["path"]), beside["start_frame"]
+    try:
+        _, right, right_rate, right_total = _facts(other, cache)
+        _inside(first, 1, right_total)
+    except ToolError as error:
+        raise ToolError(f"beside: {error}") from error
+    (left_rgb, left_matrix), (right_rgb, right_matrix) = _reads_as(path, video), _reads_as(other, right)
+    width -= width % 2
+    dar = Fraction(video["dar"].replace(":", "/")) if video.get("dar") else Fraction(video["width"], video["height"])
+    height = max(2, round(width / dar / 2) * 2)
+
+    gain = f"'min(255,val*{HEAT_GAIN})'"
+
+    def build(base):
+        out = base.with_suffix(".png")
+        stats = {name: base.with_suffix(f".{name}.txt") for name in ("ssim", "psnr")}
+        fit = f"{media._fit(width, height)},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        size = max(12, width // 30)
+        graph = (f"[0:v:0]{_frames(frame, 1, rate)},{_region(crop)}{fit},{left_rgb},format=gbrp,split=4[a][a1][a2][a3];"
+                 f"[1:v:0]{_frames(first, 1, rate)},{_region(crop)}{fit},{right_rgb},format=gbrp,split=4[b][b1][b2][b3];"
+                 # In RGB throughout: a grey or YUV step here bends the values the colours stand for (measured).
+                 f"[a1][b1]blend=all_mode=difference,colorchannelmixer={LUMA_MIX},"
+                 f"lutrgb=r={gain}:g={gain}:b={gain},pseudocolor=preset=turbo[h];"
+                 # The statistics are written beside the picture under bare names: a Windows path would need escaping in a filter.
+                 f"[a2][b2]ssim=stats_file={stats['ssim'].name},nullsink;[a3][b3]psnr=stats_file={stats['psnr'].name},nullsink;"
+                 f"[a]{_number(frame, size)}[an];[b]{_number(first, size)}[bn];[an][bn][h]hstack=inputs=3[sheet]")
+        media._run([media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *_seek(frame, rate, video), "-i", str(path),
+                    *_seek(first, right_rate, right), "-i", str(other), "-filter_complex", graph, "-map", "[sheet]", "-frames:v", "1", str(out)],
+                   300, cwd=cache)
+        found = {name: STAT.findall(file.read_text("utf-8")) if file.is_file() else [] for name, file in stats.items()}
+        if not all(found.values()):
+            raise ToolError("The two frames could not be compared; check the frame numbers.")
+        ssim, psnr = (float(found[name][0][1]) for name in ("ssim", "psnr"))
+        w, h = media._size(out)
+        return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "frame": frame, "matrix": left_matrix,
+                "beside": {**beside, "matrix": right_matrix}, "ssim": round(ssim, 4), **({"psnr_db": round(psnr, 1)} if math.isfinite(psnr) else {}),
+                "layout": "left to right: the frame, the frame beside it, their luma difference from dark blue (none) through green to dark red "
+                          f"({255 // HEAT_GAIN} levels of 255 or more); the scale is fixed, so two maps compare",
+                "units": "ssim: 1 for identical pictures; psnr_db is absent when they are identical"}
+    return media._cached(cache, media._key(path, "evidence_diff", frame=frame, width=width, crop=crop, beside=media._key(other, "beside", start=first)), build)
+
+
 def _canvas(measured):
     """The tracks drawn in grey levels on one axis, the picture's own length (frames / rate): loudness bars at the bottom where
     the series has a value, a lighter band along the top where beats were measured and beat ticks inside it, cuts as
@@ -287,4 +385,8 @@ def call(cache, arguments):
                     arguments.get("crop"), arguments.get("fps"), arguments.get("beside"), arguments.get("speed", 1))
     if kind == "cuts":
         return cut_rows(path, cache, arguments["cuts"], arguments.get("around", 2), music=arguments.get("music"))
+    if kind == "scopes":
+        return scopes(path, cache, arguments["at"], arguments.get("crop"))
+    if kind == "diff":
+        return difference(path, cache, arguments["at"][0], arguments["beside"], arguments.get("width", 480), arguments.get("crop"))
     return score(path, cache, arguments.get("threshold"), arguments.get("music"))

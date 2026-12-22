@@ -312,6 +312,69 @@ class EvidenceTests(unittest.TestCase):
         subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=d=3", "-y", str(short)], check=True, capture_output=True, timeout=60)
         self.assertIn("at least 10 s", self.evidence(**args, music={"path": str(short)})["beats_absent"])
 
+    def rgb(self, path):
+        width, height, _ = pixels(path)
+        data = subprocess.run([FFMPEG, "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], check=True, capture_output=True, timeout=60).stdout
+        return width, height, lambda x, y: tuple(data[(y * width + x) * 3:(y * width + x) * 3 + 3])
+
+    def test_scopes_plot_the_values_of_each_frame(self):
+        cut = cuts_at("30")[0]
+        sheet = self.evidence(kind="scopes", path=str(self.cuts), at=[cut - 1, cut])
+        width, height, at = self.rgb(sheet["path"])
+        self.assertEqual((width, height, sheet["frames"]), (480 * 2 + 256 + 480, 2 * 256, [cut - 1, cut]))
+        self.assertEqual(sheet["matrix"], {"value": "smpte170m", "source": "assumed"})
+        for row, stored in enumerate((40, 200)):   # flat grey frames of luma 40, then 200
+            lines = {y for y in range(256) for x in (700, 703, 706) if min(at(x, row * 256 + y)) > 150}
+            self.assertTrue(lines and all(abs(255 - y - stored) <= 2 for y in lines), (stored, sorted(lines)))
+            centre = [(x, y) for x in range(960, 1216) for y in range(256) if min(at(x, row * 256 + y)) > 15]
+            self.assertTrue(centre and all(abs(x - 960 - 128) <= 6 and abs(y - 128) <= 6 for x, y in centre), "grey has no chroma")
+        self.assertTrue(self.evidence(kind="scopes", path=str(self.cuts), at=[cut - 1, cut])["cached"])
+        self.assertEqual(self.evidence(kind="scopes", path=str(self.cuts), at=[0])["height"], 256)
+
+    def test_scopes_read_hd_colours_with_the_files_matrix_or_the_usual_one(self):
+        # The same BT.709 green, tagged and not: FFmpeg alone would read the untagged one as BT.601 (0, 216, 0).
+        for name, tags, source in (("tagged", ["-colorspace", "bt709"], "file"), ("untagged", [], "assumed")):
+            path = self.root / f"green-{name}.mkv"
+            unknown = "" if tags else ",setparams=colorspace=unknown"
+            subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=0x00ff00:s=1280x720:r=30:d=0.2", "-vf",
+                            f"scale=out_color_matrix=bt709,format=yuv420p{unknown}", "-c:v", "ffv1", *tags, "-y", str(path)],
+                           check=True, capture_output=True, timeout=60)
+            sheet = self.evidence(kind="scopes", path=str(path), at=[2])
+            with self.subTest(name=name):
+                self.assertEqual(sheet["matrix"], {"value": "bt709", "source": source})
+                red, green, blue = self.rgb(sheet["path"])[2](240, 60)
+                self.assertTrue(green >= 250 and red <= 5 and blue <= 5, (red, green, blue))
+
+    def test_diff_maps_where_two_frames_differ(self):
+        left, right = self.root / "plain.mov", self.root / "boxed.mov"
+        for path, chain in ((left, "null"), (right, "drawbox=x=40:y=20:w=40:h=30:color=white:t=fill")):
+            subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=0.5", "-vf", chain, "-c:v", "mpeg4", "-q:v", "1",
+                            "-y", str(path)], check=True, capture_output=True, timeout=60)
+        beside = {"path": str(right), "start_frame": 7}
+        sheet = self.evidence(kind="diff", path=str(left), at=[3], beside=beside, width=320)
+        width, height, at = self.rgb(sheet["path"])
+        self.assertEqual((width, height, sheet["frame"], sheet["beside"]["start_frame"]), (960, 180, 3, 7))
+        none, much = at(640 + 200, 120), at(640 + 60, 35)
+        self.assertTrue(none[0] < 80 and none[2] < 120, none)            # turbo's first colour
+        self.assertTrue(much[0] > 90 and max(much[1:]) < 40, much)       # and its last
+        self.assertLess(sheet["ssim"], 1)
+        self.assertGreater(sheet["psnr_db"], 5)
+        same = self.evidence(kind="diff", path=str(left), at=[3], beside={"path": str(left), "start_frame": 3}, width=320)
+        self.assertEqual(same["ssim"], 1.0)
+        self.assertNotIn("psnr_db", same)
+        cropped = self.evidence(kind="diff", path=str(left), at=[3], beside=beside, width=320, crop={"x": 0.5, "y": 0, "width": 0.5, "height": 1})
+        self.assertGreater(cropped["ssim"], sheet["ssim"])               # the box is outside the crop
+        self.assertEqual([path.name for path in self.bridge.media_cache().iterdir() if path.name.startswith(".")], [])
+
+    def test_scopes_and_diff_refuse_missing_or_foreign_arguments(self):
+        beside = {"path": str(self.ramp), "start_frame": 0}
+        for arguments, pattern in (({"kind": "scopes"}, "no at"), ({"kind": "scopes", "at": [1], "beside": beside}, "got beside"), ({"kind": "scopes", "at": [0] * 5}, "5 items"),
+                                   ({"kind": "scopes", "at": [180]}, "not all inside"), ({"kind": "diff", "at": [1]}, "no beside"),
+                                   ({"kind": "diff", "at": [1, 2], "beside": beside}, "single frame"),
+                                   ({"kind": "diff", "at": [1], "beside": {**beside, "start_frame": 180}}, "beside: Frames")):
+            with self.subTest(arguments=arguments), self.assertRaisesRegex(ToolError, pattern):
+                self.evidence(path=str(self.ramp), **arguments)
+
     def test_a_one_frame_flash_shows_in_the_luma_of_its_row(self):
         flash = make(self.root / "flash.mov", "30", [30, 31], seconds=2, audio=False)
         row = self.evidence(kind="cuts", path=str(flash), cuts=[30])["rows"][0]

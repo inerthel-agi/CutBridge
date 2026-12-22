@@ -265,6 +265,8 @@ the bottom left; no file path is burned in.
 | `clip` | `start_frame`, `frames` (≤ 600), `fps`?, `width`? (160 to 960, default 480), `audio`?, `crop`?, `beside`?, `speed`? | An MP4 at the source rate by default. With `audio`, sound keeps its timing, including a delayed start. |
 | `cuts` | `cuts` (≤ 12 frame numbers), `around`? (1 to 4, default 2), `music`? | A JPEG, one row per cut: the cut frame in the middle, moved inside the file near its edges. Each row is measured (below) |
 | `score` | `threshold`?, `music`? | A PNG of the profile over the picture's length (frames / rate): cuts as white lines; along the top, a lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from -70 to 0 LUFS where it was measured; above the middle frame of up to 16 shots |
+| `scopes` | `at` (1 to 4 frame numbers), `crop`? | A PNG, one row per frame: the picture, its luma waveform, its vectorscope and its RGB parade |
+| `diff` | `at` (one frame number), `beside: {path, start_frame}`, `width`? (per picture, default 480), `crop`? | A PNG: the frame, the frame beside it, and a map of where they differ |
 
 For a longer review, set `fps` to a whole number from 1 to 30 at or below
 the source rate. `start_frame` always counts source frames. `frames` counts
@@ -281,6 +283,21 @@ joins two similar pictures, as in a jump cut. With `music: {path, start?}`,
 `beat_offset_ms` is the distance to the nearest beat (positive = after it),
 absent outside the music; `beats_absent` says why there is no grid. These are
 measurements: a flash or a jump cut can be the choice.
+
+**Read a grade.** `scopes` plots stored values: in a limited-range file, 16 is
+black and 235 white on the waveform; the parade is RGB from 0 to 255. Put two
+shots that should match in one call (`at: [1202, 1203]`) and compare their
+rows. The vectorscope's boxes mark the primaries at 75 and 100 %. `matrix` says
+how the colours were read: the file's own tag (`source: "file"`), or the usual
+matrix for its size when it has none (`"assumed"`: BT.709 from 1280 pixels on
+the long side, else BT.601).
+
+**Map a difference.** `diff` compares single frames of two versions, or of one
+file. The map runs from dark blue (no luma difference) through green to dark
+red (63 levels of 255 or more); its scale never changes, so two maps compare.
+`ssim` is 1 for identical pictures and `psnr_db` is then absent. A shift of one
+frame or a different fit lights up every edge: align the frames first with
+`cutbridge_compare`. For several looks side by side, use `cutbridge_frame_sheet`.
 
 **Compare two ranges.** For A/B sketches or a before/after, set
 `beside: {path, start_frame}`. Both fields are required. Give an absolute

@@ -595,7 +595,8 @@ class SchemaTests(unittest.TestCase):
         # event_id and expected_revision descriptions (repeated 12 and 25 times).
         # 63985 with cutbridge_frame_sheet guides and cutbridge_evidence cut measures (about 0.4 kB).
         # 64353 with cutbridge_direction report and its labelled files (about 0.4 kB).
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 64400)
+        # 64605 with cutbridge_evidence scopes and diff (about 0.25 kB).
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 64650)
 
 
 if __name__ == "__main__":

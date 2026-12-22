@@ -54,6 +54,9 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
 - `cutbridge_evidence` `cuts` rows give the mean luma of each frame and the
   luma and picture difference across the cut. Add `music` for the offset to
   the nearest beat.
+- `cutbridge_evidence` `scopes` draws the waveform, vectorscope and RGB parade
+  of up to four frames. `diff` puts two frames beside a map of their
+  differences with SSIM and PSNR.
 - `cutbridge_direction` `report` writes a local HTML page of a workspace with
   copies of the pictures and clips you pass, for a person to review. It runs
   no script and loads nothing from a network.
