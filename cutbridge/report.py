@@ -110,7 +110,7 @@ def _page(ws, bridge, names, labels):
     parts.append(f"<h2>Checks of the conventions</h2><article>{_value(coherence)}</article>")
     parts.append("<h2>Journal</h2><ol>" + "".join(
         f'<li><time>{_text(entry.get("utc", ""))}</time> <strong>{_name(entry.get("kind", ""))}</strong> {_text(entry.get("text", ""))} '
-        f'<span class="meta">{_text(", ".join(map(str, entry.get("refs") or [])))}</span></li>' for entry in ws.entries()) + "</ol></main></body></html>")
+        f'<span class="meta">{_text(", ".join(map(str, entry["refs"])) if isinstance(entry.get("refs"), list) else "")}</span></li>' for entry in ws.entries()) + "</ol></main></body></html>")
     return "".join(parts), sum(map(len, by_type.values()))
 
 

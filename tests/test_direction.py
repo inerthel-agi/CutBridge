@@ -286,11 +286,14 @@ class DirectionTests(unittest.TestCase):
         for shown in ("Cut at frame 180", "clip.mp4", "Blue & grey.", "Keep the long take."):
             self.assertIn(shown, text)
         self.assertNotIn("Red.", text)   # a replaced version is not the current state
-        first = (folder / "report.html").read_bytes()
-        self.assertEqual(Path(self.call("report")["path"]).parent.name, "0002")
-        self.assertEqual((folder / "report.html").read_bytes(), first)
         self.assertEqual([name for name in self.files() if not name.startswith("reports/")], before)
         self.assertTrue(self.call("verify")["ok"])
+        last = sorted((self.folder / "journal").iterdir())[-1]   # an entry edited by hand is shown, with what the check says of it
+        last.write_text(json.dumps({**read_json(last), "refs": 7, "text": ["odd"]}), "utf-8")
+        self.assertIn("The journal check reports:", self.page(self.call("report"))[2])
+        first = (folder / "report.html").read_bytes()
+        self.assertEqual(Path(self.call("report")["path"]).parent.name, "0003")
+        self.assertEqual((folder / "report.html").read_bytes(), first)
 
     def test_report_shows_every_text_as_text(self):
         attack = "</dd><script>alert(1)</script><img src=x onerror=alert(1)> \"' & https://example.com/x.png"

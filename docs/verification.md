@@ -1,5 +1,31 @@
 # Verification record
 
+## Review and measurement tools, 2026-12-22 (CutBridge 1.2.0, connector unchanged)
+
+Simulated and offline only: **nothing was run in VEGAS**.
+
+- **Python tests.** 547 tests pass on Python 3.14 with FFmpeg 8.1 (18 new);
+  the direction, evidence, profile, media and schema files also pass on 3.11
+  and 3.13. `Build-Vegas.ps1` builds and `Test-Vegas.ps1` passes (simulated).
+  Tool list 64732 bytes (limit raised to 64800).
+- **Report.** A synthetic workspace opened from disk in Chrome, headless, at
+  1280 and 500 pixels wide: pictures and clip load under the page's policy, a
+  `<script>` in a stance shows as text, no console message. Not tried in
+  another browser, nor with a screen reader.
+- **Scopes and difference map.** Looked at on test patterns. An untagged HD
+  green reads (0, 255, 0) with the assumed BT.709 matrix. In the map, a YUV
+  step before FFmpeg's `pseudocolor` bent the colours: the chain stays in RGB.
+- **Picture track.** On a 25 s 1080x1920 render at 59.94 fps the profile takes
+  1.6 s and `picture: true` adds 1.8 s (51 steps, 1.6 kB). Numbers only: the
+  footage was not opened.
+- **Hardware encoding was not added to evidence clips.** 600 frames of the
+  same render at 480 pixels: libx264 0.98 s, NVENC 0.93 s, no encoder 0.80 s;
+  `-hwaccel auto` was slower than decoding on the processor. AMF and QSV
+  cannot run on this machine.
+
+Not verified: `guides` on a real `vegas_snapshot`, and whether these measures
+help an editor decide.
+
 ## Storage outside the CutBridge folder, 2026-12-22 (CutBridge 1.2.0, connector unchanged)
 
 Simulated and offline only: **nothing was run in VEGAS**. VEGAS was closed.
