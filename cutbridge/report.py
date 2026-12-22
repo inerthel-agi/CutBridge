@@ -5,6 +5,7 @@ own policy blocks anything else. The only style attributes are numbers this modu
 The page and its copies of the media go into a new folder, never over another report.
 """
 
+from datetime import datetime, timedelta, timezone
 import html
 import itertools
 import json
@@ -206,14 +207,24 @@ def _axis(total, fps):
     return f'<div class="axis" aria-hidden="true">{labels}</div>'
 
 
+def _rows(pairs):
+    return "".join(f'<tr><th scope="row" class="k">{_text(label)}</th><td>{_text(value)}</td></tr>' for label, value in pairs)
+
+
 def _profile(doc_id, document, intentions, open_):
-    """Measures of one profile: the edit's shots, sequences, loudness and motion on one time axis, and the summary table."""
+    """Measures of one profile: the file they were taken on, its shots, sequences, loudness and motion on one time axis, and the summary table."""
+    target = document["target"]
+    modified = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(target["modified_ns"]) // 1000)
+    # Two versions of a render can share one path: the size and date say which one was measured.
+    identity = [("File", target["path"]), ("File when measured", f"{target['bytes']:,} bytes, modified {timestamp(modified)}")]
+    heading = f"Measures of {_text(Path(target['path']).name)}, profile {_text(doc_id)}"
     tracks, summaries = document.get("tracks", {}), document.get("summaries", {})
     whole = summaries.get("whole", {})
     total = int(whole.get("frames", 0) or 0)
     fps = float(Fraction(document.get("rate", "1")))
     if not total or fps <= 0:
-        return f'<details id="{_text(doc_id)}"><summary>Measures, profile {_text(doc_id)}</summary><p class="meta">Not drawn: no frame count.</p></details>'
+        return (f'<details id="{_text(doc_id)}"><summary>{heading}</summary><table class="sum"><tbody>{_rows(identity)}</tbody></table>'
+                '<p class="meta">Not drawn: no frame count.</p></details>')
     shots = _shots(tracks, total)
     groups = _groups(shots)
     blocks = "".join(f'<i class="{tone}"{_style("flex-grow:" + str(group["end"] - group["start"]))} '
@@ -233,21 +244,21 @@ def _profile(doc_id, document, intentions, open_):
     motion = _series_row(f"{_text(doc_id)}-motion", "Motion, mean luma difference per 0.5 s; fixed scale 0 to 40 levels; each column the mean.",
                          picture.get("motion", []), 0.0, float(picture.get("step_seconds", 0.5)), total, fps, MOTION) \
         if picture.get("motion") else '<p class="meta">Motion: not measured (profile without picture).</p>'
-    summary = [("Frames / cuts / shots", f"{whole.get('frames')} / {whole.get('cuts')} / {whole.get('shots')}"),
+    summary = [*identity,
+               ("Frames / cuts / shots", f"{whole.get('frames')} / {whole.get('cuts')} / {whole.get('shots')}"),
                ("Cuts per minute", whole.get("cuts_per_minute")),
                ("Average shot", f"{whole['average_shot_seconds']} s" if "average_shot_seconds" in whole else "not measured (no picture)"),
                ("Shot frames min / median / max", _spread(whole.get("shot_frames"))),
                ("Momentary loudness, LUFS", _spread(whole.get("momentary_lufs"))),
                ("Integrated loudness, LUFS", _lufs(tracks)),
                ("Motion, levels", _spread(whole.get("motion")))]
-    rows = "".join(f'<tr><th scope="row" class="k">{_text(label)}</th><td>{_text(value)}</td></tr>' for label, value in summary)
     palette = "".join(f'<tr><td>{_swatch(item["color"])} <code>{_text(item["color"])}</code></td><td>{round(item["share"] * 100)} %</td></tr>'
                       for item in whole.get("palette", []) if _hex(item.get("color")))
     palette_table = (f'<table class="fit"><caption>Palette: most common colours, with their share of the pixels</caption><tbody>{palette}</tbody></table>'
                      if palette else "")
-    return (f'<details id="{_text(doc_id)}"{" open" if open_ else ""}><summary>Measures, profile {_text(doc_id)} '
+    return (f'<details id="{_text(doc_id)}"{" open" if open_ else ""}><summary>{heading} '
             f'<span class="meta">({total / fps:.1f} s at {fps:.2f} fps)</span></summary>'
-            f'<div class="scroll"><table class="sum"><tbody>{rows}</tbody></table></div>{palette_table}'
+            f'<div class="scroll"><table class="sum"><tbody>{_rows(summary)}</tbody></table></div>{palette_table}'
             f'<h3>Edit in time</h3><p class="meta">Shots, sequences, loudness and motion share one time axis from the first frame of the file.{grouped}</p>'
             f'<ul class="key"><li><i class="a"></i>shot, one block per shot (alternating tones)</li>'
             f'<li><i class="seq"></i>sequence of the intention</li></ul>'
@@ -384,10 +395,12 @@ def _cell(ident, letter, sketch, media_by_path, used):
     return f'<div>{_figure({**item, "label": letter + ": " + item["label"]})}</div>'
 
 
-def _kit_table(measures_for_kit):
-    """A kit's target and measured numbers, its tokens and its bake checks, in tables."""
+def _kit_table(measures_for_kit, files):
+    """A kit's target and measured numbers, its tokens and its bake checks, in tables. files: the file each profile measured."""
     rows = []
     for entry in measures_for_kit.get("measures", []):
+        if "profile" in entry:
+            rows.append((f"{files.get(entry['profile'], 'unknown file')}, profile {entry['profile']}", "", "", "", ""))
         if "palette" in entry and "colours" in entry["palette"]:
             for item in entry["palette"]["colours"]:
                 rows.append((f"Palette {item['color']}: distance to nearest {item['nearest']}", f"share {item.get('share_target', 'none')}",
@@ -454,6 +467,8 @@ def _page(ws, bridge, media):
     free = [item for item in media if item["name"] not in used]
     entries = ws.entries()
     kit_measures = {entry["kit"]: entry for entry in checked["coherence"].get("kits", [])}
+    files = {doc_id: Path(document["target"]["path"]).name for doc_id, (doc_type, document, modified) in content.items()
+             if doc_type == "profile" and not modified}
     looks = checked["coherence"].get("bindings", [])
     look_rows = [item for binding in looks for item in binding.get("looks", [])]
     parts = [f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{_text(POLICY)}">'
@@ -483,7 +498,7 @@ def _page(ws, bridge, media):
             elif kind == "evaluation":
                 body.append(_evaluation(doc_id, document, links))
             elif kind == "kit":
-                body.append(_document(doc_id, document, modified) + _kit_table(kit_measures.get(doc_id, {})))
+                body.append(_document(doc_id, document, modified) + _kit_table(kit_measures.get(doc_id, {}), files))
             elif kind == "profile":
                 body.append(_profile(doc_id, document, intentions, len(by_type[kind]) <= OPEN_UP_TO))
             elif kind == "material":
