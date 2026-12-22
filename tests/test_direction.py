@@ -321,6 +321,9 @@ class DirectionTests(unittest.TestCase):
         self.assertEqual(other["loudness"], {"absent": "profile has no integrated loudness (measured before this field, or no sound)"})
         self.assertEqual(entry["tokens"], [{"token": "accent", "intention": intention["id"], "kit_value": "#ff3b30",
                                             "intention_value": "#ff3b30", "differs": False}])
+        page = self.page(self.call("report"))[2]
+        for row, name in ((first, self.clip.name), (other, "other.mp4")):   # two files compared with one kit: each group of rows names its own
+            self.assertIn(f"{name}, profile {row['profile']}", page.split("Target and measured", 1)[1].split("Measures of", 1)[0])
         from test_profiles import VERDICT, words
         self.assertEqual(words(reply["coherence"]["kits"]) & VERDICT, set())
         unadopted = self.put("kit", name="Unused")
@@ -480,6 +483,21 @@ class DirectionTests(unittest.TestCase):
         self.assertIn("scale -40 to 0 LUFS", text)
         self.assertIn(f"profile {profile['id']}", text)
         self.assertIn(f'id="{profile["id"]}"', Path(reply["path"]).read_text("utf-8"))
+
+    def test_report_names_the_file_each_profile_measured(self):
+        from cutbridge import report
+        stored = [self.profile(target=name) for name in ("cut & v1.mp4", "cut v2.mp4")]
+        text = self.page(self.call("report"))[2]
+        for profile in stored:
+            target = json.loads((self.folder / "documents" / f"{profile['id']}.json").read_text("utf-8"))["target"]
+            with self.subTest(target["path"]):
+                self.assertIn(f"Measures of {Path(target['path']).name}, profile {profile['id']}", text)
+                self.assertIn(target["path"], text)
+        dated = {"target": {"path": "D:/a/<b>.mp4", "bytes": 1234567, "modified_ns": "1766440874123456700"}, "rate": "30/1"}
+        for drawn in ({}, {"summaries": {"whole": {"frames": 30}}}):   # without a frame count, only the file is shown
+            page = report._profile("x", {**dated, **drawn}, [], True)
+            self.assertIn("1,234,567 bytes, modified 2025-12-22T22:01:14.123Z", page)
+            self.assertIn("Measures of &lt;b&gt;.mp4, profile x", page)
 
     def test_report_ids_are_unique_and_a_track_has_no_empty_column_between_values(self):
         from cutbridge import report
