@@ -1,7 +1,5 @@
 # CutBridge
 
-> The [license](LICENSE) prohibits using Claude, including Claude Code, on this repository’s content. References to Claude describe compatibility only.
-
 CutBridge connects MCP-compatible agents to VEGAS Pro 23 on Windows.
 Codex, Claude Code, and Gemini CLI can inspect media, edit a timeline, save a
 project, and render through a local VEGAS extension.
@@ -184,7 +182,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 
 ## License
 
-[MIT with the No Claude condition](LICENSE). Media and third-party software retain their own licenses.
+[MIT](LICENSE). Media and third-party software retain their own licenses.
 Third-party material is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 CutBridge is an independent project. It is not affiliated with or endorsed by
