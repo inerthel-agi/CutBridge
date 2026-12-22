@@ -3,10 +3,12 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -254,6 +256,166 @@ class DirectionTests(unittest.TestCase):
             {"id": sketches[0], "path": str(self.clip), "bytes": self.clip.stat().st_size}, {"id": sketches[1], "path": str(gone), "bytes": None}])
         self.assertTrue(self.clip.is_file())
 
+    # Look kits, intention treatment of memory, bakes against looks (step D4). One workspace per test, small fixtures.
+
+    KIT = {"name": "Night bus", "palette": {"colours": [{"color": "#1c1c22", "share": 0.3}], "tolerance_distance": 48},
+           "rhythm": {"average_shot_seconds": 1.5, "tolerance_seconds": 0.3}, "loudness": {"integrated_lufs": -16, "tolerance_lu": 1},
+           "safe_zones": {"top": 0.1, "bottom": 0.1, "left": 0.05, "right": 0.05}, "subtitles": {"style": "bold", "position": "bottom"},
+           "looks": [{"name": "accent", "chain": [{"effect": "vignette_soft"}]}], "tokens": [{"name": "accent", "value": "#ff3b30", "by": "agent"}]}
+
+    def profile(self, intention=None, target=None, loudness=-15.2, shot=1.62, colour="#1c1c22", folder=None):
+        """A profile document as cutbridge_profile stores it (synthetic numbers, no decoding)."""
+        path = self.clip.parent / target if target else self.clip
+        if not path.exists():
+            path.write_bytes(b"synthetic bytes")
+        fields = {"target": self.source(path), "rate": "30/1",
+                  "tracks": {"cuts": [30, 600, 900], "shot_durations": [30, 570, 300, 900], "loudness": {"step_seconds": 0.5, "first_end_seconds": 0.5,
+                                                                                                         "momentary_lufs": [-18.0, -18.4, -18.2], **({} if loudness is None else {"integrated_lufs": loudness})}},
+                  "summaries": {"whole": {"frames": 1800, "cuts": 2, "shots": 3, "cuts_per_minute": 2.0, "average_shot_seconds": shot,
+                                          "momentary_lufs": {"min": -18.4, "median": -18.2, "max": -18.0},
+                                          "palette": [{"color": colour, "share": 0.31}, {"color": "#ff0000", "share": 0.1}]}},
+                  "measures": {"cuts": {"version": 1}}}
+        if intention:
+            fields["intention"] = intention
+        return direction.put_server(direction.Workspace(folder or self.folder, self.bridge.home), "profile", fields, {"agent": "cli"})
+
+    def test_a_kit_moves_between_workspaces_by_digest_and_its_values_are_checked(self):
+        kit = self.put("kit", **self.KIT)
+        stored = self.call("get", id=kit["id"])["document"]
+        portable = {key: value for key, value in stored.items() if key not in ("id", "workspace", "created_utc", "author")}
+        other = self.workspace("other")
+        self.put("kit", folder=other, **{key: value for key, value in portable.items() if key != "cutbridge_doc"},
+                 cutbridge_doc=portable["cutbridge_doc"])
+        digests = [kit_entry["digest"] for folder in (self.folder, other) for kit_entry in self.call("verify", folder=folder)["coherence"]["kits"]]
+        self.assertEqual(len(digests), 2)
+        self.assertEqual(digests[0], digests[1])
+        self.refused("repeats a colour", self.put, "kit", name="x", palette={"colours": [{"color": "#000000"}, {"color": "#000000"}],
+                                                                             "tolerance_distance": 1})
+        self.refused("add up to more than 1", self.put, "kit", name="x", palette={"colours": [{"color": "#000000", "share": 0.8},
+                                                                                             {"color": "#ffffff", "share": 0.5}],
+                                                                                 "tolerance_distance": 1})
+        self.refused("leave no picture", self.put, "kit", name="x", safe_zones={"top": 0.5, "bottom": 0.5, "left": 0, "right": 0})
+        self.refused("by user needs case", self.put, "kit", name="x", tokens=[{"name": "accent", "value": 1, "by": "user"}])
+        self.refused("number or a string", self.put, "kit", name="x", tokens=[{"name": "accent", "value": True, "by": "agent"}])
+        self.refused("is not in this workspace|unexpected fields", self.put, "kit", name="x", against="abc")   # no against: a profile id is workspace-bound
+
+    def test_an_intention_adopts_a_kit_and_verify_compares_it_with_its_profiles_only(self):
+        kit = self.put("kit", **self.KIT)
+        self.refused("kit: nope is not in this workspace", self.intention, kit="nope")
+        intention = self.intention(kit=kit["id"], fx={"tokens": {"accent": {"value": "#ff3b30", "by": "agent"}}})
+        made = self.profile(intention=intention["id"])
+        self.profile(intention=intention["id"], target="other.mp4", loudness=None, shot=1.4)   # another file, no integrated loudness
+        self.profile(target="reference.mp4")   # a reference: no intention, not compared
+        reply = self.call("verify")
+        self.assertTrue(reply["ok"], reply["problems"])
+        entry = reply["coherence"]["kits"][0]
+        self.assertEqual(entry["adopted_by"], [intention["id"]])
+        by_profile = {row["profile"]: row for row in entry["measures"]}
+        self.assertEqual(len(by_profile), 2)
+        first = by_profile[made["id"]]
+        self.assertEqual(first["palette"]["colours"][0]["distance"], 0.0)
+        self.assertEqual(first["rhythm"]["average_shot_seconds"], {"target": 1.5, "measured": 1.62, "difference": 0.12})
+        self.assertEqual(first["loudness"]["integrated_lufs"], {"target": -16, "measured": -15.2, "difference": 0.8})
+        self.assertEqual(entry["declared_only"], ["subtitles", "safe_zones"])
+        other = next(row for row in entry["measures"] if row["profile"] != made["id"])
+        self.assertEqual(other["loudness"], {"absent": "profile has no integrated loudness (measured before this field, or no sound)"})
+        self.assertEqual(entry["tokens"], [{"token": "accent", "intention": intention["id"], "kit_value": "#ff3b30",
+                                            "intention_value": "#ff3b30", "differs": False}])
+        from test_profiles import VERDICT, words
+        self.assertEqual(words(reply["coherence"]["kits"]) & VERDICT, set())
+        unadopted = self.put("kit", name="Unused")
+        listed = {row["kit"]: row for row in self.call("verify")["coherence"]["kits"]}
+        self.assertEqual((listed[unadopted["id"]]["adopted_by"], listed[unadopted["id"]]["note"]), ([], "no current intention adopts this kit"))
+
+    def test_verify_compares_a_bake_with_the_look_of_the_same_name(self):
+        from cutbridge import fx
+        kit = self.put("kit", **self.KIT)
+        self.intention(kit=kit["id"], fx={"tokens": {"accent": {"value": "#ff3b30", "by": "agent"}}})
+        expected = fx.resolve_chain([{"effect": "vignette_soft"}], self.bridge.home)[0]
+        chain = [{"effect": "vignette_soft", "version": expected["effect"]["version"], "anchor_frame": 0, "params": expected["values"]}]
+        numeric = next(name for name, value in expected["values"].items() if isinstance(value, (int, float)) and not isinstance(value, bool))
+        bake = self.root / "edit" / "clip.fx-0123456789ab.mp4"
+        bake.write_bytes(b"baked")
+        bake.with_suffix(".json").write_text(json.dumps({"key": "k" * 64, "chain": chain}), "utf-8")
+        proposal = self.put("proposal", scope="sequence", kind="repair", starting_point="Warm", status="sketched",
+                            experimental={"binding": {"applies": ["accent"], "resolved": {"chain": chain},
+                                                      "applied": [{"bake_key": "k" * 64, "output": str(bake)}]}})
+        self.assertTrue(proposal["id"])
+        row = self.call("verify")["coherence"]["bindings"][0]["looks"][0]
+        self.assertEqual((row["token"], row["effects"][0]["params"]), ("accent", {}))
+        receipt = bake.with_suffix(".json")
+        changed = json.loads(receipt.read_text("utf-8"))
+        changed["chain"][0]["params"][numeric] = "moved"
+        receipt.write_text(json.dumps(changed), "utf-8")
+        row = self.call("verify")["coherence"]["bindings"][0]["looks"][0]
+        self.assertEqual(row["effects"][0]["params"], {numeric: [expected["values"][numeric], "moved"]})
+        receipt.unlink()
+        self.assertEqual(self.call("verify")["coherence"]["bindings"][0]["looks"][0]["absent"], "receipt_missing")
+
+    def test_a_look_with_a_lut_compares_contents_and_never_opens_a_network_path(self):
+        from cutbridge import fx
+        lut = self.root / "look d'été.cube"
+        lut.write_text("LUT_3D_SIZE 2\n" + "".join(f"{r} {g} {b}\n" for b in (0, 1) for g in (0, 1) for r in (0, 1)), "utf-8")
+        item = {"effect": "lut", "params": {"path": str(lut)}}
+        chain = fx.receipt_chain(fx.resolve_chain([item]))
+        row = direction._look([item], chain, self.bridge.home)["effects"][0]
+        self.assertEqual(row["lut"]["sha256"][0], row["lut"]["sha256"][1])
+        lut.write_text(lut.read_text("utf-8").replace("1 1 1", "0.9 1 1"), "utf-8")
+        row = direction._look([item], chain, self.bridge.home)["effects"][0]
+        self.assertNotEqual(row["lut"]["sha256"][0], row["lut"]["sha256"][1])
+        with patch("pathlib.Path.open", side_effect=AssertionError("a network path was opened")):
+            row = direction._look([{"effect": "lut", "params": {"path": r"\\attacker\share\x.cube"}}], chain, self.bridge.home)["effects"][0]
+        self.assertIn("network", row["lut"]["absent"])
+
+    def test_a_receipt_written_by_hand_never_breaks_verify(self):
+        bake = self.clip.parent / "a.fx-0123456789ab.mp4"
+        entry = {"bake_key": "k" * 64, "output": str(bake)}
+        for chain in ("text", [3], [{"effect": "identity"}], [{"effect": "identity", "params": []}]):
+            bake.with_suffix(".json").write_text(json.dumps({"key": "k" * 64, "chain": chain}), "utf-8")
+            with self.subTest(chain=chain):
+                found = direction._binding({"applies": ["accent"], "applied": [entry]}, set(), self.bridge, {"accent": ("kit", [{"effect": "identity"}])})
+                self.assertEqual(found["looks"][0]["absent"], "the receipt holds no readable chain")
+
+    def test_same_shape_is_absent_when_a_file_cannot_be_read(self):
+        sketches = [self.put("sketch", proposal=self.put("proposal", scope="sequence", kind="repair", starting_point=text, status="sketched")["id"],
+                             output=self.source(self.clip), kind="vegas_render") for text in ("A", "B")]
+        self.put("evaluation", level="sequence", evaluator={"blind": True}, compared=[item["id"] for item in sketches],
+                 appraisals=[{"text": "Same.", "by": "evaluator", "comparison": {"pair": [item["id"] for item in sketches], "preference": sketches[0]["id"]}}])
+        self.assertNotIn("same_shape", self.call("verify")["coherence"]["comparisons"][0])
+
+    def test_memory_search_and_the_intention_treatment_of_always_cases(self):
+        memory = self.root / "memory"
+        with patch.dict(os.environ, {"CUTBRIDGE_MEMORY": str(memory)}):
+            def add(words, applies_to="always"):
+                return self.bridge.call("cutbridge_memory", {"action": "add", "case": {"cutbridge_doc": {"type": "case", "version": 1},
+                                                                                         "user_words": words, "applies_to": applies_to}})["id"]
+            red = add("Plus de rouge, moins de flash.")
+            pace = add("Coupe plus vite.")
+            this = add("Ce plan-ci reste long.", "this_video")
+            def listed(**arguments):
+                return {case["id"] for case in self.bridge.call("cutbridge_memory", {"action": "list", **arguments})["cases"]}
+            self.assertEqual(listed(keywords=["ROUGE", "flash"]), {red})
+            self.assertEqual(listed(keywords=["Flash"], applies_to="always"), {red})
+            self.assertEqual(listed(keywords=["bleu"]), set())
+            self.assertEqual(listed(applies_to="this_video"), {this})
+            self.assertEqual(listed(applies_to="always", keywords=["coupe"]), {pace})
+            intention = self.intention(cases=[{"case": red, "treatment": "follows"}, {"case": this, "treatment": "sets_aside",
+                                                                                  "reason": "Le plan doit rester long."}])
+            self.refused("sets_aside needs a reason", self.intention, cases=[{"case": red, "treatment": "sets_aside"}])
+            self.refused("named twice", self.intention, cases=[{"case": red, "treatment": "follows"}, {"case": red, "treatment": "follows"}])
+            time.sleep(0.01)
+            late = add("Pas de musique.")
+            memory_view = self.call("verify")["coherence"]["memory"]
+            self.assertEqual(memory_view["intention"], intention["id"])
+            rows = {row["case"]: row for row in memory_view["always"]}
+            self.assertEqual(rows[red]["treatment"], "follows")
+            self.assertEqual(rows[pace], {"case": pace, "treatment": None})
+            self.assertEqual(rows[late]["created_after_intention"], True)
+            self.assertNotIn("created_after_intention", rows[red])
+            self.assertEqual(memory_view["named_other"], [{"case": this, "treatment": "sets_aside", "applies_to": "this_video"}])
+            self.assertTrue(self.call("verify")["ok"])
+            self.assertNotIn("Plus de rouge", json.dumps(self.call("verify")))   # the words stay in the memory
+
     def page(self, reply):
         """(tags, attributes, visible text) of a report."""
         from html.parser import HTMLParser
@@ -304,6 +466,67 @@ class DirectionTests(unittest.TestCase):
         first = (folder / "report.html").read_bytes()
         self.assertEqual(Path(self.call("report")["path"]).parent.name, "0004")
         self.assertEqual((folder / "report.html").read_bytes(), first)
+
+    def test_report_draws_the_edit_on_one_axis_with_numeric_styles_only(self):
+        from cutbridge import report
+        profile = self.profile()
+        reply = self.call("report")
+        tags, attributes, text = self.page(reply)
+        self.assertEqual(tags & {"script", "iframe", "object", "embed", "link", "form", "base", "svg"}, set())
+        styles = [value for name, value in attributes if name == "style"]
+        self.assertTrue(styles)
+        self.assertTrue(all(report.STYLE_VALUE.fullmatch(value) for value in styles), styles)   # numbers and checked colours only
+        self.assertIn("flex-grow:570", styles)   # the 570-frame shot is a block as wide as its frames
+        self.assertIn("scale -40 to 0 LUFS", text)
+        self.assertIn(f"profile {profile['id']}", text)
+        self.assertIn(f'id="{profile["id"]}"', Path(reply["path"]).read_text("utf-8"))
+
+    def test_report_ids_are_unique_and_a_track_has_no_empty_column_between_values(self):
+        from cutbridge import report
+        self.profile()
+        self.profile()
+        self.material()
+        page = Path(self.call("report")["path"]).read_text("utf-8")
+        ids = re.findall(r' id="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertTrue(set(re.findall(r'aria-labelledby="([^"]+)"', page)) <= set(ids))
+        row = report._series_row("x", "Motion", [1.0] * 40, 0.0, 0.5, 600, 30.0, report.MOTION)   # 20 s: 40 values, 40 columns
+        self.assertEqual((row.count('class="col"'), row.count("<i ")), (40, 40))
+        self.assertLessEqual(report._series_row("x", "Motion", [1.0] * 9000, 0.0, 0.5, 135000, 30.0, report.MOTION).count('class="col"'), report.MAX_COLUMNS)
+
+    def test_a_document_modified_by_hand_is_listed_and_never_breaks_the_page(self):
+        attack = "<img src=x onerror=alert(1)>"
+        for doc_type, stored in (("profile", self.profile()), ("material", self.material())):
+            path = self.folder / "documents" / f"{stored['id']}.json"
+            path.write_text(json.dumps({"cutbridge_doc": {"type": doc_type, "version": 1}, "rate": attack, "items": 3, "summaries": attack, "tracks": 7}), "utf-8")
+        tags, attributes, text = self.page(self.call("report"))
+        self.assertNotIn("img", tags)
+        self.assertEqual(text.count("This document was modified outside CutBridge."), 2)
+
+    def test_names_from_a_bake_receipt_are_text(self):
+        from cutbridge import report
+        attack = "<img src=x onerror=alert(1)>"
+        table = report._looks_table([{"token": attack, "output": attack, "effects": [{"effect": attack, "anchor_frame": [attack, 0], "params": {attack: [attack, 1]}}]}])
+        self.assertNotIn("<img", table)
+
+    def test_findings_link_to_their_media_and_a_compared_pair_shows_both_pictures(self):
+        other = self.clip.parent / "b.mp4"
+        other.write_bytes(b"second")
+        first, second = (self.put("sketch", proposal=self.put("proposal", scope="sequence", kind="repair", starting_point=text, status="sketched")["id"],
+                                  output=self.source(path), kind="vegas_render")
+                         for text, path in (("A", self.clip), ("B", other)))
+        self.put("evaluation", level="sequence", evaluator={"blind": True}, compared=[first["id"], second["id"]],
+                 findings=[{"register": "technical", "status": "signal", "range": {"domain": "source", "start": 0, "end": 10},
+                            "evidence": {"kind": "clip", "ref": "Sketch A"}, "text": "Plus tenu, sans flash."}],
+                 appraisals=[{"text": "Plus tenu.", "by": "evaluator", "comparison": {"pair": [first["id"], second["id"]], "preference": second["id"]}}])
+        reply = self.call("report", files=[{"path": str(self.clip), "label": "Sketch A"}, {"path": str(other), "label": "Sketch B"}])
+        page = Path(reply["path"]).read_text("utf-8")
+        _, attributes, text = self.page(reply)
+        self.assertIn('href="#m-01"', page)   # the finding's evidence names the copy by its label
+        self.assertIn("Plus tenu, sans flash.", text)   # the finding's text, exactly
+        self.assertEqual([value for name, value in attributes if name == "src"], ["01.mp4", "02.mp4"])
+        self.assertIn('class="pair"', page)
+        self.assertIn("Preference: B.", text)
 
     def test_report_shows_every_text_as_text(self):
         attack = "</dd><script>alert(1)</script><img src=x onerror=alert(1)> \"' & https://example.com/x.png"

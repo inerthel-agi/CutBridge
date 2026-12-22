@@ -11,14 +11,16 @@ or returns an image. Contracts and conventions: docs/art-direction.md.
 
 import hashlib
 import json
+import math
 import os
 import re
+import unicodedata
 import uuid
 from fractions import Fraction
 from pathlib import Path
 
 from .bridge import SERVER_ROOT, file_lock, media_transfer, read_json, timestamp, utc_now, write_json
-from .schemas import MAX_SECONDS, TEXT, ToolError, absolute_path, inside_dir, obj, validate, validate_crop, within_output_root
+from .schemas import FX_CHAIN, MAX_SECONDS, TEXT, TOOLS, ToolError, absolute_path, inside_dir, obj, validate, validate_crop, within_output_root
 
 ID_PATTERN = "^[a-z0-9][a-z0-9_]{0,39}$"   # a subset of the effects engine's names ([a-z0-9_]{1,40})
 MAX_DOCUMENT = 262144
@@ -69,6 +71,32 @@ APPRAISAL = obj({"text": TEXT, "by": strings("user", "agent", "evaluator"), "con
                  "comparison": obj({"pair": {"type": "array", "minItems": 2, "maxItems": 2, "items": ID}, "preference": ID},
                                    ("pair", "preference"))}, ("text", "by"))
 
+def tool_schema(name):
+    """The input schema of a published tool: kit fields reuse the tools' own bounds, never a copy of them."""
+    return next(item["inputSchema"] for item in TOOLS if item["name"] == name)
+
+
+COLOUR = {"type": "string", "pattern": "^#[0-9a-f]{6}$"}   # as cutbridge_profile's palette colours
+GUIDES = tool_schema("cutbridge_frame_sheet")["properties"]["guides"]           # safe_zones: {top, right, bottom, left}
+SUBTITLE_KEYS = ("style", "position", "font", "size", "words_per_cue", "max_line_chars")
+SUBTITLES = obj({key: tool_schema("vegas_add_subtitles")["properties"][key] for key in SUBTITLE_KEYS})
+CASES = {"type": "array", "maxItems": 64, "items": obj({"case": ID, "treatment": strings("follows", "sets_aside"), "reason": TEXT},
+                                                        ("case", "treatment"))}
+KIT = {"name": TEXT,
+       "palette": obj({"colours": {"type": "array", "minItems": 1, "maxItems": 6, "items": obj({"color": COLOUR, "share": UNIT}, ("color",))},
+                       "tolerance_distance": {"type": "number", "minimum": 0, "maximum": 442}}, ("colours", "tolerance_distance")),
+       "rhythm": obj({"average_shot_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 3600},
+                      "tolerance_seconds": {"type": "number", "minimum": 0, "maximum": 3600}}, ("average_shot_seconds", "tolerance_seconds")),
+       "loudness": obj({"integrated_lufs": {"type": "number", "minimum": -70, "maximum": 0},
+                        "tolerance_lu": {"type": "number", "minimum": 0, "maximum": 70}}, ("integrated_lufs", "tolerance_lu")),
+       "subtitles": SUBTITLES, "safe_zones": GUIDES,
+       "looks": {"type": "array", "maxItems": 16, "items": obj({"name": ID, "chain": FX_CHAIN}, ("name", "chain"))},
+       "tokens": {"type": "array", "maxItems": 32,
+                  "items": obj({"name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$"},
+                                "value": {"description": "a finite number or a string of 256 characters at most (checked by _rules)"},
+                                "by": strings("user", "agent"), "case": ID}, ("name", "value", "by"))},
+       "by": strings("user", "agent"), "case": ID}
+
 # Version 1 of every type: (fields, required). profile is written by the server (D1); case lives in memory (D3).
 FIELDS = {
     "brief": ({"mode": strings("autonomous", "collaborative", "guided"), "request": TEXT,
@@ -79,9 +107,10 @@ FIELDS = {
     "material": ({"items": {"type": "array", "minItems": 1, "maxItems": 2000, "items": ITEM}}, ("items",)),
     "intention": ({"stance": TEXT, "hierarchy": TEXT, "renunciations": NOTES,
                    "declared_choices": {"type": "array", "maxItems": 64, "items": obj({"text": TEXT}, ("text",))},
-                   "doubts": NOTES, "fx": OPAQUE,
+                   "doubts": NOTES, "fx": OPAQUE, "kit": ID, "cases": CASES,
                    "sequences": {"type": "array", "maxItems": 500, "items": obj({"range": FRAMES, "purpose": TEXT}, ("range", "purpose"))}},
                   ("stance",)),
+    "kit": (KIT, ("name",)),
     "proposal": ({"scope": strings("direction", "sequence", "edit"), "kind": strings("repair", "enrichment", "alternative", "structure"),
                   "targets": IDS, "starting_point": TEXT, "description": TEXT,
                   "means": obj({"kind": strings("none", "vegas", "fx"), "text": TEXT, "fx": OPAQUE}, ("kind",)),
@@ -95,7 +124,7 @@ FIELDS = {
                     "findings": {"type": "array", "maxItems": 200, "items": FINDING},
                     "appraisals": {"type": "array", "maxItems": 50, "items": APPRAISAL}, "compared": IDS},
                    ("level", "evaluator")),
-    "profile": ({"target": FILE, "rate": RATE, "tracks": OPAQUE, "summaries": OPAQUE, "measures": OPAQUE}, ("target", "rate")),
+    "profile": ({"target": FILE, "rate": RATE, "tracks": OPAQUE, "summaries": OPAQUE, "measures": OPAQUE, "intention": ID}, ("target", "rate")),
     "case": ({"scope": strings("sequence", "edit", "effect_item"),
               "shown": obj({"ids": IDS, "files": {"type": "array", "maxItems": 16, "items": FILE}}),
               "user_words": TEXT, "context": TEXT, "applies_to": strings("this_video", "similar_context", "always"),
@@ -103,7 +132,7 @@ FIELDS = {
               "decision": strings("accept", "revise", "reject"), "changes": OPAQUE}, ("user_words",)),
 }
 VERSIONS = {name: (1,) for name in FIELDS}   # versions read, oldest first; the last one is the one written
-PUT_TYPES = ("brief", "material", "intention", "proposal", "sketch", "evaluation")
+PUT_TYPES = ("brief", "material", "intention", "proposal", "sketch", "evaluation", "kit")
 SUB_ITEMS = {"material": {"items": "i"}, "intention": {"sequences": "s", "declared_choices": "c"},
              "evaluation": {"findings": "f", "appraisals": "a"}}
 HEADER = obj({"type": strings(*FIELDS), "version": {"type": "integer", "minimum": 1, "maximum": 1000}}, ("type", "version"))
@@ -351,6 +380,15 @@ def _rules(doc_type, document):
             validate_crop(item["roi"], f"{where}.roi")
     for index, sequence in enumerate(document.get("sequences", [])):
         _ordered(sequence["range"], f"{label}.sequences[{index}].range")
+    if doc_type == "intention":
+        named = [item["case"] for item in document.get("cases", [])]
+        for index, item in enumerate(document.get("cases", [])):
+            if item["treatment"] == "sets_aside" and "reason" not in item:
+                raise ToolError(f"{label}.cases[{index}]: sets_aside needs a reason (why the case does not apply here).")
+            if named.count(item["case"]) > 1:
+                raise ToolError(f"{label}.cases[{index}]: case {item['case']} is named twice.")
+    if doc_type == "kit":
+        _kit_rules(document, label)
     for index, finding in enumerate(document.get("findings", [])):
         _ordered(finding["range"], f"{label}.findings[{index}].range")
         if finding["status"] == "integrity" and "declared_choice" in finding:
@@ -361,6 +399,34 @@ def _rules(doc_type, document):
             raise ToolError(f"{label}.appraisals[{index}].comparison.preference must be one of its pair.")
     if doc_type == "sketch" and "region" in document:
         _ordered(document["region"], f"{label}.region")
+
+
+def _kit_rules(kit, label):
+    """A kit's own rules: unique names, shares and margins that add up, token values as numbers or short strings, user values with a case."""
+    palette = kit.get("palette", {}).get("colours", [])
+    colours = [item["color"] for item in palette]
+    if len(set(colours)) != len(colours):
+        raise ToolError(f"{label}.palette.colours repeats a colour.")
+    shares = [item["share"] for item in palette if "share" in item]
+    if shares and sum(shares) > 1 + 1e-9:
+        raise ToolError(f"{label}.palette shares add up to more than 1.")
+    guides = kit.get("safe_zones", {})
+    if guides.get("top", 0) + guides.get("bottom", 0) >= 1 or guides.get("left", 0) + guides.get("right", 0) >= 1:
+        raise ToolError(f"{label}.safe_zones margins leave no picture.")
+    names = [item["name"] for item in kit.get("tokens", [])]
+    if len(set(names)) != len(names):
+        raise ToolError(f"{label}.tokens repeats a name.")
+    for index, item in enumerate(kit.get("tokens", [])):
+        value = item["value"]
+        if isinstance(value, bool) or not (isinstance(value, (int, float)) and math.isfinite(value) or isinstance(value, str) and 0 < len(value) <= 256):
+            raise ToolError(f"{label}.tokens[{index}].value must be a number or a string of 256 characters at most.")
+        if item["by"] == "user" and "case" not in item:
+            raise ToolError(f"{label}.tokens[{index}]: by user needs case, the memory case that holds the user's own words.")
+    looks = [item["name"] for item in kit.get("looks", [])]
+    if len(set(looks)) != len(looks):
+        raise ToolError(f"{label}.looks repeats a name.")
+    if kit.get("by") == "user" and "case" not in kit:
+        raise ToolError(f"{label}: by user needs case, the memory case that holds the user's own words.")
 
 
 def _check_sources(document, cache):
@@ -453,6 +519,10 @@ def _check_references(doc_type, document, docs, items, amending):
 
     for index, target in enumerate(document.get("targets", [])):
         need(target, f"{label}.targets[{index}]")
+    if "kit" in document:
+        need(document["kit"], f"{label}.kit", ("kit",))
+    if "intention" in document:   # a profile names the intention it was measured with
+        need(document["intention"], f"{label}.intention", ("intention",))
     if doc_type == "sketch":
         need(document["proposal"], f"{label}.proposal", ("proposal",))
     for index, value in enumerate(document.get("compared", [])):
@@ -685,11 +755,17 @@ def verify(ws, bridge):
 
 BAKED_CLIP = re.compile(r".+\.fx-[0-9a-f]{12}\.mp4")   # the only files whose receipt verify reads (fx.plan_bake names them)
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+ENVELOPE = ("id", "workspace", "created_utc", "author", "media_transfer", "supersedes")   # what differs between workspaces
+
+
+def kit_digest(kit):
+    """Identity of a kit's content, the same in every workspace it is put into (the envelope and supersession left out)."""
+    return digest({key: value for key, value in kit.items() if key not in ENVELOPE})
 
 
 def _coherence(ws, docs, bridge):
-    """What can be checked of the recipe, comparison and budget conventions (docs/art-direction.md, Recipes and variants), from
-    documents not superseded nor modified outside CutBridge. Reports, never refuses; ok stays about integrity."""
+    """What can be checked of the conventions (docs/art-direction.md, Recipes, Look kits, Memory), from documents not superseded
+    nor modified outside CutBridge. Reports numbers and names, never refuses; ok stays about integrity."""
     current = {}
     for doc_id, info in docs.items():
         document, modified = ws.read(doc_id, info)
@@ -707,7 +783,14 @@ def _coherence(ws, docs, bridge):
                     status = ("not_named" if not isinstance(case, str) or not re.fullmatch(ID_PATTERN, case) else
                               "found" if (memory_folder(bridge, create=False) / f"{case}.json").is_file() else "missing")
                     cases.append({"intention": doc_id, "token": name, **({"case": case} if status != "not_named" else {}), "status": status})
-    bindings = [{"proposal": doc_id, **_binding(document["experimental"]["binding"], tokens, bridge)} for doc_id, document in of("proposal")
+    kits = dict(of("kit"))
+    intentions = sorted(of("intention"), key=lambda pair: docs[pair[0]]["seq"])
+    looks = {}   # look name -> (kit id, chain), from the kits the current intentions adopt
+    for doc_id, document in intentions:
+        if document.get("kit") in kits:
+            for look in kits[document["kit"]].get("looks", []):
+                looks.setdefault(look["name"], (document["kit"], look["chain"]))
+    bindings = [{"proposal": doc_id, **_binding(document["experimental"]["binding"], tokens, bridge, looks)} for doc_id, document in of("proposal")
                 if isinstance(document.get("experimental"), dict) and "binding" in document["experimental"]]
     sketches = dict(of("sketch"))
     comparisons = []
@@ -716,9 +799,11 @@ def _coherence(ws, docs, bridge):
             pair = appraisal.get("comparison", {}).get("pair", [])
             if len(pair) == 2 and all(item in sketches for item in pair):
                 first, second = (sketches[item] for item in pair)
-                shape = _shape(first["output"]["path"], bridge)
-                comparisons.append({"pair": pair, "same_region": first.get("region") == second.get("region"),
-                                    "same_shape": shape is not None and shape == _shape(second["output"]["path"], bridge)})
+                row = {"pair": pair, "same_region": first.get("region") == second.get("region")}
+                shapes = [_shape(sketch["output"]["path"], bridge) for sketch in (first, second)]
+                if None not in shapes:   # an unreadable file says nothing about its shape: the key is then absent
+                    row["same_shape"] = shapes[0] == shapes[1]
+                comparisons.append(row)
     discarded = []
     for doc_id, document in of("sketch"):
         proposal = document.get("proposal")
@@ -734,8 +819,140 @@ def _coherence(ws, docs, bridge):
     briefs = of("brief")
     declared = briefs[-1][1].get("budget", {}) if briefs else {}
     recorded = {"directions": sum(1 for _, document in of("proposal") if document.get("scope") == "direction"), "sketches": len(sketches)}
-    return {"bindings": bindings, "cases": cases, "comparisons": comparisons, "discarded_sketches": discarded,
-            "budget": {name: {"declared": declared.get(name), "recorded": count} for name, count in recorded.items()}}
+    result = {"kits": _kits(kits, intentions, of("profile"), docs, bridge), "bindings": bindings, "cases": cases, "comparisons": comparisons,
+              "discarded_sketches": discarded, "budget": {name: {"declared": declared.get(name), "recorded": count} for name, count in recorded.items()}}
+    if intentions:   # the intention in force: the latest by sequence number that is not superseded
+        doc_id, document = intentions[-1]
+        result["memory"] = _memory(doc_id, document, bridge)
+    return result
+
+
+def _kits(kits, intentions, profiles, docs, bridge):
+    """Per kit: the intentions that adopt it, the comparisons with their profiles, the tokens. A kit no intention adopts is listed too."""
+    out = []
+    for kit_id, kit in sorted(kits.items()):
+        adopters = [doc_id for doc_id, document in intentions if document.get("kit") == kit_id]
+        entry = {"kit": kit_id, "digest": kit_digest(kit), "adopted_by": adopters}
+        if not adopters:
+            entry["note"] = "no current intention adopts this kit"
+        entry["measures"], entry["tokens"] = [], []
+        for intention_id in adopters:
+            entry["measures"] += _measures(kit, intention_id, profiles, docs)
+            entry["tokens"] += _tokens(kit, intention_id, dict(intentions)[intention_id])
+        declared = [key for key in ("subtitles", "safe_zones") if key in kit]
+        if declared:
+            entry["declared_only"] = declared   # written, never measured: no measure of these exists
+        out.append(entry)
+    return out
+
+
+def _measures(kit, intention_id, profiles, docs):
+    """One comparison per target file: its latest profile made with this intention. A profile without an intention is a reference: not compared."""
+    latest = {}
+    for doc_id, document in profiles:
+        if document.get("intention") == intention_id:
+            target = document["target"]["path"]
+            if target not in latest or docs[doc_id]["seq"] > docs[latest[target][0]]["seq"]:
+                latest[target] = (doc_id, document)
+    if not latest:
+        return [{"intention": intention_id, "absent": "no profile was measured with this intention"}]
+    rows = []
+    for doc_id, document in latest.values():
+        whole = document.get("summaries", {}).get("whole", {})
+        row = {"intention": intention_id, "profile": doc_id}
+        if "palette" in kit:
+            row["palette"] = _palette(kit, whole)
+        if "rhythm" in kit:
+            row["rhythm"] = _rhythm(kit, whole)
+        if "loudness" in kit:
+            row["loudness"] = _loudness(kit, document)
+        rows.append(row)
+    return rows
+
+
+def _rgb(colour):
+    return tuple(int(colour[at:at + 2], 16) for at in (1, 3, 5))
+
+
+def _palette(kit, whole):
+    """Each target colour: the distance (RGB) to the nearest colour of the profile's palette, and that colour's share."""
+    measured = whole.get("palette")
+    if not measured:
+        return {"absent": "profile has no palette (measure it with picture: true)"}
+    rows = []
+    for item in kit["palette"]["colours"]:
+        target = _rgb(item["color"])
+        near = min(measured, key=lambda found: math.dist(target, _rgb(found["color"])))
+        row = {"color": item["color"], "nearest": near["color"], "distance": round(math.dist(target, _rgb(near["color"])), 1),
+               "share_measured": near["share"]}
+        if "share" in item:
+            row["share_target"] = item["share"]
+        rows.append(row)
+    return {"colours": rows, "tolerance_distance": kit["palette"]["tolerance_distance"]}
+
+
+def _rhythm(kit, whole):
+    target = kit["rhythm"]["average_shot_seconds"]
+    measured = whole.get("average_shot_seconds")
+    if measured is None:
+        return {"absent": "profile has no average shot (measure it with picture: true)"}
+    return {"average_shot_seconds": {"target": target, "measured": measured, "difference": round(measured - target, 2)},
+            "tolerance_seconds": kit["rhythm"]["tolerance_seconds"]}
+
+
+def _loudness(kit, profile):
+    """Against the integrated loudness the profile's ebur128 pass gives (tracks.loudness.integrated_lufs); never the momentary median."""
+    target = kit["loudness"]["integrated_lufs"]
+    measured = profile.get("tracks", {}).get("loudness", {}).get("integrated_lufs")
+    if measured is None:
+        return {"absent": "profile has no integrated loudness (measured before this field, or no sound)"}
+    return {"integrated_lufs": {"target": target, "measured": measured, "difference": round(measured - target, 1)},
+            "tolerance_lu": kit["loudness"]["tolerance_lu"]}
+
+
+def _tokens(kit, intention_id, intention):
+    """Each token of the kit against the intention's own value for that name (a name the intention does not declare is said so)."""
+    fx = intention.get("fx") if isinstance(intention.get("fx"), dict) else {}
+    declared = fx.get("tokens") if isinstance(fx.get("tokens"), dict) else {}
+    rows = []
+    for item in kit.get("tokens", []):
+        mine = declared.get(item["name"])
+        if isinstance(mine, dict):
+            rows.append({"token": item["name"], "intention": intention_id, "kit_value": item["value"], "intention_value": mine.get("value"),
+                         "differs": mine.get("value") != item["value"]})
+        else:
+            rows.append({"token": item["name"], "intention": intention_id, "declared": False})
+    return rows
+
+
+def _memory(intention_id, intention, bridge):
+    """The user's always-cases against the intention in force: follows, sets_aside (with its reason) or not named. Ids and treatments only."""
+    folder = memory_folder(bridge, create=False)
+    always, other = [], {}
+    if folder.is_dir():
+        for path in sorted(folder.glob("*.json")):
+            try:
+                case = read_json(path, MAX_DOCUMENT * 2)
+            except (OSError, ValueError, ToolError):
+                continue
+            if isinstance(case, dict) and re.fullmatch(ID_PATTERN, path.stem):
+                if case.get("applies_to") == "always":
+                    always.append((path.stem, case))
+                else:
+                    other[path.stem] = case.get("applies_to")
+    named = {item["case"]: item for item in intention.get("cases", [])}
+    rows = []
+    for case_id, case in always:
+        item = named.pop(case_id, None)
+        row = {"case": case_id, "treatment": item["treatment"] if item else None}
+        if item and item["treatment"] == "sets_aside":
+            row["reason"] = item["reason"]
+        if intention.get("created_utc") and str(case.get("created_utc", "")) > intention["created_utc"]:
+            row["created_after_intention"] = True   # a case added after the intention was written is not read as ignored
+        rows.append(row)
+    rest = [{"case": case_id, "treatment": item["treatment"], **({"applies_to": other[case_id]} if case_id in other else {"missing": True})}
+            for case_id, item in named.items()]
+    return {"intention": intention_id, "always": rows, "named_other": rest}
 
 
 def _shape(path, bridge):
@@ -748,8 +965,9 @@ def _shape(path, bridge):
         return None
 
 
-def _binding(binding, tokens, bridge):
-    """Token names the intentions do not declare, and for each applied entry whether its bake receipt or VEGAS reply says so."""
+def _binding(binding, tokens, bridge, looks):
+    """Token names the intentions do not declare; for each applied entry whether its bake receipt or VEGAS reply says so; and, for a
+    bake whose token names a look of an adopted kit, the receipt's chain against the look."""
     lists = [binding.get(key, []) for key in ("applies", "exceptions", "applied")] if isinstance(binding, dict) else None
     if lists is None or not all(isinstance(value, list) for value in lists):
         return {"binding_unreadable": True}
@@ -758,43 +976,109 @@ def _binding(binding, tokens, bridge):
     if not all(isinstance(name, str) for name in names):
         return {"binding_unreadable": True}
     resolved = binding.get("resolved") if isinstance(binding.get("resolved"), dict) else {}
-    return {"unknown_tokens": sorted(set(names) - tokens), "applied": [_applied(entry, resolved, bridge) for entry in applied]}
+    rows, compared = [], []
+    for entry in applied:
+        row, chain = _applied(entry, resolved, bridge)
+        rows.append(row)
+        if "bake_key" in row:
+            for token in (name for name in applies if name in looks):
+                kit_id, look = looks[token]
+                if chain is None:
+                    reason = "the receipt holds no readable chain" if row["status"] == "verified" else row["status"]
+                    compared.append({"token": token, "kit": kit_id, "output": row.get("output"), "absent": reason})
+                else:
+                    compared.append({"token": token, "kit": kit_id, "output": row.get("output"), **_look(look, chain, bridge.home)})
+    return {"unknown_tokens": sorted(set(names) - tokens), "applied": rows, **({"looks": compared} if compared else {})}
+
+
+def _expected(look, home):
+    """A look's chain as the bake would resolve it: each effect's full values. The pseudo effect lut keeps its own params."""
+    from . import fx
+    out = []
+    for entry in look:
+        if entry["effect"] == "lut":
+            out.append({"effect": "lut", "anchor_frame": entry.get("anchor_frame", 0), "params": entry.get("params", {})})
+        else:
+            item = fx.resolve_chain([entry], home)[0]
+            out.append({"effect": item["effect"]["name"], "anchor_frame": item["anchor_frame"], "params": item["values"]})
+    return out
+
+
+def _look(look, chain, home):
+    """{effects: [...]} with [look, bake] pairs for every parameter that differs, or {absent: reason}. Numbers and names only."""
+    try:
+        expected = _expected(look, home)
+    except ToolError as error:
+        return {"absent": f"the look does not resolve: {error}"}
+    names = [item["effect"] for item in expected]
+    got_names = [item.get("effect") for item in chain]
+    if names != got_names:
+        return {"absent": f"the bake's effects are {got_names}, the look's are {names}"}
+    effects = []
+    for want, got in zip(expected, chain):
+        row = {"effect": want["effect"], "anchor_frame": [want["anchor_frame"], got.get("anchor_frame")]}
+        if want["effect"] == "lut":
+            row["lut"] = _lut(want["params"].get("path"), got.get("params", {}).get("sha256"))
+        else:
+            row["params"] = {name: [value, got.get("params", {}).get(name)] for name, value in want["params"].items()
+                             if value != got.get("params", {}).get(name)}
+        effects.append(row)
+    return {"effects": effects}
+
+
+def _lut(path, recorded):
+    """The LUT's sha256 on disk and in the receipt, when both exist (compared as numbers by the reader). The file is read by the bake's
+    own rules: a document names the path, and a network path must be refused before anything opens it."""
+    from .fx import read_lut
+    try:
+        on_disk = read_lut(path, "the look's LUT")["sha256"] if isinstance(path, str) else None
+    except (ToolError, OSError) as error:
+        return {"absent": str(error) if isinstance(error, ToolError) else "the look's LUT file cannot be read"}
+    if on_disk is None:
+        return {"absent": "the look's LUT has no path"}
+    if not isinstance(recorded, str):
+        return {"absent": "the receipt holds no sha256 of the LUT"}
+    return {"sha256": [on_disk, recorded]}
 
 
 def _applied(entry, resolved, bridge):
+    """(row, chain): the row says what the receipt or reply shows; chain is the bake receipt's chain when it was read, else None."""
     if not isinstance(entry, dict):
-        return {"status": "unreadable"}
+        return {"status": "unreadable"}, None
     if "bake_key" in entry:
         output = entry.get("output")
         found = {"output": output, "bake_key": entry["bake_key"]}
         # Only a baked clip's receipt, at an absolute path inside CUTBRIDGE_OUTPUT_ROOT when it is set: a document names the path.
         if not (isinstance(output, str) and BAKED_CLIP.fullmatch(Path(output).name) and Path(output).is_absolute()
                 and within_output_root(Path(output))):
-            return {**found, "status": "not_checked"}
+            return {**found, "status": "not_checked"}, None
         try:
             receipt = read_json(Path(output).with_suffix(".json"), MAX_DOCUMENT)
         except FileNotFoundError:
-            return {**found, "status": "receipt_missing"}
+            return {**found, "status": "receipt_missing"}, None
         except (OSError, ValueError, ToolError):
-            return {**found, "status": "receipt_unreadable"}
+            return {**found, "status": "receipt_unreadable"}, None
         if not isinstance(receipt, dict) or receipt.get("key") != entry["bake_key"]:
-            return {**found, "status": "key_mismatch"}
+            return {**found, "status": "key_mismatch"}, None
         differs = "chain" in resolved and resolved["chain"] != receipt.get("chain")
-        return {**found, "status": "verified", **({"chain_differs": True} if differs else {})}
+        chain = receipt.get("chain")
+        if not (isinstance(chain, list) and all(isinstance(item, dict) and isinstance(item.get("params"), dict) for item in chain)):
+            chain = None   # written by hand: nothing to compare
+        return {**found, "status": "verified", **({"chain_differs": True} if differs else {})}, chain
     if "job_id" in entry:
         job = entry["job_id"]
         found = {"job_id": job, "revision_after": entry.get("revision_after")}
         if not isinstance(job, str) or not JOB_ID.fullmatch(job):
-            return {**found, "status": "not_checked"}
+            return {**found, "status": "not_checked"}, None
         try:
             reply = read_json(bridge.home / "responses" / f"{job}.json")
         except (OSError, ValueError, ToolError):
-            return {**found, "status": "unverifiable"}   # replies can be cleaned from the mailbox
+            return {**found, "status": "unverifiable"}, None   # replies can be cleaned from the mailbox
         result = reply.get("result") if isinstance(reply, dict) and isinstance(reply.get("result"), dict) else {}
         if reply.get("state") == "completed" and entry.get("revision_after") in (result.get("revision"), result.get("revision_after")):
-            return {**found, "status": "verified"}
-        return {**found, "status": "mismatch", "state": reply.get("state") if isinstance(reply, dict) else None}
-    return {"status": "unreadable"}
+            return {**found, "status": "verified"}, None
+        return {**found, "status": "mismatch", "state": reply.get("state") if isinstance(reply, dict) else None}, None
+    return {"status": "unreadable"}, None
 
 
 def export(ws, ids):
@@ -855,7 +1139,10 @@ def profile_call(bridge, arguments, author):
     def store(result):
         if ws is not None:
             try:
-                stored = put_server(ws, "profile", {key: result[key] for key in ("target", "rate", "tracks", "summaries", "measures")}, author)
+                fields = {key: result[key] for key in ("target", "rate", "tracks", "summaries", "measures")}
+                if "intention" in arguments:   # verify compares the kit the intention adopts with the profiles made with it
+                    fields["intention"] = arguments["intention"]
+                stored = put_server(ws, "profile", fields, author)
             except ToolError as error:   # the measurement stands (and is cached); say why it is not in the workspace
                 result["not_stored"] = str(error)
             else:
@@ -867,7 +1154,7 @@ def profile_call(bridge, arguments, author):
 
 
 REACH = ("this_video", "similar_context", "always")   # a case is narrowed towards the start of this list, never widened
-MEMORY_ACTIONS = {"add": (("case",), ()), "list": ((), ("scope",)), "get": (("id",), ()), "narrow": (("id", "applies_to"), ()),
+MEMORY_ACTIONS = {"add": (("case",), ()), "list": ((), ("scope", "applies_to", "keywords")), "get": (("id",), ()), "narrow": (("id", "applies_to"), ()),
                   "delete": (("id",), ()), "export": (("ids",), ())}
 
 
@@ -878,6 +1165,17 @@ def memory_folder(bridge, *, create=True):
     if create:
         folder.mkdir(parents=True, exist_ok=True)
     return folder
+
+
+def fold(text):
+    """Text for a search: no accents, no capitals (NFKD, combining marks dropped, casefold)."""
+    return "".join(char for char in unicodedata.normalize("NFKD", str(text)) if not unicodedata.combining(char)).casefold()
+
+
+def searchable(case):
+    """What a keyword is searched in: the user's words, the context, the item and the changes. Read here, never returned whole."""
+    changes = json.dumps(case["changes"], ensure_ascii=False) if "changes" in case else ""
+    return fold("\n".join(str(case.get(key, "")) for key in ("user_words", "context", "item_id")) + "\n" + changes)
 
 
 def _case(folder, case_id):
@@ -935,7 +1233,8 @@ def memory_call(bridge, arguments, author):
                 if not isinstance(case, dict):
                     warnings.append(f"{path.name}: skipped (not a JSON object).")
                     continue
-                if arguments.get("scope") in (None, case.get("scope")):
+                if arguments.get("scope") in (None, case.get("scope")) and arguments.get("applies_to") in (None, case.get("applies_to")) \
+                        and all(fold(word) in searchable(case) for word in arguments.get("keywords", [])):
                     cases.append({key: case[key] for key in ("id", "scope", "applies_to", "created_utc", "item_id") if key in case}
                                  | {"user_words": str(case.get("user_words", ""))[:160]})
         if not os.environ.get("CUTBRIDGE_MEMORY"):

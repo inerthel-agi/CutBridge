@@ -97,12 +97,15 @@ fields sit at the top level.
 |---|---|---|
 | `brief` | `mode` | `mode` (`autonomous`, `collaborative`, `guided`), `request`, `references[] {text, source?}`, `constraints[]`, `budget {directions, sketches, iterations, unsolicited}`; the server adds `media_transfer` |
 | `material` | `items` | `items[] {kind, by, source?, frame?, time?, range?, roi?, evidence?, confidence?, text?}`; `kind`: `moment`, `candidate`, `hook`, `music_section`, `speech`, `reference_trait`, `source_limit`; `by`: `measure`, `model`, `user` |
-| `intention` | `stance` | `stance`, `hierarchy`, `renunciations[]`, `declared_choices[] {text}`, `doubts[]`, `sequences[] {range, purpose}`, `fx` |
+| `intention` | `stance` | `stance`, `hierarchy`, `renunciations[]`, `declared_choices[] {text}`, `doubts[]`, `sequences[] {range, purpose}`, `fx`, `kit` (ID of a kit of the workspace), `cases[] {case, treatment: follows or sets_aside, reason?}` |
+| `kit` | `name` | `palette {colours[] {color, share?} (up to 6), tolerance_distance}`, `rhythm {average_shot_seconds, tolerance_seconds}`, `loudness {integrated_lufs, tolerance_lu}`, `subtitles` (names and bounds of `vegas_add_subtitles`, all optional), `safe_zones` (`cutbridge_frame_sheet` guides: top, right, bottom, left), `looks[] {name, chain}` (an FX chain as `cutbridge_fx_bake` takes it), `tokens[] {name, value, by, case?}`, `by`, `case` |
 | `proposal` | `scope`, `kind`, `starting_point` | `scope` (`direction`, `sequence`, `edit`), `kind` (`repair`, `enrichment`, `alternative`, `structure`), `targets[]`, `description`, `means {kind: none, vegas or fx, text?, fx?}`, `status` (`imagined`, `sketched`, `adopted`, `discarded`), `reason` |
 | `sketch` | `proposal`, `output` | `output` (file identity), `kind` (`vegas_render`, `rhythm_mockup`), `region`, `project_token`, `revision`, `render_job`, `export_mode_at_render` |
 | `evaluation` | `level`, `evaluator` | `evaluator {agent?, model?, blind}`, `level` (`sequence`, `edit`), `findings[]`, `appraisals[]`, `compared[]` |
-| `profile` | `target`, `rate` | Written by `cutbridge_profile` only |
+| `profile` | `target`, `rate` | Written by `cutbridge_profile` only; `intention` names the sealed intention it was measured with (when one was given) |
 | `case` | `user_words` | Written by `cutbridge_memory` only |
+
+A **kit** is a portable look: the targets an edit should show, with their tolerances. To move one to another workspace, `get` it, remove `id`, `workspace`, `created_utc` and `author`, and `put` the rest; its `digest` in `verify` is the same in both. An intention adopts a kit with `kit`; a kit is never applied by itself.
 
 A **finding** has `register` (`technical`, `coherence`), `status`
 (`integrity`, `intent_gap`, `signal`), `range {domain, start, end}`, `evidence
@@ -348,10 +351,7 @@ A finding cites what an evaluator reads on screen: `{kind: "frame", ref:
 `cutbridge_direction` `report` gives a person one page to review an edit. It
 writes `reports/NNNN/report.html` in the workspace and copies `files` beside it
 (`[{path, label?}]`, at most 24 `.jpg`, `.png`, `.mp4`, `.m4v` or `.webm`, 512 MB in
-all): evidence packs are pruned from the cache, their copies are not. The page
-shows the media first, then the current documents, the measures' summaries, the
-checks of the conventions and the journal. Replaced versions stay in the
-workspace, not on the page.
+all): evidence packs are pruned from the cache, their copies are not. The page shows the media first, then the compared pairs side by side (each sketch's copy, its preference below), then the current documents: each finding links to its evidence (a copy by its `files` label, a measure by its profile id); each look kit shows its targets against the measures; each profile shows its edit on one time axis (one block per shot with alternating tones and a title; above 400 shots, consecutive shots are grouped in equal counts; the intention's sequences; loudness on a fixed -40 to 0 LUFS scale, lower values at the floor; motion on a fixed 0 to 40 scale); then the checks of the conventions and the journal. Measures, Material and Journal are collapsible; a list of more than 12 items starts closed. Replaced versions stay in the workspace, not on the page. The page's only style values are heights and flex grows formatted by the server from numbers, and colours that pass a `#rrggbb` check: no script, no chart drawn from text.
 
 The page holds no script and loads nothing from a network; text from documents
 and file names is shown as text. It returns a path, whatever `media_transfer`
@@ -374,7 +374,7 @@ not tied to a workspace.
 | Action | Arguments | Does |
 |---|---|---|
 | `add` | `case` | Stores `{cutbridge_doc: {type: case, version: 1}, user_words, scope?, applies_to?, shown?, context?, before_after?}`; scope `effect_item` adds `item_id`, `decision`, `changes?` |
-| `list` | `scope`? | Every case, with the first 160 characters of its words, plus `warnings` when case files are unreadable/oversized or the connector home differs without `CUTBRIDGE_MEMORY` |
+| `list` | `scope`?, `applies_to`?, `keywords`? | Every case matching the filters, with the first 160 characters of its words, plus `warnings` when case files are unreadable/oversized or the connector home differs without `CUTBRIDGE_MEMORY`. `keywords`: every keyword must occur, ignoring case and accents, in the case's `user_words`, `context`, `item_id` or `changes`. Nothing new is stored |
 | `get` | `id` | One case |
 | `narrow` | `id`, `applies_to` | Moves `applies_to` towards `this_video`; widening is refused (a wider case is a new one, in the user's words) |
 | `delete` | `id` | Removes the case's file |
@@ -383,8 +383,7 @@ not tied to a workspace.
 `user_words` is required and verbatim. `applies_to` is `this_video` unless the
 user said otherwise. An agent never records words or approvals the user did not
 give. Read-only actions do not create an empty `memory\` folder. Cases are
-stored, not yet used to decide. `cutbridge_direction` `verify` only checks that
-a value declared as the user's names an existing case.
+stored and never used to decide by the server. An intention states, per case, `follows` or `sets_aside` with a reason; `cutbridge_direction` `verify` checks that a value declared as the user's names an existing case and lists the `always` cases the intention does not name.
 
 ## Media sent to models
 
@@ -521,7 +520,7 @@ words) stay in three separate registers; no measure becomes a score.
 
 **Checking.** `verify` adds `coherence`, read from the documents that are
 neither superseded nor modified outside CutBridge. It reports and refuses
-nothing; `ok` stays about the journal's integrity.
+nothing; `ok` stays about the journal's integrity. Every figure is a number or an id: no verdict, no `within`, no `ok` on a comparison. `comparisons[].same_shape` is absent when a file cannot be read.
 
 | Field | Content |
 |---|---|
@@ -529,6 +528,9 @@ nothing; `ok` stays about the journal's integrity.
 | `cases` | Per token declared `by: "user"` in a current intention: `found` when the memory holds the case it names, `missing` when it does not (deleted, or another memory folder), `not_named` when it names none. The user's words are not repeated |
 | `comparisons` | Per appraisal comparing two sketches: `same_region` and `same_shape` (width, height and rate of their outputs) |
 | `discarded_sketches` | Per sketch whose proposal's last version is `discarded`: its `id`, its output's `path` and `bytes` (`null` when the file is gone). Nothing deletes them |
+| `kits` | Per kit: `digest`, `adopted_by` (current intentions), `measures` (per intention and target file, the latest profile made with that intention; a profile without an intention is not compared): `palette` (per target colour, the RGB `distance` to the nearest measured colour and its share), `rhythm` and `loudness` (`target`, `measured`, `difference` = measured minus target, and the tolerance). Loudness is `integrated_lufs`, never the momentary median; a missing measure is `absent` with its reason. `tokens` (kit value against each adopting intention's value, `differs`), `declared_only` (subtitles and safe zones: written, not measured) |
+| `memory` | For the intention in force: each `always` case with its `treatment` (`follows`, `sets_aside` with its `reason`, or `null` when not named) and `created_after_intention` when it was added after the intention; `named_other`: named cases that are not `always`, or missing. The server does not decide that an intention contradicts a case |
+| `bindings[].looks` | For a bake whose token names a look of an adopted kit: the receipt's chain against the look, effect by effect, `[look, bake]` for each parameter that differs (`lut`: the sha256 of both when both exist). `absent` with the reason when an effect is missing or the receipt is unreadable |
 | `budget` | `directions` (proposals with scope `direction`) and `sketches`: `declared` in the latest brief, `recorded` in the workspace |
 
 A bake receipt is read only beside a file named like a baked clip
