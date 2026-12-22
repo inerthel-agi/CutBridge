@@ -1,0 +1,31 @@
+{
+  "cutbridge_effect": 1,
+  "name": "color_grade",
+  "version": 1,
+  "engine": "shader",
+  "description": "Three-way colour grade: lift, gamma and gain with a colour for each zone, S-curve contrast, vibrance, and temperature and tint that keep the luma. The defaults are the untouched picture; the levels are looks.",
+  "replaces": ["colour grade", "three-way colour corrector"],
+  "window": {"pre_frames": 0, "post_frames": 3600},
+  "params": {
+    "lift": {"type": "number", "min": -0.1, "max": 0.2, "default": 0},
+    "gamma": {"type": "number", "min": 0.5, "max": 2, "default": 1},
+    "gain": {"type": "number", "min": 0.5, "max": 2, "default": 1},
+    "contrast": {"type": "number", "min": 0, "max": 1, "default": 0},
+    "pivot": {"type": "number", "min": 0.2, "max": 0.8, "default": 0.5},
+    "vibrance": {"type": "number", "min": -1, "max": 1, "default": 0},
+    "temperature": {"type": "number", "min": -1, "max": 1, "default": 0},
+    "tint": {"type": "number", "min": -1, "max": 1, "default": 0},
+    "lift_tint": {"type": "color", "default": "#808080"},
+    "gamma_tint": {"type": "color", "default": "#808080"},
+    "gain_tint": {"type": "color", "default": "#808080"}
+  },
+  "levels": {
+    "0": {},
+    "light": {"lift": 0.02, "lift_tint": "#6a8898", "gain_tint": "#f2e2cc", "contrast": 0.05},
+    "medium": {"lift": 0.03, "lift_tint": "#5e8294", "gain_tint": "#f6dcc0", "contrast": 0.1, "vibrance": 0.1},
+    "strong": {"lift": 0.04, "lift_tint": "#4e7a8c", "gain_tint": "#fad6b0", "contrast": 0.15, "vibrance": 0.2},
+    "warm": {"temperature": 0.35, "vibrance": 0.1, "gain_tint": "#ffe6c8"},
+    "cool": {"temperature": -0.3, "lift_tint": "#c8d8f0", "contrast": 0.1},
+    "faded": {"lift": 0.06, "gamma": 1.1, "contrast": 0, "vibrance": -0.25}
+  }
+}

@@ -1,0 +1,43 @@
+//!HOOK MAIN
+//!BIND HOOKED
+//!DESC color_grade: three-way grade on gamma-encoded RGB
+// lift raises or lowers the blacks, gamma bends the midtones, gain scales the highlights. contrast: S-curve through pivot (0 is off).
+// vibrance: lifts the dull colours more than the vivid ones. temperature (warm) and tint (green to magenta) keep the luma.
+// lift_tint, gamma_tint, gain_tint: colours for the shadows, midtones and highlights; #808080 is neutral and leaves that zone unchanged.
+// Every step is skipped when its value is neutral, so the neutral grade returns the picture exactly.
+
+vec3 neutral = vec3(0.50196078);   // the value the prelude writes for #808080 (128/255); the tints are measured from it
+vec3 luma_weight = vec3(0.2126, 0.7152, 0.0722);
+
+vec4 hook() {
+    vec4 base = HOOKED_tex(HOOKED_pos);
+    // Every control neutral: the picture as it is (measured: a pass that computes the same values still differs by 1 to 2 levels).
+    if (P_LIFT == 0.0 && P_GAMMA == 1.0 && P_GAIN == 1.0 && P_CONTRAST <= 0.0 && P_VIBRANCE == 0.0 && P_TEMPERATURE == 0.0 && P_TINT == 0.0
+        && all(equal(P_LIFT_TINT, neutral)) && all(equal(P_GAMMA_TINT, neutral)) && all(equal(P_GAIN_TINT, neutral)))
+        return base;
+    vec3 c = clamp(base.rgb, 0.0, 1.0);
+    vec3 lift = vec3(P_LIFT) + (P_LIFT_TINT - neutral) * 0.2;
+    vec3 gamma = P_GAMMA * exp2((P_GAMMA_TINT - neutral) * 0.2);
+    vec3 gain = P_GAIN * (1.0 + (P_GAIN_TINT - neutral) * 0.2);
+    // Clamped after each step: a negative value would make pow() return NaN, which the frame shows as black.
+    if (any(notEqual(lift, vec3(0.0)))) c = clamp(c * (1.0 - lift) + lift, 0.0, 1.0);
+    if (any(notEqual(gamma, vec3(1.0)))) c = pow(c, 1.0 / gamma);
+    if (any(notEqual(gain, vec3(1.0)))) c = clamp(c * gain, 0.0, 1.0);
+    if (P_CONTRAST > 0.0) {
+        float k = 1.0 + 3.0 * P_CONTRAST;   // power S-curve: pivot maps to itself, 0 to 0 and 1 to 1
+        vec3 below = P_PIVOT * pow(c / P_PIVOT, vec3(k));
+        vec3 above = 1.0 - (1.0 - P_PIVOT) * pow((1.0 - c) / (1.0 - P_PIVOT), vec3(k));
+        c = mix(below, above, step(vec3(P_PIVOT), c));
+    }
+    if (P_VIBRANCE != 0.0) {
+        float l = dot(c, luma_weight);
+        float saturation = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        c = mix(vec3(l), c, 1.0 + P_VIBRANCE * (1.0 - saturation));
+    }
+    if (P_TEMPERATURE != 0.0 || P_TINT != 0.0) {
+        float before = dot(c, luma_weight);
+        c *= vec3(1.0 + 0.1 * P_TEMPERATURE, 1.0 - 0.1 * P_TINT, 1.0 - 0.1 * P_TEMPERATURE);
+        c *= before / max(dot(c, luma_weight), 1e-6);
+    }
+    return vec4(clamp(c, 0.0, 1.0), base.a);
+}

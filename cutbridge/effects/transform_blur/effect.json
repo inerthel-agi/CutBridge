@@ -20,6 +20,8 @@
   "levels": {
     "punch": {"zoom": [[0, 1], [2, 1.12], [10, 1, "smooth"]]},
     "shake": {"shake": [[-1, 0], [0, 0.02, "hold"], [10, 0]], "zoom": [[0, 1], [1, 1.03], [10, 1, "smooth"]]},
+    "shake_light": {"shake": [[-1, 0], [0, 0.004, "hold"], [2, 0.0025, "smooth"], [5, 0.0006, "smooth"], [9, 0, "smooth"]], "shake_speed": 0.8},
+    "shake_strong": {"shake": [[-1, 0], [0, 0.012, "hold"], [2, 0.0075, "smooth"], [5, 0.0018, "smooth"], [9, 0, "smooth"]], "shake_speed": 0.8},
     "whip_out": {"shift_x": [[-6, 0], [-4, -0.04], [-2, -0.3], [0, -1.1], [2, -2.6]], "shutter": 1, "taps": 64},
     "whip_in": {"shift_x": [[-2, 2.6], [0, 1.1], [2, 0.3], [4, 0.04], [6, 0]], "shutter": 1, "taps": 64},
     "whip_out_v": {"shift_y": [[-6, 0], [-4, -0.04], [-2, -0.3], [0, -1.1], [2, -2.6]], "shutter": 1, "taps": 64},

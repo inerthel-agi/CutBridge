@@ -1,0 +1,19 @@
+{
+  "cutbridge_effect": 1,
+  "name": "film_grain",
+  "version": 1,
+  "engine": "shader",
+  "description": "Organic film grain, weighted by luma (strongest in the midtones) with a new pattern on every frame. Level 0 is the untouched picture.",
+  "replaces": ["film grain overlay"],
+  "window": {"pre_frames": 0, "post_frames": 3600},
+  "params": {
+    "amount": {"type": "number", "min": 0, "max": 0.12, "default": 0.035},
+    "size": {"type": "integer", "min": 1, "max": 4, "default": 1},
+    "luma_bias": {"type": "number", "min": 0, "max": 1, "default": 0.7}
+  },
+  "levels": {
+    "0": {"amount": 0},
+    "light": {"amount": 0.02},
+    "strong": {"amount": 0.06}
+  }
+}
