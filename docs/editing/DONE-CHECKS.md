@@ -68,7 +68,8 @@ Record gaps as `evaluation` findings with `register: "coherence"`.
 Follow the [media permissions](ROUTER.md#media-permissions) for every viewing
 and handoff. If consent or playback is unavailable, complete the permitted
 checks, list which sequences or audio remain unreviewed and provide the
-local clips for human review. Mark this gate incomplete.
+local clips for human review: `cutbridge_direction` `report` puts them on one
+page with the documents. Mark this gate incomplete.
 
 - Generate `cutbridge_profile` (`background: true` for long edits) and
   `cutbridge_evidence` (`kind: "score"`). If you can watch video, review whole

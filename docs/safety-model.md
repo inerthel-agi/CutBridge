@@ -70,7 +70,9 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   the CutBridge home. Documents are never overwritten. The journal is
   tamper-evident against casual edits, not tamper-proof: anyone with your file
   rights, an agent with shell access included, can rewrite it and its head copy
-  together. `cutbridge_evidence` and `cutbridge_profile` write to the media
+  together. `report` writes an HTML page and copies of the files it is given into
+  a new folder of the workspace: no script, no network, text escaped.
+  `cutbridge_evidence` and `cutbridge_profile` write to the media
   cache only (a profile is also stored in a workspace when one is given).
 - **Your memory.** `cutbridge_memory` keeps your feedback in
   `CUTBRIDGE_MEMORY`, else `memory` beside the mailbox folder. Its `delete`

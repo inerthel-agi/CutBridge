@@ -237,6 +237,73 @@ class DirectionTests(unittest.TestCase):
             {"id": sketches[0], "path": str(self.clip), "bytes": self.clip.stat().st_size}, {"id": sketches[1], "path": str(gone), "bytes": None}])
         self.assertTrue(self.clip.is_file())
 
+    def page(self, reply):
+        """(tags, attributes, visible text) of a report."""
+        from html.parser import HTMLParser
+        tags, attributes, text = set(), [], []
+
+        class Reader(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                tags.add(tag)
+                attributes.extend(attrs)
+
+            def handle_data(self, data):
+                text.append(data)
+        Reader().feed(Path(reply["path"]).read_text("utf-8"))
+        return tags, attributes, " ".join(text)
+
+    def test_report_is_a_new_page_with_its_media_and_leaves_the_journal_alone(self):
+        proposal = self.put("proposal", scope="direction", kind="alternative", starting_point="Red.", status="sketched")
+        self.put("proposal", scope="direction", kind="alternative", starting_point="Blue & grey.", status="adopted", supersedes=proposal["id"])
+        self.call("journal", entry={"kind": "decision", "text": "Keep the long take.", "refs": [proposal["id"]]})
+        still = self.root / "edit" / "it's a sheet.JPG"
+        still.write_bytes(b"jpeg")
+        before = self.files()
+        reply = self.call("report", files=[{"path": str(still), "label": "Cut at frame 180"}, {"path": str(self.clip)}])
+        folder = self.folder / "reports" / "0001"
+        self.assertEqual((reply["path"], reply["documents"]), (str(folder / "report.html"), 1))
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), ["01.jpg", "02.mp4", "report.html"])
+        self.assertEqual((folder / "02.mp4").read_bytes(), self.clip.read_bytes())
+        _, attributes, text = self.page(reply)
+        self.assertEqual([value for name, value in attributes if name == "src"], ["01.jpg", "02.mp4"])
+        for shown in ("Cut at frame 180", "clip.mp4", "Blue & grey.", "Keep the long take."):
+            self.assertIn(shown, text)
+        self.assertNotIn("Red.", text)   # a replaced version is not the current state
+        first = (folder / "report.html").read_bytes()
+        self.assertEqual(Path(self.call("report")["path"]).parent.name, "0002")
+        self.assertEqual((folder / "report.html").read_bytes(), first)
+        self.assertEqual([name for name in self.files() if not name.startswith("reports/")], before)
+        self.assertTrue(self.call("verify")["ok"])
+
+    def test_report_shows_every_text_as_text(self):
+        attack = "</dd><script>alert(1)</script><img src=x onerror=alert(1)> \"' & https://example.com/x.png"
+        self.intention(fx={"tokens": {attack: {"value": attack, "by": "agent", "nested": [attack, {"deep": {attack: [attack]}}]}}}, doubts=[attack])
+        self.call("journal", entry={"kind": "doubt", "text": attack})
+        reply = self.call("report", files=[{"path": str(self.clip), "label": "\"><script>alert(1)</script>"}])
+        tags, attributes, text = self.page(reply)
+        self.assertEqual(tags & {"script", "iframe", "object", "embed", "link", "form", "base", "svg"}, set())
+        self.assertEqual([value for name, value in attributes if name == "src"], ["01.mp4"])
+        self.assertEqual([name for name, _ in attributes if name.startswith("on")], [])
+        self.assertGreaterEqual(text.count("<script>alert(1)</script>"), 5)
+        policy = next(value for name, value in attributes if name == "content" and "default-src" in value)
+        self.assertIn("default-src 'none'", policy)
+        self.assertNotIn("http", policy)
+
+    def test_report_refuses_what_it_cannot_show_and_leaves_nothing_behind(self):
+        note = self.root / "edit" / "page.html"
+        note.write_text("x")
+        for files, pattern in (([{"path": str(note)}], "a report shows"), ([{"path": str(self.root / "missing.mp4")}], "does not exist"),
+                               ([{"path": "relative.mp4"}], "absolute"), ([str(self.clip)], "must be an object")):
+            with self.subTest(files=files):
+                self.refused(pattern, self.call, "report", files=files)
+        with patch("cutbridge.report.MAX_MEDIA_BYTES", 1):
+            self.refused("Pass evidence clips", self.call, "report", files=[{"path": str(self.clip)}])
+        with patch("cutbridge.report.shutil.copyfile", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.call("report", files=[{"path": str(self.clip)}])
+        self.assertEqual(list((self.folder / "reports").iterdir()), [])
+        with self.assertRaisesRegex(ToolError, "takes workspace, ids"):   # files belong to report only
+            self.call("export", ids=["a"], files=[{"path": str(self.clip)}])
+
     def test_workspace_stays_inside_the_output_root(self):
         allowed = self.root / "allowed"
         outside = self.root / "outside"

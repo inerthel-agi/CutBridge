@@ -118,7 +118,8 @@ MOMENT_KINDS = ("moment", "candidate", "hook")
 ACTIONS = {"init": ((), ()), "put": (("document",), ()), "get": (("id",), ()), "list": ((), ("type",)),
            "seal": (("id",), ("project_token", "expected_revision", "timeline")),
            "amend": (("document",), ("project_token", "expected_revision", "timeline")),
-           "journal": (("entry",), ()), "verify": ((), ()), "export": (("ids",), ()), "schema": (("type",), ())}
+           "journal": (("entry",), ()), "verify": ((), ()), "export": (("ids",), ()), "schema": (("type",), ()),
+           "report": ((), ("files",))}
 
 
 def canonical(value):
@@ -1013,4 +1014,7 @@ def call(bridge, name, arguments, author=None):
         return journal(ws, arguments["entry"], author)
     if action == "verify":
         return verify(ws, bridge)
+    if action == "report":
+        from . import report
+        return report.write(ws, bridge, arguments.get("files", ()))
     return export(ws, arguments["ids"])

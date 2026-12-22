@@ -35,6 +35,7 @@ Layout, all written by the server:
 |---|---|
 | `journal/000001.json`, `000002.json`, ... | One entry per file, never rewritten |
 | `documents/<id>.json` | One document per file, never overwritten |
+| `reports/0001/`, `0002/`, ... | One report per folder, never overwritten; outside the journal |
 | `direction.lock` | Serialises writers |
 | `<CUTBRIDGE_HOME>\direction\<workspace>.json` | Copy of the journal's head (sequence number and hash) |
 
@@ -53,6 +54,7 @@ Every call passes `action` and `workspace`.
 | `journal` | `entry` | Appends `{kind, text, refs?, revision?}`; `kind` is `decision`, `doubt`, `checkpoint`, `transfer_declared`, `export` or `stop` |
 | `verify` | — | Checks the chain, the head copy and every document; reports, never repairs. Also gives `coherence` (Recipes and variants below) |
 | `export` | `ids` | C1 Moment forms for material items |
+| `report` | `files`? | Writes a local HTML page of the workspace, with copies of the pictures and clips given (Report below) |
 | `schema` | `type` | The schema a document of that type is written with (`schema`), its `version`, and the `server_fields` the server adds; the workspace is checked as a path and never opened |
 
 ## Documents
@@ -313,6 +315,28 @@ Replay with sound at normal speed to judge sync.
 
 A finding cites what an evaluator reads on screen: `{kind: "frame", ref:
 "frame 930"}`.
+
+## Report
+
+`cutbridge_direction` `report` gives a person one page to review an edit. It
+writes `reports/NNNN/report.html` in the workspace and copies `files` beside it
+(`[{path, label?}]`, at most 24 `.jpg`, `.png`, `.mp4`, `.m4v` or `.webm`, 512 MB in
+all): evidence packs are pruned from the cache, their copies are not. The page
+shows the media first, then the current documents, the measures' summaries, the
+checks of the conventions and the journal. Replaced versions stay in the
+workspace, not on the page.
+
+The page holds no script and loads nothing from a network; text from documents
+and file names is shown as text. It returns a path, whatever `media_transfer`
+says: under `none`, this page is how the pictures get reviewed, by the user.
+Opening it is not an approval. A report is a copy at one moment: delete its
+folder when it is no longer useful.
+
+```json
+{"action": "report", "workspace": "D:\\Edits\\my-short\\direction",
+ "files": [{"path": "<score path>", "label": "Cuts, beats and loudness"},
+           {"path": "D:\\Edits\\my-short\\sketches\\a.mp4", "label": "Sketch A"}]}
+```
 
 ## Memory
 

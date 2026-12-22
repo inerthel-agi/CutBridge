@@ -54,6 +54,9 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
 - `cutbridge_evidence` `cuts` rows give the mean luma of each frame and the
   luma and picture difference across the cut. Add `music` for the offset to
   the nearest beat.
+- `cutbridge_direction` `report` writes a local HTML page of a workspace with
+  copies of the pictures and clips you pass, for a person to review. It runs
+  no script and loads nothing from a network.
 - `cutbridge_frame_sheet` accepts `guides`: lines at the thirds and the share
   of each side you reserve for a platform's buttons and captions.
 
