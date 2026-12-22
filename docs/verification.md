@@ -1,5 +1,47 @@
 # Verification record
 
+## Batch, ripple, looks, kits and audit, 2026-12-22 (CutBridge and connector 1.3.0, not released)
+
+Simulated and offline only: **nothing was run in VEGAS**. VEGAS was open with
+the user's own project and connector 1.2.0; the new connector was built, not
+installed. The checks to run live are in `docs/live-checks.md`, connector 1.3.0.
+
+- **Python tests.** 628 tests pass on Python 3.14 with FFmpeg 8.1 (none
+  skipped), started in parallel processes by module; the set is the one `python
+  -m unittest discover -s tests` finds. Other Python versions: not run.
+- **Connector.** `Build-Vegas.ps1` builds. `Test-Vegas.ps1`: 132 protocol, 44
+  session, 473 rule and 129 mailbox checks (simulated).
+- **Found by review, not by the tests.** `Timecode.Nanos` counts 100 ns units
+  (`ScriptPortal.Vegas.xml`); the first ripple took them for nanoseconds and
+  would have moved events 100 times too far, with every simulated check green.
+  A simulated connector test proves the rule it was given, not the unit.
+- **Batch rollback** relies on `Project.Undo()` of the batch's own entry. Live
+  records show that undo exact after successful jobs; after a failed one it has
+  not been measured.
+- **One decoding pass for `picture: true`**, cold cache, three alternating runs
+  on generated clips: 1080p60, 20 s: 2.7 to 2.8 s before, 1.6 to 1.7 s now;
+  4K60, 15 s: 5.2 to 5.8 s before, 3.5 s now. Cuts, shots, motion and palette
+  are the same on a 60000/1001 clip.
+- **Transients** on a synthetic drum mix (20 s, 128 BPM, with and without 20 ms
+  of jitter): 40 of 40 kicks in the low band, no other hit there; 20 of 20
+  snares in the mid band, where each kick's click also reads 13 %; in the high
+  band 20 of 20 snares and 20 of 40 hi-hats, those in the tail of a snare
+  missed. White noise, rumble, a held bass note and a chord: no hit. Real music
+  has not been tried.
+- **SSIM and PSNR** (`diff`) at 60000/1001, in a folder with an accent, an
+  apostrophe, a comma and brackets: the same picture in limited and full range
+  0.998, in BT.709 and BT.601 0.991, in a file that starts 0.5 s late 1.0; the
+  frame before or after 0.960.
+- **Report.** Seen in Chromium at 836 and 375 pixels wide, dark and light, with
+  a synthetic workspace: one time axis, no console message, no horizontal
+  scroll. Not seen printed or with a screen reader.
+- **Looks** seen on a generated night scene only (stills). No one has accepted
+  them, and none has been seen in motion or on real footage.
+- Tool list: 64687 bytes of 64800.
+
+Not verified: everything in VEGAS; the archive on a real second drive (the copy
+path runs with the drive test replaced); Python 3.10 to 3.13.
+
 ## Storage and review tools, live check 2026-12-22 (CutBridge 1.2.0, VEGAS Pro 23 build 302)
 
 Reinstalled the connector with VEGAS closed (`-Uninstall`, then install) and

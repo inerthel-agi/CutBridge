@@ -116,8 +116,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `--status` | Boolean | Off | Print connection status and exit. |
 | `--diagnose` | Boolean | Off | Print a Markdown report with paths replaced, for an issue. |
 | `--storage` | Boolean | Off | Print what CutBridge keeps on disk and exit. |
-| `--folder` | Path, repeatable | None | With `--storage`, also list the temporary files CutBridge left in that output folder. |
+| `--folder` | Path, repeatable | None | With `--storage`, also audit that project folder: temporary files, reports, discarded sketches, VEGAS side files and media stored elsewhere. |
 | `--clean` | Boolean | Off | With `--storage`, delete expired cache files and, in each `--folder`, CutBridge's temporary files older than a day. |
+| `--archive` | Path | None | With `--storage --folder`, plan the move of old reports to that folder. Nothing moves without `--apply`, nothing is deleted. |
+| `--older-than`, `--sketches`, `--apply` | Days, Boolean, Boolean | 30, Off, Off | With `--archive`: minimum age, also move discarded sketches, and do the moves. |
 | `--call` | Tool name | None | Call one tool from the command line. |
 | `--arguments`, `--arguments-file` | JSON object, file | `{}` | Arguments for `--call`. |
 | `--wait`, `--timeout` | Boolean, seconds | Off | With `--call`, poll the job; exit 0 completed, 1 failed, 2 unresolved. |

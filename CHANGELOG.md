@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.3.0 (unreleased)
+
+To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
+and restart the CutBridge MCP connection. The server expects connector 1.3.0.
+An older connector keeps working for every existing tool; `vegas_batch` and
+`vegas_ripple` are refused before anything is queued.
+
+- `vegas_batch` runs up to 64 edits as one job and one undo entry. A step can
+  name an event that an earlier step made (`"$0.1"`). When a step fails, VEGAS
+  undoes the whole batch.
+- `vegas_ripple` moves everything after a point or closes an empty gap, with
+  markers, regions and track envelopes. It refuses to part grouped events.
+- `vegas_set_audio` accepts `duck`: speech cues become a volume envelope with
+  attack, hold and release, cut at the end of the project.
+- Three built-in effects: `film_halation`, `film_grain` and `color_grade`, each
+  with a level `0` that leaves the picture unchanged. `transform_blur` gains the
+  levels `shake_light` and `shake_strong`.
+- An effect chain can hold a 3D LUT: `{effect: "lut", params: {path}}` with a
+  `.cube` file. Its content is part of the bake's key, so an edited LUT bakes a
+  new clip.
+- `cutbridge_fx_preview` accepts `variants`: 2 to 4 settings of an effect in one
+  labelled image, with the checks of each.
+- `cutbridge_profile` with `picture: true` decodes the video once instead of
+  twice when nothing is cached, and reports `integrated_lufs`.
+- `cutbridge_detect` `kind: transients` lists low, mid and high hits at any
+  tempo, level changes and the spans between them.
+- `cutbridge_frame_stats` accepts `grid`: detail, contrast and motion per cell,
+  and the 9:16 window that holds most of them.
+- `cutbridge_direction` has look kits (`kit`): target palette, rhythm, loudness,
+  subtitles, safe zones and effect chains. An intention adopts a kit, and
+  `verify` reports the differences with its profiles and bakes.
+- An intention can say which `always` feedback cases it follows or sets aside.
+  `verify` lists the ones it does not name. `cutbridge_memory` `list` filters by
+  `applies_to` and `keywords`.
+- The HTML report shows shots, loudness and motion on one time axis, compared
+  pairs side by side, and links each finding to its evidence.
+- `python -m cutbridge --storage --folder` audits a project folder. `--archive`
+  plans the move of old reports and discarded sketches; it moves them only with
+  `--apply` and deletes nothing.
+
 ## 1.2.0 (2026-12-22)
 
 To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`

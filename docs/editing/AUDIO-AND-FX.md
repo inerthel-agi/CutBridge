@@ -19,8 +19,9 @@ Build audio on separate tracks with clear priority:
    mix rather than louder than the voice or main action.
 4. **Music**: structure around real `music_section` boundaries (intro, build,
    drop, break, outro). Cut music on the beat with short crossfades — never
-   abruptly mid-bar. Duck under speech with `vegas_set_audio` volume envelopes
-   (around -18 dB under voice) and let it swell back up in pauses and endings.
+   abruptly mid-bar. Duck under speech with `vegas_set_audio` `duck` and the
+   transcript's cues (`depth_db` around -18 for a dense track) and let it swell
+   back up in pauses and endings.
 
 ### Map the music in any genre
 
@@ -32,6 +33,9 @@ accent. The grid assumes steady tempo and starts on a detected beat, which
 may fall mid-bar. Confirm phrasing and downbeats by ear, including quieter
 changes the threshold missed. Record confirmed `music_section` boundaries
 in `material` and translate file times to timeline markers.
+
+Without a steady tempo, use `cutbridge_detect` `kind: "transients"`: hits per
+band to place cuts and effects on, and level changes to listen around.
 
 Compare sketches or a before/after with `cutbridge_evidence` (`kind: "clip"`,
 `beside: {path, start_frame}`). Match the same musical cue on each side.
@@ -84,7 +88,7 @@ cannot recover the lost sound. Avoid applying a fixed 65 ms shift.
 | Reframing, zoom, pan | `vegas_set_event_motion` | Source-pixel rectangles from the top left, Y down. Time is relative to the event start. |
 | Track placement, PiP, blend modes | `vegas_set_track_motion` | Project pixels from the centre, Y up. Use timeline seconds. Match template and project sizes in `vegas_preflight`. |
 | Speed change & speed ramps | `vegas_set_event_speed`, `vegas_set_event_velocity` | Pass `include_group: true` on speed; set `resample_mode: "disable"` on slow-mo; mute or re-score audio under velocity ramps |
-| Global color grade | `vegas_add_adjustment_track` + `vegas_add_effect` | Place the adjustment track **below** title and subtitle tracks (`index` + `expected_revision`) |
+| Global color grade | `vegas_add_adjustment_track` + `vegas_add_effect`; or bake `color_grade` or a `.cube` LUT | Place the adjustment track **below** title and subtitle tracks (`index` + `expected_revision`) |
 | Native video event FX | `vegas_preview_effect` then `vegas_add_effect` / `vegas_set_effect` | Preview presets on a video event at 1–3 times inside it. |
 | Track FX and transitions | `vegas_add_effect` / `vegas_set_effect` on a track, `vegas_set_transition` on an event fade | Inspect a snapshot or short approved render. For a transition between shots, overlap the events by its duration. |
 | Kinetic / optical FX (whips, motion blur, punch/shake, chroma, linear bloom, film halation/grain, glitch) | Custom or built-in GLSL shaders (`cutbridge_fx_preview` -> `cutbridge_fx_bake`) | Author custom shaders in `work/effects/<name>/` ([effects.md](../effects.md)); place baked clips on a video track above the source (`include_audio: false`) |
