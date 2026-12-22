@@ -1217,15 +1217,21 @@ namespace CutBridge.VegasConnector
             }
             catch (Exception error)
             {
-                Dictionary<string, object> diagnostic = FailureDiagnostic(action);
                 ActionFailureException partial = error as ActionFailureException;
+                // After an undo was requested VEGAS must not be read (a read after Project.Undo() hung it): no revision_after here.
+                bool skipRead = partial != null && partial.SkipRevisionRead;
+                Dictionary<string, object> diagnostic = skipRead
+                    ? new Dictionary<string, object> { { "action", action }, { "project_token", session.ProjectToken }, { "revision_before", session.RevisionBefore } }
+                    : FailureDiagnostic(action);
                 if (partial != null && partial.Details != null)
                     foreach (KeyValuePair<string, object> item in partial.Details)
                         if (!diagnostic.ContainsKey(item.Key)) diagnostic[item.Key] = item.Value;
                 bool? changed = null; object flag;
                 if (diagnostic.TryGetValue("timeline_changed", out flag) && flag is bool) changed = (bool)flag;
                 // Guard refusals leave the timeline untouched; only uncertain failures need inspection advice.
-                Finish(id, path, "failed", diagnostic, OutputRules.FailureAdvice(error.Message, Actions.Changes(action), changed, diagnostic.ContainsKey("revision_after")));
+                string message = skipRead ? error.Message
+                    : OutputRules.FailureAdvice(error.Message, Actions.Changes(action), changed, diagnostic.ContainsKey("revision_after"));
+                Finish(id, path, "failed", diagnostic, message);
                 log("Failed " + action + ": " + error.Message); return;
             }
             Finish(id, path, "completed", result, null);

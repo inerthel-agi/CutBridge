@@ -21,6 +21,7 @@ INSTRUCTIONS = ("Inspect VEGAS before editing. If you know your current model id
                 "if state is still pending or running, poll cutbridge_job_status (wait_seconds up to 50) until terminal, then continue.If a job reports connector_state interrupted, stop polling and ask the user to restart VEGAS. "
                 "Target events by event_id and pass project_token and expected_revision from your latest get_project so stale commands are refused. "
                 "Failed mutations can have partial effects; compare revision_before/revision_after, inspect, and never replay automatically. "
+                "Send edits that belong together as one vegas_batch (one job, one undo entry); when a step fails VEGAS undoes the batch: confirm with get_project. "
                 "If cutbridge_status says disconnected, ask the user to open Tools > Extensions > CutBridge in VEGAS; never queue edits into an offline editor. "
                 "Run cutbridge_check_render on every render (pass background: true for long renders and poll cutbridge_job_status) and call it clean only when ok is true and no black interval lies outside expect.allowed_black (a planned fade). Pick render templates that match cutbridge_status encoder_preference (gpu: NVENC/QSV/AMF) and read the receipt warnings. "
                 "When export_mode is approval (the default), a render waits for the user in the CutBridge panel: its job shows awaiting_approval; tell the user, keep polling slowly, and never resubmit a refused render unchanged. "

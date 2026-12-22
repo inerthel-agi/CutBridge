@@ -69,6 +69,7 @@ namespace CutBridge.VegasConnector
                 MutationValidationAndRollback();
                 PlacementAndPreflight();
                 RevisionAndPanelLifecycle();
+                RippleAndBatch();
                 Console.WriteLine("OutputRules checks passed: " + checks);
                 return 0;
             }
@@ -296,6 +297,98 @@ namespace CutBridge.VegasConnector
             string unknown = OutputRules.FailureAdvice(m, true, null, false);
             Assert(unknown.Contains("revision_before") && !unknown.Contains("compare revision_before and revision_after"), "unknown change does not promise revision_after");
             Assert(!OutputRules.FailureAdvice(m, false, null, false).Contains("revision"), "no field named when none exists");
+        }
+
+        // ripple planning (ticks of 100 ns) and the batch's reference and action rules
+        private static RippleEvent Ev(long id, int track, long start, long end, bool scope = true, long group = 0, bool locked = false, string name = "")
+        {
+            return new RippleEvent { Id = id, Track = track, Start = start, End = end, InScope = scope, Group = group, Locked = locked, Name = name };
+        }
+
+        private static RipplePlan Plan(long start, long delta, bool closeGap, bool allTracks, IList<RippleEvent> events, IList<RippleTrack> tracks = null,
+            IList<long> markers = null, IList<long[]> regions = null, double frame = 1e7 / 24.0)
+        {
+            return RipplePlanner.Plan(start, delta, closeGap, allTracks, frame, events, tracks ?? new List<RippleTrack>(),
+                markers ?? new List<long>(), regions ?? new List<long[]>(), new List<long>());
+        }
+
+        private static void RippleAndBatch()
+        {
+            const long S = 10000000L;
+            Assert(RipplePlanner.PerSecond == S, "Timecode.Nanos counts hundred-nanosecond units: one second is ten million");
+            RipplePlan plan = Plan(10 * S, 5 * S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 10 * S, 20 * S), Ev(3, 1, 10 * S, 20 * S) });
+            Assert(plan.Refusal == null && plan.Moves.Count == 2, "positive delta moves the events at or after the point");
+            Assert(plan.Moves.TrueForAll(m => m.To == m.From + 5 * S), "every mover shifts by the delta");
+            Assert(Plan(5 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S) }).Refusal.Contains("crosses"), "an event crossing the point is refused");
+
+            plan = Plan(12 * S, 0, true, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 14 * S, 20 * S) }) ;
+            Assert(plan.Refusal == null && plan.GapStart == 10 * S && plan.GapEnd == 14 * S && plan.Shift == -4 * S && plan.Moves.Count == 1 && plan.Moves[0].To == 10 * S,
+                "close_gap closes the empty span exactly, to the tick");
+            plan = Plan(14 * S + 3000, 0, true, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 14 * S, 20 * S), Ev(3, 0, 20 * S, 21 * S) });
+            Assert(plan.Refusal == null && plan.Shift == -4 * S && plan.Moves.Count == 2, "a rounded time on the event after a gap closes the gap before it");
+            plan = Plan(10 * S + 3000, 2 * S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 10 * S, 20 * S) });
+            Assert(plan.Refusal == null && plan.Point == 10 * S && plan.Moves.Count == 1, "a rounded time means the edge it is less than half a frame from");
+            plan = Plan(2 * S, 0, true, false, new List<RippleEvent> { Ev(1, 0, 5 * S, 10 * S) });
+            Assert(plan.Refusal == null && plan.GapStart == 0 && plan.Shift == -5 * S, "the gap before the first event counts as a gap");
+            Assert(Plan(7 * S, 0, true, false, new List<RippleEvent> { Ev(1, 0, 5 * S, 10 * S), Ev(2, 0, 12 * S, 15 * S) }).Refusal.Contains("crosses"),
+                "start inside an event is refused");
+            Assert(Plan(12 * S, 0, true, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S) }).Refusal.Contains("No event starts after"), "a trailing gap is refused");
+
+            Assert(Plan(12 * S, -2 * S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 12 * S, 20 * S) }).Refusal == null,
+                "a negative delta into an empty span is allowed");
+            Assert(Plan(12 * S, -5 * S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 12 * S, 20 * S) }).Refusal.Contains("inside the span"),
+                "an event overlapping the span to close is refused");
+
+            Assert(Plan(10 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 10 * S, 20 * S, true, 5), Ev(2, 1, 10 * S, 20 * S, false, 5) }).Refusal.Contains("grouped"),
+                "a grouped event that would stay behind is refused, naming both");
+            Assert(Plan(10 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 10 * S, 20 * S, true, 5, true) }).Refusal.Contains("locked"), "a locked event is refused");
+
+            Assert(Plan(12 * S, -2 * S, false, true, new List<RippleEvent> { Ev(1, 0, 0, 10 * S), Ev(2, 0, 13 * S, 14 * S) }, null,
+                new List<long> { 11 * S }).Refusal.Contains("marker"), "a marker inside the span to close is refused");
+            Assert(Plan(12 * S, S, false, true, new List<RippleEvent> { Ev(1, 0, 12 * S, 14 * S) }, null, new List<long> { 12 * S }, new List<long[]> { new long[] { 8 * S, 8 * S } })
+                .Refusal == null, "a marker at the point and a region spanning it are accepted");
+
+            List<RippleEvent> gapped = new List<RippleEvent> { Ev(1, 0, 0, 3 * S), Ev(2, 0, 5 * S, 8 * S) };
+            plan = Plan(4 * S, 0, true, true, gapped, null, new List<long> { 3 * S, 5 * S }, new List<long[]> { new long[] { 0, 3 * S }, new long[] { 3 * S, 5 * S }, new long[] { 0, 5 * S } });
+            Assert(plan.Refusal == null && RipplePlanner.Shifted(3 * S, plan.Point, plan.Shift) == 3 * S && RipplePlanner.Shifted(5 * S, plan.Point, plan.Shift) == 3 * S
+                && RipplePlanner.ShiftedEnd(5 * S, plan.Point, plan.Shift) == 3 * S && RipplePlanner.ShiftedEnd(8 * S, plan.Point, plan.Shift) == 6 * S,
+                "markers and region edges on the two edges of a gap are kept and closed with it");
+            Assert(Plan(4 * S, 0, true, true, gapped, null, null, new List<long[]> { new long[] { 3 * S, 2 * S } }).Refusal.Contains("empty the region"), "a region that is the gap is refused");
+            Assert(RipplePlanner.ShiftedEnd(5 * S, 5 * S, S) == 5 * S, "a region that ends where time is inserted keeps its length");
+
+            RippleTrack resting = new RippleTrack { Index = 2 }; resting.EnvelopePoints.Add(0); resting.MotionKeys.Add(0);
+            Assert(Plan(0, S, false, true, new List<RippleEvent> { Ev(1, 0, 0, S) }, new List<RippleTrack> { resting }).Refusal == null
+                && Plan(S, 0, true, true, new List<RippleEvent> { Ev(1, 0, 2 * S, 3 * S) }, new List<RippleTrack> { resting }).Refusal == null,
+                "the points every track has at 0 s never block a ripple at the start");
+            RippleTrack motion = new RippleTrack { Index = 3 }; motion.MotionKeys.Add(15 * S);
+            Assert(Plan(10 * S, S, false, true, new List<RippleEvent>(), new List<RippleTrack> { motion }).Refusal.Contains("track motion"), "track motion after the point is refused");
+
+            Assert(Plan(10 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 10 * S, 11 * S) }, null, null, null, 1e7 / 59.94).Warning != null, "an off-grid delta warns");
+            Assert(Plan(10 * S, 4 * 400000L, false, false, new List<RippleEvent> { Ev(1, 0, 10 * S, 11 * S) }, null, null, null, 1e7 / 25.0).Warning == null
+                && Plan(10 * S, (long)Math.Round(90 * 1e7 * 1001 / 60000), false, false, new List<RippleEvent> { Ev(1, 0, 10 * S, 11 * S) }, null, null, null, 1e7 * 1001 / 60000).Warning == null,
+                "a whole number of frames does not warn, at 25 fps and at 60000/1001");
+            Assert(Plan(5 * S, S, false, false, new List<RippleEvent> { Ev(1, 0, 0, 10 * S) }).Refusal.Contains("5 s"), "refusals speak in seconds");
+
+            List<double[]> trimmed = OutputRules.TrimEnvelope(new List<double[]> { new double[] { 0, 0 }, new double[] { 9, -12 }, new double[] { 11, 0 } }, 10);
+            Assert(trimmed.Count == 3 && trimmed[2][0] == 10 && trimmed[2][1] == -6, "an envelope is cut at the project end at the level it has there");
+            Assert(OutputRules.TrimEnvelope(new List<double[]> { new double[] { 0, 0 }, new double[] { 10, -3 } }, 10).Count == 2, "an envelope inside the project is unchanged");
+
+            // Batch references: "$step.n" names event n of an earlier step's events, in reply order.
+            List<List<long>> made = new List<List<long>> { new List<long> { 11, 12 }, new List<long> { 21 } };
+            long id;
+            Assert(BatchRules.Resolve("$0.1", 2, made, out id) == null && id == 12, "$0.1 is the second event of step 0");
+            Assert(BatchRules.Resolve("$1.0", 2, made, out id) == null && id == 21, "$1.0 is the first event of step 1");
+            Assert(BatchRules.Resolve("$0.2", 2, made, out id).Contains("names event 2"), "an event number that does not exist is refused");
+            Assert(BatchRules.Resolve("$2.0", 2, made, out id).Contains("earlier step"), "a reference to the running step or a later one is refused");
+            Assert(BatchRules.Resolve("12", 2, made, out id).Contains("not a $step.n"), "a plain ID is not a reference");
+
+            Assert(BatchRules.StepActions.Length == 20, "vegas_batch allows the twenty edit actions of schemas.BATCH_ACTIONS");
+            Assert(BatchRules.Allowed("ripple") && BatchRules.Allowed("add_clips") && BatchRules.Allowed("replace_media"), "edits are allowed");
+            Assert(!BatchRules.Allowed("set_project") && !BatchRules.Allowed("merge_project") && !BatchRules.Allowed("undo_last") && !BatchRules.Allowed("batch"),
+                "project, merge, undo and batch itself are not allowed in a batch");
+            Assert(BatchRules.FailureMessage(3, "add_effect", "boom", "requested", null, 3).Contains("expected_revision")
+                && BatchRules.FailureMessage(3, "add_effect", "boom", "requested", null, 3).Contains("Do not replay"), "requested undo text");
+            Assert(BatchRules.FailureMessage(3, "add_effect", "boom", "failed", "no", 3).Contains("Ctrl+Z"), "failed undo names the manual undo");
         }
 
         private static void UndoBlocks()

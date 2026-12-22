@@ -182,6 +182,21 @@ namespace CutBridge.VegasConnector
             return null;
         }
 
+        // Points {seconds, dB} up to the end of the project: those after it are dropped and the level reached there is kept.
+        internal static List<double[]> TrimEnvelope(List<double[]> points, double projectLength)
+        {
+            List<double[]> kept = new List<double[]>();
+            foreach (double[] point in points)
+            {
+                if (point[0] <= projectLength) { kept.Add(point); continue; }
+                if (kept.Count == 0) throw new ArgumentException("Every envelope point is beyond the project end (" + N(projectLength) + " s).");
+                double[] last = kept[kept.Count - 1];
+                if (last[0] < projectLength) kept.Add(new double[] { projectLength, last[1] + (point[1] - last[1]) * (projectLength - last[0]) / (point[0] - last[0]) });
+                break;
+            }
+            return kept;
+        }
+
         // points: {seconds, dB}. Levels are written as linear gain; null when the scale and every level are acceptable.
         internal static string EnvelopeProblem(double neutral, double min, double max, IList<double[]> points)
         {
@@ -1326,6 +1341,191 @@ namespace CutBridge.VegasConnector
 
     // The window palette (0xRRGGBB): quiet slate surfaces, and a tally band that takes the state's colour. It lives here,
     // without drawing types, so a test can prove that every text colour reaches 4.5:1 and every state mark 3:1 on each surface.
+    // A ripple event as planning sees it (times in ticks of Timecode.Nanos, 100 ns: RipplePlanner.PerSecond). Group is the smallest EventID of its group, 0 when ungrouped.
+    internal sealed class RippleEvent
+    {
+        internal long Id, Start, End, Group;
+        internal int Track;
+        internal bool Locked, InScope;
+        internal string Name;
+    }
+
+    // The envelope point times and track motion keyframe times of one track in scope.
+    internal sealed class RippleTrack
+    {
+        internal int Index;
+        internal List<long> EnvelopePoints = new List<long>();
+        internal List<long> MotionKeys = new List<long>();
+    }
+
+    internal sealed class RippleMove
+    {
+        internal long Id, From, To;
+    }
+
+    internal sealed class RipplePlan
+    {
+        internal string Refusal, Warning;
+        internal long Point, Shift, GapStart, GapEnd;
+        internal List<RippleMove> Moves = new List<RippleMove>();
+    }
+
+    // Pure planning for vegas_ripple and the ripple step of vegas_batch. Actions.Ripple reads VEGAS, plans here, then applies
+    // the plan: events move by Shift from Point on; markers, regions and envelope points follow the same shift.
+    internal static class RipplePlanner
+    {
+        // Timecode.Nanos counts hundred-nanosecond units despite its name (ScriptPortal.Vegas.xml, FromNanos; ToMilliseconds
+        // multiplies it by 0.0001).
+        internal const double PerSecond = 10000000.0;
+
+        private static string S(long time) { return OutputRules.N(time / PerSecond) + " s"; }
+
+        internal static RipplePlan Plan(long start, long delta, bool closeGap, bool allTracks, double frameTicks,
+            IList<RippleEvent> events, IList<RippleTrack> tracks, IList<long> markers, IList<long[]> regions, IList<long> commands)
+        {
+            RipplePlan plan = new RipplePlan();
+            // A time read from get_project and rounded is off the event's edge by less than half a frame: that edge is meant.
+            long nearest = (long)(frameTicks / 2), asked = start;
+            foreach (RippleEvent ev in events)
+                if (ev.InScope)
+                    foreach (long edge in new long[] { ev.Start, ev.End })
+                        if (Math.Abs(edge - asked) < nearest) { nearest = Math.Abs(edge - asked); start = edge; }
+            long point = start, shift = delta;
+            if (closeGap)
+            {
+                // The empty span that contains start, on the chosen tracks, closed exactly in nanoseconds.
+                long gapStart = 0, gapEnd = long.MaxValue;
+                bool after = false;
+                foreach (RippleEvent ev in events)
+                {
+                    if (!ev.InScope) continue;
+                    if (ev.Start < start && start < ev.End) { plan.Refusal = "Event " + Describe(ev) + " crosses start (" + S(start) + "): split it there first."; return plan; }
+                    if (ev.End <= start) gapStart = Math.Max(gapStart, ev.End);
+                    else if (ev.Start >= start) { after = true; gapEnd = Math.Min(gapEnd, ev.Start); }
+                }
+                if (!after) { plan.Refusal = "No event starts after start on the chosen tracks: there is no gap to close after it."; return plan; }
+                if (gapEnd <= gapStart) { plan.Refusal = "The span around start has no length on the chosen tracks: nothing to close."; return plan; }
+                point = gapEnd; shift = gapStart - gapEnd;
+                plan.GapStart = gapStart; plan.GapEnd = gapEnd;
+            }
+            else if (shift == 0) { plan.Refusal = "delta must not be zero."; return plan; }
+            plan.Point = point; plan.Shift = shift;
+            if (!closeGap)
+            {
+                double quotient = shift / frameTicks;   // not refused: a sub-frame move is reported and kept
+                if (Math.Abs(quotient - Math.Round(quotient)) > 0.001)   // a tick is 0.000006 frame at 59.94 fps
+                    plan.Warning = "delta is not a whole number of frames: the moved events keep their sub-frame position on the frame grid; "
+                        + "use close_gap to close a gap exactly.";
+            }
+            long holeStart = shift < 0 ? point + shift : point;
+            if (holeStart < 0) { plan.Refusal = "The span to close would start before 0 s."; return plan; }
+            foreach (RippleEvent ev in events)
+                if (ev.InScope && ev.Start < point && point < ev.End) { plan.Refusal = "Event " + Describe(ev) + " crosses " + S(point) + ": split it there first."; return plan; }
+            if (shift < 0)
+                foreach (RippleEvent ev in events)
+                    if (ev.InScope && ev.Start < point && ev.End > holeStart)
+                    { plan.Refusal = "Event " + Describe(ev) + " lies inside the span to close (" + S(holeStart) + " to " + S(point) + ")."; return plan; }
+            HashSet<long> movedIds = new HashSet<long>();
+            Dictionary<long, RippleEvent> movedByGroup = new Dictionary<long, RippleEvent>();
+            foreach (RippleEvent ev in events)
+            {
+                if (!ev.InScope || ev.Start < point) continue;
+                if (ev.Locked) { plan.Refusal = "Event " + Describe(ev) + " is locked."; return plan; }
+                plan.Moves.Add(new RippleMove { Id = ev.Id, From = ev.Start, To = ev.Start + shift });
+                movedIds.Add(ev.Id);
+                if (ev.Group != 0 && !movedByGroup.ContainsKey(ev.Group)) movedByGroup.Add(ev.Group, ev);
+            }
+            foreach (RippleEvent ev in events)
+            {
+                RippleEvent mover;
+                if (ev.Group == 0 || movedIds.Contains(ev.Id) || !movedByGroup.TryGetValue(ev.Group, out mover)) continue;
+                plan.Refusal = "Event " + Describe(ev) + " is grouped with event " + Describe(mover) + ", which would move; "
+                    + "add track " + ev.Track + " to track_indices, or ungroup them.";
+                return plan;
+            }
+            // What sits exactly where the span starts belongs to what comes before it, and stays.
+            foreach (long time in markers)
+                if (time > holeStart && time < point) { plan.Refusal = "A marker at " + S(time) + " lies inside the span to close."; return plan; }
+            foreach (long time in commands)
+                if (time > holeStart && time < point) { plan.Refusal = "A caption marker at " + S(time) + " lies inside the span to close."; return plan; }
+            foreach (long[] region in regions)
+            {
+                long end = region[0] + region[1];
+                if ((region[0] > holeStart && region[0] < point) || (end > holeStart && end < point))
+                { plan.Refusal = "A region edge lies inside the span to close (region at " + S(region[0]) + ")."; return plan; }
+                if (region[1] > 0 && ShiftedEnd(end, point, shift) <= Shifted(region[0], point, shift))
+                { plan.Refusal = "Closing the span would empty the region at " + S(region[0]) + "."; return plan; }
+            }
+            foreach (RippleTrack track in tracks)
+            {
+                foreach (long time in track.EnvelopePoints)
+                    if (time > holeStart && time < point)
+                    { plan.Refusal = "Track " + track.Index + " has an envelope point at " + S(time) + " inside the span to close."; return plan; }
+                // The keyframe at 0 s is the track's resting place.
+                foreach (long time in track.MotionKeys)
+                    if (time > 0 && time >= holeStart) { plan.Refusal = "Track " + track.Index + " has track motion keyframes at or after the point: move them with vegas_set_track_motion first."; return plan; }
+            }
+            return plan;
+        }
+
+        internal static long Shifted(long time, long point, long shift) { return time >= point ? time + shift : time; }
+
+        // The end of a region: one that ends where time is inserted keeps its length, one that ends with a closed gap ends sooner.
+        internal static long ShiftedEnd(long end, long point, long shift) { return end > point || (shift < 0 && end == point) ? end + shift : end; }
+
+        private static string Describe(RippleEvent ev)
+        {
+            return ev.Id + (string.IsNullOrEmpty(ev.Name) ? "" : " (" + ev.Name + ")") + " on track " + ev.Track;
+        }
+    }
+
+    // Pure rules of vegas_batch: which actions a step may run, and "$step.n" references to events an earlier step made.
+    internal static class BatchRules
+    {
+        // The edits a batch step may run: every one is undone by the batch's one VEGAS undo. set_project and merge_project stay apart.
+        internal static readonly string[] StepActions =
+        {
+            "add_clips", "edit_event", "split_event", "delete_event", "ripple", "set_audio", "set_event_speed", "set_event_motion",
+            "set_event_velocity", "set_track_motion", "add_effect", "set_effect", "remove_effect", "set_transition", "set_markers",
+            "set_captions", "add_generated", "add_subtitles", "add_adjustment_track", "replace_media"
+        };
+
+        private static readonly System.Text.RegularExpressions.Regex Reference = new System.Text.RegularExpressions.Regex(
+            @"^\$(\d{1,2})\.(\d{1,4})$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        internal static bool Allowed(string action)
+        {
+            return action != null && Array.IndexOf(StepActions, action) >= 0;
+        }
+
+        // Returns null and the ID, or the refusal. produced[i] holds the event IDs step i made, in reply order.
+        internal static string Resolve(string text, int step, List<List<long>> produced, out long id)
+        {
+            id = 0;
+            System.Text.RegularExpressions.Match match = Reference.Match(text ?? "");
+            if (!match.Success) return "event_id " + text + " is not a $step.n reference.";
+            int from = int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture), number = int.Parse(match.Groups[2].Value, CultureInfo.InvariantCulture);
+            if (from >= step || from >= produced.Count) return "event_id " + text + " must name an earlier step.";
+            if (number >= produced[from].Count) return "event_id " + text + " names event " + number + " of step " + from + ", which made " + produced[from].Count + " event(s).";
+            id = produced[from][number];
+            return null;
+        }
+
+        // The reply's text for a failed batch. rollback: "not_needed" (no change), "requested" (VEGAS undo sent), "failed", "unknown".
+        internal static string FailureMessage(int step, string action, string error, string rollback, string undoError, long applied)
+        {
+            string head = "Step " + step + " (" + action + ") failed: " + error + ". ";
+            if (rollback == "not_needed") return head + "No step changed the timeline; nothing was undone.";
+            if (rollback == "requested")
+                return head + "VEGAS was asked to undo the whole batch (" + applied + " step(s) had applied). Confirm with get_project that the revision "
+                    + "is expected_revision. Do not replay the batch.";
+            if (rollback == "failed")
+                return head + "The undo could not be requested (" + undoError + "). Inspect get_project; one Ctrl+Z in VEGAS reverts the batch. Do not replay it.";
+            return head + "The timeline could not be read afterwards, so nothing was undone. Inspect get_project; what the batch did is one entry in "
+                + "Edit > Undo of VEGAS.";
+        }
+    }
+
     internal static class Theme
     {
         internal const int Base = 0x24272C, Card = 0x30343B, Hover = 0x3A3F47, Well = 0x1B1D21, Hair = 0x3D424A,

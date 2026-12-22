@@ -79,5 +79,16 @@ exists but was not executed. Re-check after a VEGAS update.
 
 - Killing VEGAS mid-job: the recovery path is covered by the offline mailbox
   test only.
-- `Project.Undo()` after edits other than delete.
+- `Project.Undo()` after a successful job that is the last CutBridge mutation: measured and restored the exact revision for
+  `edit_event`, `add_clips`, `add_effect`, `set_event_motion`, track motion and `merge_project` (one undo removed a whole merge):
+  `docs/verification.md` (records of 2026-10-17 to 2026-10-22). Not measured: a job that FAILED after changing the timeline and
+  then `Project.Undo()`; `vegas_batch` relies on it for its rollback (`docs/live-checks.md`, connector 1.3.0). Measured hazard:
+  a read, `WaitForIdle()` or a revision read after `Project.Undo()` in the same job hung VEGAS (2026-10-17, Video FX window open),
+  so the connector reads nothing after it.
+- `Timecode.Nanos` counts hundred-nanosecond units despite its name (`ScriptPortal.Vegas.xml`, `FromNanos`; the IL of
+  `ToMilliseconds` multiplies it by 0.0001). One second is 10,000,000.
+- `UndoBlock` nesting: never measured. The connector never nests blocks: a batch's steps join the batch's one block (the
+  step guards pass through), so the block is the only one VEGAS sees.
+- `UndoBlock.Cancel` suppresses the undo entry only: a cancelled block left the tracks it created (2026-10-18). Cancel is never
+  used to roll back; the connector cancels only when the timeline fingerprint is unchanged.
 - Behaviour with a modal VEGAS dialog open (the connector reports `uncertain`).

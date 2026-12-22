@@ -536,6 +536,29 @@ namespace CutBridge.VegasConnector
                     && addedEvents != null && addedEvents.Length == 1
                     && Protocol.String(Protocol.Object(addedEvents[0], "event"), "event_id") == "77",
                     "A6: failed add_clips reply preserves added_events alongside revision diagnostics without overwriting action");
+
+                // Batch rollback requested: the job's failure path reads no timeline revision after the undo (a read after
+                // Project.Undo() hung VEGAS). The executor's own reads are zeroed on entry; the failed reply carries no revision_after.
+                int batchReads = 0;
+                bridge.RevisionReader = delegate { batchReads++; return "rev0"; };
+                bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
+                {
+                    batchReads = 0;
+                    ActionFailureException undone = new ActionFailureException("Step 2 (edit_event) failed: boom.",
+                        new Dictionary<string, object> { { "failed_step", 2 }, { "failed_action", "edit_event" }, { "applied_steps", 2 },
+                            { "rollback", "requested" }, { "expected_revision", "rev0" } },
+                        new InvalidOperationException("boom."));
+                    undone.SkipRevisionRead = true;
+                    throw undone;
+                };
+                string undoneBatch = Submit(home, "batch", none, 0, 120);
+                bridge.Tick();
+                reply = Response(home, undoneBatch);
+                Dictionary<string, object> undoneResult = Protocol.Object(reply["result"], "result");
+                Assert(Protocol.String(reply, "state") == "failed" && batchReads == 0 && !undoneResult.ContainsKey("revision_after")
+                    && Protocol.String(undoneResult, "rollback") == "requested" && Protocol.String(undoneResult, "revision_before") == "rev0"
+                    && Protocol.String(undoneResult, "action") == "batch",
+                    "batch undo requested: no timeline read on the failure path, no revision_after, the reply names the rollback");
                 bridge.Executor = delegate(string action, Dictionary<string, object> p, DateTime deadline)
                 {
                     List<object> partialProxies = new List<object>
