@@ -696,11 +696,17 @@ def _coherence(ws, docs, bridge):
         if "superseded_by" not in info and isinstance(document, dict) and not modified:
             current[doc_id] = (info.get("type"), document)
     of = lambda kind: [(doc_id, document) for doc_id, (doc_type, document) in current.items() if doc_type == kind]
-    tokens = set()
-    for _, document in of("intention"):
+    tokens, cases = set(), []
+    for doc_id, document in of("intention"):
         fx = document.get("fx")
         if isinstance(fx, dict) and isinstance(fx.get("tokens"), dict):
             tokens |= fx["tokens"].keys()
+            for name, token in fx["tokens"].items():
+                if isinstance(token, dict) and token.get("by") == "user":   # the user's own value: a memory case must hold their words
+                    case = token.get("case")
+                    status = ("not_named" if not isinstance(case, str) or not re.fullmatch(ID_PATTERN, case) else
+                              "found" if (memory_folder(bridge, create=False) / f"{case}.json").is_file() else "missing")
+                    cases.append({"intention": doc_id, "token": name, **({"case": case} if status != "not_named" else {}), "status": status})
     bindings = [{"proposal": doc_id, **_binding(document["experimental"]["binding"], tokens, bridge)} for doc_id, document in of("proposal")
                 if isinstance(document.get("experimental"), dict) and "binding" in document["experimental"]]
     sketches = dict(of("sketch"))
@@ -728,7 +734,7 @@ def _coherence(ws, docs, bridge):
     briefs = of("brief")
     declared = briefs[-1][1].get("budget", {}) if briefs else {}
     recorded = {"directions": sum(1 for _, document in of("proposal") if document.get("scope") == "direction"), "sketches": len(sketches)}
-    return {"bindings": bindings, "comparisons": comparisons, "discarded_sketches": discarded,
+    return {"bindings": bindings, "cases": cases, "comparisons": comparisons, "discarded_sketches": discarded,
             "budget": {name: {"declared": declared.get(name), "recorded": count} for name, count in recorded.items()}}
 
 

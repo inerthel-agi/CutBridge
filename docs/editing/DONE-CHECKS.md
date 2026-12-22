@@ -28,6 +28,10 @@ Record failures as `evaluation` findings with `register: "technical"`.
 - **Cut & sync audit**:
   - `cutbridge_detect` (`kind: "scenes"`): every planned cut lands within a
     frame; zero unintended `short_shots` (1–2 frame flash frames).
+  - `cutbridge_evidence` (`kind: "cuts"`, with `music`): read `luma`, `step` and
+    `beat_offset_ms` at the cuts that matter.
+  - `cutbridge_evidence` (`kind: "scopes"`): for shots meant to match, compare
+    the frames on each side of the cut.
   - `cutbridge_detect` (`kind: "silence"`): zero unplanned audio holes.
   - If sound should reach the last frame, compare `start_time + duration`
     for the first audio and video streams in `cutbridge_media_info`. Check
@@ -50,7 +54,9 @@ Record gaps as `evaluation` findings with `register: "coherence"`.
   integrity, then reconcile `coherence.bindings` with the proposals and
   changes actually applied. An empty list covers no changes. Check for
   missing proposals, missing `applied` entries, `binding_unreadable` and
-  `unknown_tokens`.
+  `unknown_tokens`. In `coherence.cases`, a `missing` or `not_named` case means
+  a value is presented as the user's without their words: ask, or declare it
+  as yours.
 - Require `status: "verified"` for each recorded change and check
   `chain_differs` even on verified bakes. Investigate `key_mismatch` and
   `mismatch`. For `receipt_missing`, `receipt_unreadable`, `unverifiable`,

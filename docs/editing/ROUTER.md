@@ -76,7 +76,9 @@ and entry text with the actual location, media and recipient.
    a brief hit, then replay at normal speed with sound to check sync.
    Cite the burned-in source numbers.
 3. Record selected moments, music sections, source limits and measured
-   reference traits (`kind: "reference_trait"`) in a `material` document.
+   reference traits (`kind: "reference_trait"`) in a `material` document. For a
+   reference video, `cutbridge_profile` with `picture: true` measures its pace,
+   motion, light and palette.
 
 ## 3. Route to one genre playbook
 

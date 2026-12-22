@@ -220,6 +220,23 @@ class DirectionTests(unittest.TestCase):
         from test_profiles import VERDICT, words
         self.assertEqual(words(coherence) & VERDICT, set())
 
+    def test_verify_checks_that_a_user_value_names_a_case_of_the_memory(self):
+        memory = self.root / "memory"
+        with patch.dict(os.environ, {"CUTBRIDGE_MEMORY": str(memory)}):
+            self.assertEqual(self.call("verify")["coherence"]["cases"], [])
+            self.assertFalse(memory.exists(), "a check creates no memory")
+            case = self.bridge.call("cutbridge_memory", {"action": "add", "case": {"cutbridge_doc": {"type": "case", "version": 1}, "user_words": "Plus rouge."}})["id"]
+            (self.root / "secret.json").write_text("{}")
+            intention = self.intention(fx={"tokens": {
+                "accent": {"value": "#ff3b30", "by": "user", "case": case}, "cut_pace": {"value": 0.8, "by": "user", "case": "deleted_case"},
+                "grain": {"value": 0.2, "by": "user"}, "escape": {"value": 1, "by": "user", "case": "../secret"}, "font": {"value": "Anton", "by": "agent"}, "odd": 3}})
+            report = self.call("verify")
+        self.assertTrue(report["ok"], report["problems"])   # a convention, not the journal's integrity
+        self.assertEqual({item["token"]: (item["status"], item.get("case")) for item in report["coherence"]["cases"]},
+                         {"accent": ("found", case), "cut_pace": ("missing", "deleted_case"), "grain": ("not_named", None), "escape": ("not_named", None)})
+        self.assertEqual({item["intention"] for item in report["coherence"]["cases"]}, {intention["id"]})
+        self.assertNotIn("Plus rouge.", json.dumps(report))   # the words stay in the memory
+
     def test_verify_lists_the_sketches_of_discarded_proposals_and_deletes_nothing(self):
         proposals = [self.put("proposal", scope="direction", kind="alternative", starting_point=name, status="sketched") for name in ("Red.", "Blue.", "Green.")]
         gone = self.root / "edit" / "gone.mp4"

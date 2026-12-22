@@ -383,7 +383,8 @@ not tied to a workspace.
 `user_words` is required and verbatim. `applies_to` is `this_video` unless the
 user said otherwise. An agent never records words or approvals the user did not
 give. Read-only actions do not create an empty `memory\` folder. Cases are
-stored, not yet used to decide.
+stored, not yet used to decide. `cutbridge_direction` `verify` only checks that
+a value declared as the user's names an existing case.
 
 ## Media sent to models
 
@@ -525,6 +526,7 @@ nothing; `ok` stays about the journal's integrity.
 | Field | Content |
 |---|---|
 | `bindings` | Per proposal with `experimental.binding`: `unknown_tokens` (names in `applies` or `exceptions` that no current intention's `fx.tokens` declares) and, per `applied` entry, a `status`: `verified` when a bake's receipt has that `bake_key` (with `chain_differs` when `resolved.chain` is not the receipt's chain) or when a VEGAS job's reply is completed with that `revision_after`; else `key_mismatch`, `receipt_missing`, `receipt_unreadable`, `mismatch` (with the reply's `state`), `unverifiable` (no reply: the mailbox may have been cleaned) or `not_checked`. A binding not in the documented shape gives `binding_unreadable` |
+| `cases` | Per token declared `by: "user"` in a current intention: `found` when the memory holds the case it names, `missing` when it does not (deleted, or another memory folder), `not_named` when it names none. The user's words are not repeated |
 | `comparisons` | Per appraisal comparing two sketches: `same_region` and `same_shape` (width, height and rate of their outputs) |
 | `discarded_sketches` | Per sketch whose proposal's last version is `discarded`: its `id`, its output's `path` and `bytes` (`null` when the file is gone). Nothing deletes them |
 | `budget` | `directions` (proposals with scope `direction`) and `sketches`: `declared` in the latest brief, `recorded` in the workspace |
