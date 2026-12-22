@@ -12,6 +12,6 @@
 6. Tag the commit. Do not attach DLLs unless you also publish their SHA-256 and
    check that the build contains no `ScriptPortal.Vegas.dll`.
 
-Tested with: VEGAS Pro 23.0 build 302 (Steam), Windows 11, Python 3.14.4,
+Tested with: VEGAS Pro 23.0 build 302 (Steam), Windows 11, Python 3.14.10,
 FFmpeg 8.1 (with `libplacebo` and Vulkan, for the effects engine). Update this
 line at each release.

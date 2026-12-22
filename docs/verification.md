@@ -29,7 +29,8 @@ none`).
 
 Not verified: snapshots through a packaged client (Codex, Claude) after its
 server restarts; a render over the size of the cache; keyboard or screen
-reader use of the report.
+reader use of the report; the live scripts themselves since their files moved
+out of `work/` (simulated only).
 
 ## Review and measurement tools, 2026-12-22 (CutBridge 1.2.0, connector unchanged)
 

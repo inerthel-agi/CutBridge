@@ -1,10 +1,22 @@
 # Changelog
 
-## 1.2.0 (unreleased)
+## 1.2.0 (2026-12-22)
 
 To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
 and restart the CutBridge MCP connection. The server expects connector 1.2.0.
 
+- Tools refuse to write inside the CutBridge folder: saves, renders,
+  downloads, interpolated or mastered copies, saved sheets, bakes and VEGAS
+  proxies. To keep working on projects saved there, set
+  `CUTBRIDGE_OUTPUT_ROOT` to the subfolder that holds them.
+- With the default mailbox, the media cache moves out of the CutBridge
+  folder to `CutBridge\cache` in your profile. Set `CUTBRIDGE_CACHE_DIR` to
+  choose another folder. `cutbridge_status` reports it as `cache_dir`. The
+  old `work/media-cache` stays in place, unused: a project may still show one
+  of its snapshots.
+- `vegas_add_clips` and `vegas_replace_media` refuse files of the media cache.
+  CutBridge deletes them over time, which would leave the project with
+  missing media.
 - Set `energy: true` on `cutbridge_beat_grid` to measure low-band and
   full-band RMS levels for each complete four-beat group. `bars` starts
   at the first detected beat. `shifts` flags changes of at least 6 dB in
@@ -26,18 +38,6 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
   genres, exposure flashes and vignette shading. Gate 3 requires a
   chronological watch log with frame-specific observations and separate
   muted and sound passes on key sequences.
-- With the default mailbox, the media cache moves out of the CutBridge
-  folder to `CutBridge\cache` in your profile. Set `CUTBRIDGE_CACHE_DIR` to
-  choose another folder. `cutbridge_status` reports it as `cache_dir`. The
-  old `work/media-cache` stays in place, unused: a project may still show one
-  of its snapshots.
-- `vegas_add_clips` and `vegas_replace_media` refuse files of the media cache.
-  CutBridge deletes them over time, which would leave the project with
-  missing media.
-- Tools refuse to write inside the CutBridge folder: saves, renders,
-  downloads, interpolated or mastered copies, saved sheets, bakes and VEGAS
-  proxies. To keep working on projects saved there, set
-  `CUTBRIDGE_OUTPUT_ROOT` to the subfolder that holds them.
 - Tools create a missing `sources`, `fx`, `sketches` or `exports` folder in
   an existing project folder.
 - The live check scripts write to `CutBridge\checks` in your profile instead
