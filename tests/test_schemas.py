@@ -596,7 +596,8 @@ class SchemaTests(unittest.TestCase):
         # 63985 with cutbridge_frame_sheet guides and cutbridge_evidence cut measures (about 0.4 kB).
         # 64353 with cutbridge_direction report and its labelled files (about 0.4 kB).
         # 64605 with cutbridge_evidence scopes and diff (about 0.25 kB).
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 64650)
+        # 64732 with cutbridge_profile and score picture (about 0.13 kB).
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 64800)
 
 
 if __name__ == "__main__":

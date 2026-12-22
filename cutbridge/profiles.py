@@ -4,6 +4,7 @@ Measurements only: no field or word in a profile expresses a verdict. An off-bea
 choice. Frames are counted at the file's nominal rate from its first decoded frame (docs/art-direction.md, Time).
 """
 
+from collections import Counter
 import math
 import re
 from fractions import Fraction
@@ -24,6 +25,13 @@ MEASURES = {"cuts": {"version": 1, "method": "FFmpeg scdet scene changes"},
             "cut_to_beat": {"version": 2, "method": "signed offset to the nearest beat of a constant-tempo grid"},
             # 2: the series starts at the first full window of the sound, wherever the sound starts; absent when there is none.
             "loudness": {"version": 2, "method": "EBU R128 momentary (400 ms) every 0.5 s, first audio stream", "floor_lufs": FLOOR}}
+# Track name -> FFmpeg signalstats value, averaged over the frames of each 0.5 s step.
+PICTURE = {"motion": "YDIF", "luma": "YAVG", "luma_low": "YLOW", "luma_high": "YHIGH", "saturation": "SATAVG"}
+PICTURE_MEASURE = {"version": 1, "method": "FFmpeg signalstats at 320 pixels wide, full-range values (0 to 255; saturation 0 to 181): motion is the mean "
+                                           "luma difference from the previous frame, first frames of shots left out; luma_low and luma_high are the "
+                                           "10th and 90th percentiles"}
+PALETTE_SIZE, PALETTE_FRAMES, PALETTE_COLOURS = (32, 18), 1200, 6
+SAME_COLOUR = 48   # RGB distance under which two groups of pixels count as one colour of the palette
 
 
 def nominal_rate(video):
@@ -144,9 +152,63 @@ def _spread(values):
     return {"min": min(values), "median": median(values), "max": max(values)} if values else {}
 
 
-def _summary(start, end, rate, cuts, beat_offsets, loudness, first_end):
+def _palette(pixels):
+    """The most common colours of rgb24 pixels, each with its share: groups of 16 levels a channel, near groups joined to the
+    largest one. Shares need not add up to 1: rarer colours are left out."""
+    groups = {}
+    for (red, green, blue), count in Counter(zip(pixels[0::3], pixels[1::3], pixels[2::3])).items():
+        group = groups.setdefault((red >> 4, green >> 4, blue >> 4), [0, 0, 0, 0])
+        for index, value in enumerate((1, red, green, blue)):
+            group[index] += value * count
+    left, found = sorted(groups.values(), reverse=True), []
+    mean = lambda group: [total / group[0] for total in group[1:]]
+    while left and len(found) < PALETTE_COLOURS:
+        seed = mean(left[0])
+        near = [group for group in left if math.dist(seed, mean(group)) <= SAME_COLOUR]
+        left = [group for group in left if math.dist(seed, mean(group)) > SAME_COLOUR]
+        total = [sum(column) for column in zip(*near)]
+        found.append({"color": "#" + "".join(f"{round(value):02x}" for value in mean(total)), "share": round(total[0] * 3 / len(pixels), 3)})
+    return sorted(found, key=lambda item: -item["share"])
+
+
+def _picture(path, cache, rate, total, cuts, threshold):
+    """{step_seconds, motion, luma, ...: one value per 0.5 s, palette}: one more decoding pass, cached apart from the profile."""
+    from .evidence import _reads_as
+    video = _video(media.info(path, cache))
+    sampled = max(round(rate / 2), math.ceil(total / PALETTE_FRAMES), 1)   # about two pictures a second
+
+    def build(base):
+        stats, colours = base.with_suffix(".stats.txt"), base.with_suffix(".rgb")
+        rgb = _reads_as(path, video)[0]
+        graph = (f"[0:v:0]split[a][b];[a]scale=320:-2:out_range=pc,format=yuv420p,signalstats,metadata=mode=print:file={stats.name}[c];"
+                 f"[b]select='not(mod(n,{sampled}))',scale={PALETTE_SIZE[0]}:{PALETTE_SIZE[1]},{rgb},format=rgb24[d]")
+        media._run([media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(path), "-filter_complex", graph,
+                    "-map", "[c]", "-fps_mode", "passthrough", "-f", "null", "-", "-map", "[d]", "-fps_mode", "passthrough", "-f", "rawvideo", str(colours)],
+                   1800, cwd=cache)
+        steps = [{name: [] for name in PICTURE} for _ in range(math.ceil(Fraction(total) / rate / STEP))]
+        names, first_frames, frame = {f"lavfi.signalstats.{key}": name for name, key in PICTURE.items()}, {0, *cuts}, -1
+        with stats.open(encoding="ascii", errors="replace") as lines:
+            for line in lines:
+                if line.startswith("frame:"):
+                    frame = int(line[6:].split()[0])
+                    continue
+                key, _, value = line.partition("=")
+                name, step = names.get(key), int(Fraction(frame) / rate / STEP) if key in names else 0
+                if name and step < len(steps) and not (name == "motion" and frame in first_frames):
+                    steps[step][name].append(float(value))
+        if frame < 0:
+            raise ToolError("FFmpeg measured no frame of this file.")
+        # null: no frame of the step could be measured (for motion, a step holding only first frames of shots).
+        series = {name: [round(sum(step[name]) / len(step[name]), 1) if step[name] else None for step in steps] for name in PICTURE}
+        return {"kind": "profile_picture", "step_seconds": float(STEP), **series, "palette": _palette(colours.read_bytes())}
+
+    found = media._cached(cache, media._key(path, "profile_picture", threshold=threshold), build)
+    return {key: value for key, value in found.items() if key not in ("kind", "cached")}
+
+
+def _summary(start, end, rate, cuts, beat_offsets, loudness, first_end, picture=None):
     """Counts and spreads over frames [start, end). Shots are cut at the range's edges. Loudness value k ends at
-    first_end + k * STEP seconds from the first video frame."""
+    first_end + k * STEP seconds from the first video frame; a picture value covers its STEP, counted from that frame."""
     inside = [cut for cut in cuts if start < cut < end]
     bounds = [start, *inside, end]
     seconds = Fraction(end - start) / rate
@@ -156,11 +218,17 @@ def _summary(start, end, rate, cuts, beat_offsets, loudness, first_end):
                "cut_to_beat_abs_ms": _spread([abs(item["ms"]) for item in beat_offsets if start < item["cut"] < end]),
                "momentary_lufs": _spread([value for k, value in enumerate(loudness)
                                           if start / rate <= first_end + k * STEP <= end / rate])}
+    if picture:
+        result["average_shot_seconds"] = round(float(seconds / result["shots"]), 2)
+        for name in ("motion", "luma", "saturation"):
+            spreads[name] = _spread([value for k, value in enumerate(picture[name])
+                                     if value is not None and start / rate <= k * STEP and (k + 1) * STEP <= end / rate])
     return {**result, **{key: value for key, value in spreads.items() if value}}
 
 
-def profile(path, cache, threshold=None, music=None, sequences=()):
-    """The profile's measured fields: rate, tracks, summaries, measures. sequences are {id, start, end} in this file's frames."""
+def profile(path, cache, threshold=None, music=None, sequences=(), picture=False):
+    """The profile's measured fields: rate, tracks, summaries, measures. sequences are {id, start, end} in this file's frames.
+    `picture` adds the look over time (motion, luma, saturation) and the palette."""
     meta = media.info(path, cache)
     video = _video(meta)
     rate = nominal_rate(video)
@@ -217,20 +285,28 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
     tracks = result["tracks"]
     offsets, loudness = tracks.get("cut_to_beat", []), tracks.get("loudness", {}).get("momentary_lufs", [])
     first_end = Fraction(str(tracks.get("loudness", {}).get("first_end_seconds", float(STEP))))
-    summaries = {"whole": _summary(0, result["frames"], rate, tracks["cuts"], offsets, loudness, first_end)}
+    seen = None
+    if picture:
+        seen = _picture(path, cache, rate, total, tracks["cuts"], threshold)
+        palette = seen.pop("palette")
+        tracks["picture"] = seen
+        result["measures"]["picture"] = dict(PICTURE_MEASURE)
+    summaries = {"whole": _summary(0, result["frames"], rate, tracks["cuts"], offsets, loudness, first_end, seen)}
+    if picture:
+        summaries["whole"]["palette"] = palette
     spans = [(item["id"], max(0, item["start"]), min(result["frames"], item["end"])) for item in sequences]
     if spans:   # sequences outside the file are left out; those crossing its edges are cut there
         summaries["sequences"] = [{"id": name, "start": start, "end": end,
-                                   **_summary(start, end, rate, tracks["cuts"], offsets, loudness, first_end)}
+                                   **_summary(start, end, rate, tracks["cuts"], offsets, loudness, first_end, seen)}
                                   for name, start, end in spans if end > start]
     return {**result, "summaries": summaries}
 
 
-def job_seconds(meta, video, music):
+def job_seconds(meta, video, music, picture=False):
     """Seconds a background profile may run: the time limits of the passes it runs (scenes 1800, loudness 1800 and beats 600 when
-    there is sound or music, a decoded frame count when the container holds none), plus a minute."""
+    there is sound or music, the picture 1800 when asked, a decoded frame count when the container holds none), plus a minute."""
     sound = any(stream["type"] == "audio" for stream in meta["streams"])
-    return (60 + 1800 + (1800 if sound else 0) + (600 if sound or music else 0)
+    return (60 + 1800 + (1800 if sound else 0) + (600 if sound or music else 0) + (1800 if picture else 0)
             + (0 if video.get("frames") else media.FRAME_COUNT_SECONDS))
 
 

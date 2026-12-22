@@ -223,11 +223,11 @@ TOOLS = [
                               ("rate", "length"))}, ("action", "workspace"))),
     tool("cutbridge_profile", "Constant-rate video: scene cuts in frames, shot lengths, signed beat offsets and loudness every 0.5 s. "
          "Beats use file audio or music (start places music zero in file seconds). workspace saves the profile. A sealed timeline "
-         "intention adds sequence summaries. region_start places frame 0 in timeline seconds. Poll background jobs.",
+         "intention adds sequence summaries. region_start places frame 0 in timeline seconds. picture adds motion, luma, saturation and palette. Poll background jobs.",
          obj({"path": PATH, "threshold": {"type": "number", "minimum": 0, "maximum": 100}, "music": obj({"path": PATH, "start": TIME}, ("path",)),
-              "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "background": BOOL}, ("path",))),
+              "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "picture": BOOL, "background": BOOL}, ("path",))),
     tool("cutbridge_evidence", "Cached files labelled by source frame (from 0). clip: up to 600 output frames, fps up to source rate, crop, beside by elapsed time, "
-         "left audio only. Slow speed excludes fps and audio. cuts: 2*around+1 per cut, with luma, step across the cut and offset to music beats. score: cuts, beats, loudness and shots. "
+         "left audio only. Slow speed excludes fps and audio. cuts: 2*around+1 per cut, with luma, step across the cut and offset to music beats. score: cuts, beats, loudness and shots (picture: motion). "
          "scopes: waveform, vectorscope and RGB parade of frames at. diff: frame at against beside, with a difference map, SSIM and PSNR.",
          obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score", "scopes", "diff"]}, "path": PATH,
               "at": {"type": "array", "minItems": 1, "maxItems": 4, "items": FRAME},
@@ -238,7 +238,7 @@ TOOLS = [
               "width": {"type": "integer", "minimum": 160, "maximum": 960}, "audio": BOOL, "crop": CROP,
               "cuts": {"type": "array", "minItems": 1, "maxItems": 12, "items": FRAME},
               "around": {"type": "integer", "minimum": 1, "maximum": 4}, "threshold": {"type": "number", "minimum": 0, "maximum": 100},
-              "music": obj({"path": PATH, "start": TIME}, ("path",))}, ("kind", "path"))),
+              "music": obj({"path": PATH, "start": TIME}, ("path",)), "picture": BOOL}, ("kind", "path"))),
     tool("cutbridge_memory", "The user's own feedback, kept per user (CUTBRIDGE_MEMORY, else memory/ beside the mailbox), never your inference: "
          "add a case {cutbridge_doc: {type: case, version: 1}, user_words (verbatim), scope?, applies_to? (default this_video), shown?, "
          "context?, before_after?; scope effect_item adds item_id, decision, changes?}; list; get; narrow applies_to; delete (removes the "
@@ -696,7 +696,7 @@ def validate_tool(name, arguments):
     elif name == "cutbridge_evidence":
         absolute_path(arguments["path"], file=True, label="arguments.path")
         allowed = {"clip": {"start_frame", "frames", "fps", "width", "audio", "crop", "beside", "speed"}, "cuts": {"cuts", "around", "music"},
-                   "score": {"threshold", "music"}, "scopes": {"at", "crop"}, "diff": {"at", "beside", "width", "crop"}}[arguments["kind"]]
+                   "score": {"threshold", "music", "picture"}, "scopes": {"at", "crop"}, "diff": {"at", "beside", "width", "crop"}}[arguments["kind"]]
         needed = {"clip": {"start_frame", "frames"}, "cuts": {"cuts"}, "score": set(), "scopes": {"at"}, "diff": {"at", "beside"}}[arguments["kind"]]
         extra, missing = arguments.keys() - allowed - {"kind", "path"}, needed - arguments.keys()
         if extra or missing:

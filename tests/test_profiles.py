@@ -244,6 +244,11 @@ class ProfileArithmeticTests(unittest.TestCase):
         self.assertEqual((reply["state"], "262144" in reply["result"]["not_stored"], "id" in reply["result"]), ("completed", True, False))
         self.assertEqual(sorted(path.name for path in (folder / "journal").iterdir()), entries)
 
+    def test_a_background_profile_budget_counts_the_picture_pass(self):
+        meta = media.info(self.clip, None)
+        video = meta["streams"][0]
+        self.assertEqual(profiles.job_seconds(meta, video, None, True) - profiles.job_seconds(meta, video, None), 1800)
+
     def test_a_background_profile_budget_counts_a_decoded_frame_count(self):
         info = {"duration": 12.0, "streams": [{"type": "video", "fps": 30.0, "nominal_fps": 30.0, "variable_rate": False, "frames": None},
                                               {"type": "audio"}]}
@@ -291,6 +296,63 @@ class ProfileTests(unittest.TestCase):
 
     def profile(self, path, **arguments):
         return self.bridge.call("cutbridge_profile", {"path": str(path), **arguments})
+
+    def test_picture_measures_motion_light_and_palette_without_counting_cuts_as_motion(self):
+        plain = self.profile(self.clips["30"])
+        self.assertNotIn("picture", {**plain["tracks"], **plain["measures"]})
+        self.assertNotIn("average_shot_seconds", plain["summaries"]["whole"])
+        result = self.profile(self.clips["30"], picture=True)
+        track, whole = result["tracks"]["picture"], result["summaries"]["whole"]
+        self.assertEqual({len(track[name]) for name in profiles.PICTURE}, {24})       # 12 s in steps of 0.5 s
+        self.assertEqual((track["step_seconds"], result["measures"]["picture"]["version"]), (0.5, 1))
+        self.assertLess(max(track["motion"]), 1, "still shots: the jumps at the cuts are no motion")
+        self.assertAlmostEqual(track["luma"][1], 28, delta=2)                          # stored 40 is 28 of 255
+        self.assertAlmostEqual(track["luma"][6], 214, delta=2)
+        self.assertEqual(whole["average_shot_seconds"], round(12 / 5, 2))
+        for item in whole["palette"]:   # greys, within the rounding of 8-bit YUV
+            channels = [int(item["color"][at:at + 2], 16) for at in (1, 3, 5)]
+            self.assertLessEqual(max(channels) - min(channels), 4, item)
+        self.assertAlmostEqual(sum(item["share"] for item in whole["palette"]), 1, delta=0.02)
+        self.assertEqual(plain["tracks"], {key: value for key, value in result["tracks"].items() if key != "picture"})
+        with patch("cutbridge.media._run", side_effect=AssertionError("measured again")):
+            self.assertEqual(self.profile(self.clips["30"], picture=True)["tracks"]["picture"], track)
+        self.assertEqual(words(result) & VERDICT, set())
+
+    def test_picture_follows_what_moves_and_its_colours(self):
+        # Two still seconds of red, then two of a moving pattern; 24 fps, so a step holds 12 frames.
+        path = self.root / "red-then-moving.mkv"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=0xc02020:s=320x180:r=24:d=2", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=2",
+                        "-filter_complex", "[1]noise=alls=60:allf=t,format=yuv420p[m];[0]format=yuv420p[a];[a][m]concat=n=2[v]", "-map", "[v]",
+                        "-c:v", "ffv1", "-y", str(path)], check=True, capture_output=True, timeout=60)
+        result = self.profile(path, picture=True)
+        motion = result["tracks"]["picture"]["motion"]
+        self.assertEqual(len(motion), 8)
+        self.assertLess(max(motion[:4]), 0.5)
+        self.assertGreater(min(motion[4:]), 5)
+        first = result["summaries"]["whole"]["palette"][0]
+        red, green, blue = (int(first["color"][at:at + 2], 16) for at in (1, 3, 5))
+        self.assertTrue(abs(red - 0xc0) <= 6 and abs(green - 0x20) <= 6 and abs(blue - 0x20) <= 6 and 0.45 <= first["share"] <= 0.6, first)
+
+    def test_a_step_with_only_cut_frames_has_no_motion(self):
+        path = make(self.root / "two-fps.mov", "2", [1, 2, 3], seconds=2, audio=False)
+        with patch("cutbridge.media.detect", return_value={"truncated": False, "threshold": 10, "changes": [{"time": at / 2, "score": 60} for at in (1, 2, 3)]}):
+            result = self.profile(path, picture=True)
+        self.assertEqual(result["tracks"]["picture"]["motion"], [None] * 4)
+        self.assertNotIn("motion", result["summaries"]["whole"])
+        self.assertIn("luma", result["summaries"]["whole"])
+
+    def test_picture_is_summarised_per_sequence_and_stored(self):
+        folder = self.root / "picture-direction"
+        self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(folder)})
+        call = lambda **arguments: self.bridge.call("cutbridge_direction", {"workspace": str(folder), **arguments})
+        intention = call(action="put", document={"cutbridge_doc": {"type": "intention", "version": 1}, "stance": "Dark, then light.", "sequences": [
+            {"range": {"start": 0, "end": 60}, "purpose": "Dark."}, {"range": {"start": 75, "end": 135}, "purpose": "Light."}]})
+        call(action="seal", id=intention["id"], timeline={"rate": "30/1", "length": 360})
+        result = self.profile(self.clips["30"], picture=True, workspace=str(folder), intention=intention["id"])
+        dark, light = result["summaries"]["sequences"]
+        self.assertTrue(dark["luma"]["max"] < 40 < 200 < light["luma"]["min"], (dark, light))
+        self.assertNotIn("palette", dark)
+        self.assertEqual(call(action="get", id=result["id"])["document"]["tracks"]["picture"], result["tracks"]["picture"])
 
     def test_cuts_are_exact_to_the_frame_at_each_rate(self):
         for rate, clip in self.clips.items():

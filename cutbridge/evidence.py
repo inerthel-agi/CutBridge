@@ -20,6 +20,7 @@ THUMBNAILS, THUMB_SIZE = 16, (80, 45)
 CUT_SIZE = (64, 36)   # rgb copy of each frame of a cut row: means need no more
 SCOPE_WIDTH, SCOPE_HEIGHT = 480, 256   # FFmpeg's scopes plot 8-bit values one row (or column) each
 LUMA_MIX = "rr=.2126:rg=.7152:rb=.0722:gr=.2126:gg=.7152:gb=.0722:br=.2126:bg=.7152:bb=.0722"   # BT.709 luma in every channel
+MOTION_TOP = 40   # levels of motion at the top of the score's loudness area: fixed, so two scores compare
 HEAT_GAIN = 4   # the difference map saturates at 255 / 4 levels: fixed, so two maps compare
 
 
@@ -331,6 +332,12 @@ def _canvas(measured):
             for y in range(BEAT_HEIGHT):
                 pixels[y * width + x] = 160
             at += beat
+    motion = tracks.get("picture", {}).get("motion", [])
+    for x in range(width):
+        index = int(x / width * seconds / 0.5)
+        if index < len(motion) and motion[index] is not None:
+            y = height - 2 - round(min(motion[index], MOTION_TOP) / MOTION_TOP * (LOUDNESS_HEIGHT - 2))
+            pixels[y * width + x] = pixels[(y + 1) * width + x] = 208
     for cut in tracks["cuts"]:
         x = min(width - 1, round(cut / total * (width - 1)))
         for y in range(height):
@@ -338,10 +345,11 @@ def _canvas(measured):
     return bytes(pixels)
 
 
-def score(path, cache, threshold=None, music=None):
-    """The profile over time (cuts, beats, momentary loudness) above thumbnails of shots, each labelled with its frame."""
+def score(path, cache, threshold=None, music=None, picture=False):
+    """The profile over time (cuts, beats, momentary loudness and, with `picture`, motion) above thumbnails of shots, each
+    labelled with its frame."""
     meta, video, rate, total = _facts(path, cache)
-    measured = profiles.profile(path, cache, threshold, music)
+    measured = profiles.profile(path, cache, threshold, music, picture=picture)
     cuts = measured["tracks"]["cuts"]
     bounds = [0, *cuts, measured["frames"]]
     shots = list(zip(bounds, bounds[1:]))
@@ -370,11 +378,14 @@ def score(path, cache, threshold=None, music=None):
                 "thumbnail_frames": middles, "rate": measured["rate"],
                 "layout": "top: the picture's length from left to right; cuts as white lines over the whole height; along the top edge, a "
                           "lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from "
-                          "-70 LUFS (empty) to 0 LUFS where it was measured; bottom: the middle frame of shots, labelled with its frame number"}
+                          "-70 LUFS (empty) to 0 LUFS where it was measured; "
+                          + (f"motion as a light line over the bars, 0 to {MOTION_TOP} levels or more; " if picture else "")
+                          + "bottom: the middle frame of shots, labelled with its frame number"}
     # shape=2: one time axis (the picture's frames), beats and loudness drawn only where measured. shape=3: decoded frames.
     # shape=4: the file's own beats read over the sound's interval (profiles shape=4).
     # shape=5: only draw beats over decoded audio (profiles shape=5).
-    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=5)
+    key = media._key(path, "evidence_score", threshold=threshold, music=profiles._music_key(music), width=SCORE_WIDTH, shape=5,
+                     **({"picture": 1} if picture else {}))
     return media._cached(cache, key, build)
 
 
@@ -389,4 +400,4 @@ def call(cache, arguments):
         return scopes(path, cache, arguments["at"], arguments.get("crop"))
     if kind == "diff":
         return difference(path, cache, arguments["at"][0], arguments["beside"], arguments.get("width", 480), arguments.get("crop"))
-    return score(path, cache, arguments.get("threshold"), arguments.get("music"))
+    return score(path, cache, arguments.get("threshold"), arguments.get("music"), arguments.get("picture", False))

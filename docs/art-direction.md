@@ -192,7 +192,7 @@ nothing.
 
 ## Profile
 
-`cutbridge_profile {path, threshold?, music?, workspace?, intention?, region_start?, background?}`
+`cutbridge_profile {path, threshold?, music?, workspace?, intention?, region_start?, picture?, background?}`
 measures a constant-rate video (a render, usually). A variable-rate file is
 refused. It decodes the whole file several times: for a long edit pass
 `background: true` and poll `cutbridge_job_status`; the arguments are checked
@@ -207,6 +207,7 @@ has been served, no profile document of that job is written.
 | `shot_durations` | Frames between consecutive cuts, from the first frame to the last |
 | `cut_to_beat` | Per cut inside the grid's span: signed offset to the nearest beat, in `ms` and `frames` (positive = after the beat). Beats come from `music {path, start}` (`start`: when the music's 0 s plays in this file; at least 10 s of music, the first 30 min analysed), else from the file's own sound (at least 10 s of it) |
 | `loudness` | EBU R128 momentary loudness every 0.5 s; value k is the 400 ms ending at `first_end_seconds` + k × 0.5 s; quieter than -70 LUFS reads -70; the series starts at the first step whose 400 ms lie wholly after the sound's first sample, and stops at the first step FFmpeg did not log |
+| `picture` | With `picture: true` only: `motion`, `luma`, `luma_low`, `luma_high` and `saturation`, one value per 0.5 s, averaged over its frames. `motion` is the mean luma difference from the previous frame (0 to 255); the first frame of each shot is left out, so a cut is no motion. `luma_low` and `luma_high` are the 10th and 90th percentiles: their gap is the contrast. `null` where a step has nothing to measure |
 
 All times count from the file's first video frame, whatever the streams'
 start times: FFmpeg's scene and loudness times, which count from the file's
@@ -240,14 +241,23 @@ read, is an error.
 
 `summaries.whole` counts frames, cuts, shots, cuts per minute, and gives
 minimum, median and maximum shot frames, absolute cut-to-beat milliseconds and
-momentary loudness. With `workspace` and `intention` (sealed with a timeline),
+momentary loudness. `picture: true` adds `average_shot_seconds`, the spread of
+motion, luma and saturation, and `palette`: up to six most common colours of
+the whole file, each with its `share` of the pixels (rarer colours are left
+out). It costs one more decoding pass. With `workspace` and `intention` (sealed with a timeline),
 `summaries.sequences` gives the same per sequence; `region_start` is the
 timeline second of the file's first frame (0 for a render of the whole
 timeline). With `workspace`, the profile is stored as a `profile` document.
 
 For a long file, pass `background: true` and poll `cutbridge_job_status`, then
-ask for `cutbridge_evidence kind=score` with the same `threshold` and `music`:
+ask for `cutbridge_evidence kind=score` with the same `threshold`, `music` and `picture`:
 the score reads the cached profile instead of measuring again (same cache key).
+
+**Describe a reference.** Profile the video the user gave with `picture: true`
+and store what you take from it as `reference_trait` items (`by: "measure"`,
+the profile's id as evidence). Two profiles with the same options compare value
+by value: pace (`average_shot_seconds`, `cuts_per_minute`), motion, light and
+colour. A reference says what the user likes, not what this edit must copy.
 
 A profile describes. An off-beat cut, a regular rhythm or a long shot can be a
 choice; nothing in a profile calls them good or bad. A fast motion or a flash
@@ -264,7 +274,7 @@ the bottom left; no file path is burned in.
 |---|---|---|
 | `clip` | `start_frame`, `frames` (≤ 600), `fps`?, `width`? (160 to 960, default 480), `audio`?, `crop`?, `beside`?, `speed`? | An MP4 at the source rate by default. With `audio`, sound keeps its timing, including a delayed start. |
 | `cuts` | `cuts` (≤ 12 frame numbers), `around`? (1 to 4, default 2), `music`? | A JPEG, one row per cut: the cut frame in the middle, moved inside the file near its edges. Each row is measured (below) |
-| `score` | `threshold`?, `music`? | A PNG of the profile over the picture's length (frames / rate): cuts as white lines; along the top, a lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from -70 to 0 LUFS where it was measured; above the middle frame of up to 16 shots |
+| `score` | `threshold`?, `music`?, `picture`? | A PNG of the profile over the picture's length (frames / rate): cuts as white lines; along the top, a lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from -70 to 0 LUFS where it was measured; with `picture: true`, motion as a light line over the bars (0 to 40 levels or more, a fixed scale); above the middle frame of up to 16 shots |
 | `scopes` | `at` (1 to 4 frame numbers), `crop`? | A PNG, one row per frame: the picture, its luma waveform, its vectorscope and its RGB parade |
 | `diff` | `at` (one frame number), `beside: {path, start_frame}`, `width`? (per picture, default 480), `crop`? | A PNG: the frame, the frame beside it, and a map of where they differ |
 

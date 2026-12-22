@@ -844,7 +844,7 @@ def profile_call(bridge, arguments, author):
     target = identity(path)
 
     def measure():
-        return {"target": target, **profiles.profile(path, cache, arguments.get("threshold"), arguments.get("music"), sequences)}
+        return {"target": target, **profiles.profile(path, cache, arguments.get("threshold"), arguments.get("music"), sequences, arguments.get("picture", False))}
 
     def store(result):
         if ws is not None:
@@ -856,7 +856,7 @@ def profile_call(bridge, arguments, author):
                 result.update(id=stored["id"], seq=stored["seq"])
         return result
     if arguments.get("background"):
-        return bridge.profile_job(measure, store, profiles.job_seconds(meta, video, arguments.get("music")))
+        return bridge.profile_job(measure, store, profiles.job_seconds(meta, video, arguments.get("music"), arguments.get("picture", False)))
     return store(measure())
 
 

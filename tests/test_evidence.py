@@ -444,6 +444,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(any(140 <= data[5 * width + x] <= 180 for x in range(width)))     # beat ticks along the top
         self.assertTrue(any(80 <= data[150 * width + x] <= 110 for x in range(width)))    # loudness bars at the bottom
 
+    def test_score_draws_motion_when_asked(self):
+        moving = self.root / "still-then-moving.mkv"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=3", "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=30:d=3",
+                        "-filter_complex", "[1]noise=alls=80:allf=t,format=yuv420p[m];[0]format=yuv420p[a];[a][m]concat=n=2[v]", "-map", "[v]", "-c:v", "ffv1",
+                        "-y", str(moving)], check=True, capture_output=True, timeout=60)
+        plain, score = (self.evidence(kind="score", path=str(moving), **options) for options in ({}, {"picture": True}))
+        self.assertNotEqual(plain["path"], score["path"])
+        self.assertIn("motion", score["layout"])
+        self.assertNotIn("motion", plain["layout"])
+        width, _, data = pixels(score["path"])
+        line = lambda x: [y for y in range(60, 160) if 190 <= data[y * width + x] <= 225]
+        self.assertEqual(line(300), [158, 159])                      # still: on the floor
+        self.assertTrue(line(1000) and max(line(1000)) < 150, line(1000))
+        self.assertEqual([y for y in range(60, 160) if 190 <= pixels(plain["path"])[2][y * width + 1000] <= 225], [])
+
     def test_score_draws_beats_and_loudness_only_where_they_were_measured(self):
         # 20 s of picture (cuts in the first 10 s), 10 s of sound in the file and 10 s of music: beats and loudness cover the left half.
         path = self.root / "half-sound.mov"

@@ -54,6 +54,10 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
 - `cutbridge_evidence` `cuts` rows give the mean luma of each frame and the
   luma and picture difference across the cut. Add `music` for the offset to
   the nearest beat.
+- `cutbridge_profile` accepts `picture: true` to measure motion, light and
+  saturation every 0.5 s, the average shot length and the palette of a
+  reference or a render. `cutbridge_evidence` `score` draws the motion line
+  with the same option.
 - `cutbridge_evidence` `scopes` draws the waveform, vectorscope and RGB parade
   of up to four frames. `diff` puts two frames beside a map of their
   differences with SSIM and PSNR.
