@@ -203,7 +203,14 @@ def _documents(folder):
     found, broken = {}, []
     documents = folder / "documents"
     if not _is_plain_dir(documents):
-        return found, broken
+        try:
+            os.lstat(documents)
+        except FileNotFoundError:
+            if os.path.exists(documents.anchor):   # an unplugged drive also answers "not found"
+                return found, broken
+        except OSError:
+            pass
+        return found, ["documents folder"]
     try:
         names = sorted(documents.iterdir())
     except OSError:
@@ -216,6 +223,36 @@ def _documents(folder):
             except (OSError, ValueError, ToolError):
                 broken.append(match[1])
     return found, broken
+
+
+def _place(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _name(text):
+    return os.path.normcase(os.path.normpath(text))
+
+
+def _references(bridge, workspaces):
+    """(named, unread): which documents name each path, as {path: {(workspace, document id)}}, and what could not be read. It covers the
+    workspaces found here and every one this mailbox has registered elsewhere: another edit may use the same sketch. A registered
+    workspace whose folder is gone names nothing; one on a drive that is not there cannot be read."""
+    places, unread, heads = {_place(folder): folder for folder in workspaces}, [], bridge.home / "direction"
+    for head in sorted(heads.glob("*.json")) if heads.is_dir() else ():
+        try:
+            folder = read_json(head)["folder"]
+            check_path_text(folder)   # a network path is never opened unless its host is allowed
+            places.setdefault(_place(folder), Path(folder))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ToolError):
+            unread.append(str(head))
+    named = {}
+    for place, folder in places.items():
+        documents, broken = _documents(folder)
+        unread += [f"{folder} ({item})" for item in broken]
+        for doc_id, document in documents.items():
+            for text in _strings(document):
+                named.setdefault(_name(text), set()).add((place, doc_id))
+    return named, unread
 
 
 def _workspace_folders(folders):
@@ -511,7 +548,7 @@ def _finish(item, units, refusal, apply):
     return item
 
 
-def _workspace_items(folder, bridge, folders, destination, days, sketches, apply, vegas, now):
+def _workspace_items(folder, bridge, folders, destination, days, sketches, apply, vegas, references, now):
     try:
         ws = direction.Workspace(folder, bridge.home)
         result = direction.verify(ws, bridge)
@@ -521,11 +558,11 @@ def _workspace_items(folder, bridge, folders, destination, days, sketches, apply
         return [{"kind": "workspace", "workspace": ws.id, "source": str(folder),
                  "status": "refused: verify reports problems in this workspace; nothing in it is moved",
                  "problems": _capped(result["problems"])["listed"]}]
-    items, documents, broken = [], *_documents(folder)
+    items, documents = [], _documents(folder)[0]
     limit = days * 86400
     if sketches:
         for entry in result["coherence"]["discarded_sketches"]:
-            items.append(_sketch_item(ws, folder, entry, documents, broken, folders, destination, limit, vegas, now, apply))
+            items.append(_sketch_item(ws, folder, entry, documents, references, folders, destination, limit, vegas, now, apply))
     reports = _report_folders(folder)
     newest = reports[-1]["name"] if reports else None
     for report in reports:
@@ -542,13 +579,14 @@ def _workspace_items(folder, bridge, folders, destination, days, sketches, apply
     return items
 
 
-def _sketch_item(ws, folder, entry, documents, broken, folders, destination, limit, vegas, now, apply):
+def _sketch_item(ws, folder, entry, documents, references, folders, destination, limit, vegas, now, apply):
+    named, unread = references
     item = {"kind": "sketch", "workspace": ws.id, "source": entry["path"], "bytes": entry["bytes"] or 0, "freed_bytes": 0}
     sketch = documents.get(entry["id"])
     output = sketch.get("output") if isinstance(sketch, dict) else None
     refusal, units = None, []
-    if broken:
-        refusal = "a document of this workspace cannot be read, so its references cannot be checked"
+    if unread:
+        refusal = f"a workspace or document cannot be read, so its references cannot be checked: {unread[0]}"
     elif not isinstance(output, dict) or not isinstance(output.get("path"), str):
         refusal = "its document names no output file"
     elif vegas:
@@ -573,9 +611,8 @@ def _sketch_item(ws, folder, entry, documents, broken, folders, destination, lim
                     refusal = "it changed since its sketch was recorded (size or modified time differ)"
                 elif metadata.st_mtime > now - limit:
                     refusal = f"newer than {limit // 86400} days"
-                elif any(os.path.normcase(os.path.normpath(text)) == os.path.normcase(os.path.normpath(str(source)))
-                         for other, document in documents.items() if other != entry["id"] for text in _strings(document)):
-                    refusal = "another document names it, so it is still in use"
+                elif others := named.get(_name(str(source)), set()) - {(_place(folder), entry["id"])}:
+                    refusal = f"another document names it, so it is still in use ({', '.join(sorted(f'{doc_id} in {place}' for place, doc_id in others)[:3])})"
                 else:
                     units = [(source, destination / ws.id / "sketches" / source.name, False)]
                     for companion in companions:
@@ -629,8 +666,9 @@ def _archive(bridge, folders, workspaces, destination, days, sketches, apply):
     items = []
     try:
         for folder in workspaces:
-            vegas = _vegas_open(bridge) if sketches else None   # asked again for each workspace: a long copy leaves time to open VEGAS
-            items.extend(_run_workspace(folder, bridge, folders, destination, days, sketches, apply, vegas, now))
+            # Asked again for each workspace: a long copy leaves time to open VEGAS or to write a document.
+            vegas, references = (_vegas_open(bridge), _references(bridge, workspaces)) if sketches else (None, ({}, []))
+            items.extend(_run_workspace(folder, bridge, folders, destination, days, sketches, apply, vegas, references, now))
     finally:
         if apply:
             stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -642,7 +680,7 @@ def _archive(bridge, folders, workspaces, destination, days, sketches, apply):
     return plan
 
 
-def _run_workspace(folder, bridge, folders, destination, days, sketches, apply, vegas, now):
+def _run_workspace(folder, bridge, folders, destination, days, sketches, apply, vegas, references, now):
     try:
         ws = direction.Workspace(folder, bridge.home)
     except (ToolError, OSError, ValueError) as error:
@@ -650,7 +688,7 @@ def _run_workspace(folder, bridge, folders, destination, days, sketches, apply, 
     guard = ws.lock() if apply else contextlib.nullcontext()
     try:
         with guard:
-            return _workspace_items(folder, bridge, folders, destination, days, sketches, apply, vegas, now)
+            return _workspace_items(folder, bridge, folders, destination, days, sketches, apply, vegas, references, now)
     except TimeoutError:
         return [{"kind": "workspace", "workspace": ws.id, "source": str(folder),
                  "status": "refused: the workspace is busy, another process holds its lock"}]

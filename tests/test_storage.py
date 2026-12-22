@@ -2,6 +2,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -432,6 +433,38 @@ class WorkspaceAuditTests(unittest.TestCase):
         report = self.audit(archive=str(self.dest), sketches=True)
         [item] = [entry for entry in report["archive"]["items"] if entry["kind"] == "sketch"]
         self.assertTrue(item["status"].startswith("refused: another document"), item["status"])
+
+    def test_a_sketch_used_by_another_workspace_stays(self):
+        _, clip = self.discarded_sketch("shared.mp4")
+        first = self.workspace
+
+        def sketch(apply=True):
+            report = self.audit(archive=str(self.dest), sketches=True, apply=apply)
+            [item] = [entry for entry in report["archive"]["items"] if entry["kind"] == "sketch"]
+            return item["status"]
+
+        elsewhere = self.base / "other edit" / "direction"   # known to the mailbox only: outside the audited folder
+        elsewhere.parent.mkdir()
+        for folder in (self.project / "second", elsewhere):
+            with self.subTest(folder=folder.parent.name):
+                folder.mkdir()
+                self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(folder)})
+                self.workspace = folder
+                brief = self.put("brief", mode="guided", references=[{"text": "the take", "source": self.identity(clip)}])
+                self.assertTrue(sketch().startswith("refused: another document names it"), folder)
+                self.assertTrue(clip.is_file())
+                path = folder / "documents" / f"{brief['id']}.json"
+                path.write_bytes(b"{")   # unreadable: whether it names the sketch is unknown
+                self.assertTrue(sketch().startswith("refused: a workspace or document cannot be read"), folder)
+                self.assertTrue(clip.is_file())
+                shutil.rmtree(folder)   # a registered workspace that was deleted blocks nothing
+        self.workspace = first
+        letter = next(f"{c}:\\" for c in "ZYXWVUTSRQPONMLKJIHGFED" if not os.path.exists(f"{c}:\\"))
+        head = self.bridge.home / "direction" / "unplugged.json"
+        head.write_text(json.dumps({"folder": letter + "edit"}), encoding="utf-8")
+        self.assertTrue(sketch().startswith("refused: a workspace or document cannot be read"))
+        head.unlink()
+        self.assertEqual((sketch(), clip.exists()), ("archived", False))
 
     def test_a_sketch_moves_only_when_vegas_is_proven_closed(self):
         _, clip = self.discarded_sketch("open.mp4")
