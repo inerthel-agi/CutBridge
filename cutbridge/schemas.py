@@ -554,7 +554,8 @@ OUTPUT_FIELDS = {"vegas_save_project": "path", "vegas_render": "path", "cutbridg
 
 def usable_folder(folder):
     """True for an existing folder, or a project folder that create_project_folder can add to an existing one."""
-    return folder.is_dir() or (folder.name.lower() in PROJECT_FOLDERS and folder.parent.is_dir())
+    return folder.is_dir() or (not folder.exists() and not folder.is_symlink()
+                               and folder.name.lower() in PROJECT_FOLDERS and folder.parent.is_dir())
 
 
 def create_project_folder(name, arguments):

@@ -630,7 +630,7 @@ def plan_bake(cache, home, item, output_dir):
     key = hashlib.sha256(json.dumps([ENGINE, str(source), stat.st_size, stat.st_mtime_ns, facts["first"], frames, facts["shader"],
                                      facts["meta"].get("source"), *(["seek=2"] if facts["shifted"] else [])]).encode("utf-8")).hexdigest()
     needed = 2 * frames * (video.get("width") or 1920) * (video.get("height") or 1080)   # twice a generous byte per pixel per frame
-    free = shutil.disk_usage(output_dir).free
+    free = shutil.disk_usage(output_dir if output_dir.is_dir() else output_dir.parent).free
     if free < needed:
         raise ToolError(f"Not enough free space in {output_dir}: about {needed / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
     return {**facts, "source": source, "frames": frames, "key": key, "stat": stat, "output": output_dir / f"{source.stem[:60]}.fx-{key[:12]}.mp4"}

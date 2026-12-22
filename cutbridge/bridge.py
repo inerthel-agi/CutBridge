@@ -688,6 +688,8 @@ class Bridge:
                 raise ToolError(f"VEGAS job {active} is still active. Poll it before submitting another.")
             if busy_wait > 0 and time.monotonic() >= deadline:
                 raise ToolError("VEGAS became free only as the wait for it ended. Nothing was queued; submit again.")
+            if action in ("save_project", "render"):
+                create_project_folder(f"vegas_{action}", params)
             job_id = uuid.uuid4().hex
             now = utc_now()
             request = {"id": job_id, "created_utc": timestamp(now),
@@ -832,6 +834,7 @@ class Bridge:
         self._downloads = {key: thread for key, thread in self._downloads.items() if thread.is_alive()}
         if len(self._downloads) >= 2:
             raise ToolError("Two downloads are active. Poll them before submitting another.")
+        create_project_folder("cutbridge_download_asset", arguments)
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started = utc_now()
@@ -873,6 +876,7 @@ class Bridge:
         facts = engine.check(path, cache, output, factor, self.home)     # refuse before any work: no RIFE, no space, not a plain video
         self._ensure_dirs()
         self._graphics_card_free()
+        create_project_folder("cutbridge_interpolate", arguments)
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started = utc_now()
@@ -929,6 +933,7 @@ class Bridge:
         plans = [fx.plan_bake(cache, self.home, item, output_dir) for item in arguments["bakes"]]   # refuse before any work
         self._ensure_dirs()
         self._graphics_card_free()
+        create_project_folder("cutbridge_fx_bake", arguments)
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started, frames = utc_now(), sum(plan["frames"] for plan in plans)
@@ -1082,7 +1087,6 @@ class Bridge:
         own. Nothing is ever resubmitted. author is the MCP session's declared identity, recorded by cutbridge_direction.
         """
         arguments = validate_tool(name, arguments)
-        create_project_folder(name, arguments)
         if name in AUTHORED_TOOLS:
             from . import direction  # documents and measurements only: no VEGAS job, no image
             return direction.call(self, name, arguments, author)

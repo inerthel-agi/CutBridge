@@ -331,6 +331,7 @@ def _media_time(path, cache, time):
 def _publish_sheet(result, target):
     if target is None:
         return result
+    target.parent.mkdir(exist_ok=True)
     staged = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.cutbridge-sheet{target.suffix}")
     try:
         shutil.copyfile(result["path"], staged)
@@ -694,6 +695,7 @@ def master_audio(path, cache, output, target_lufs=-14.0, true_peak_max=-1.0, ove
         raise ToolError("The audio is silent or too short to measure; nothing was written")
     gain, ceiling = target_lufs - source["integrated_lufs"], true_peak_max - 3.0
     container = ["-movflags", "+faststart"] if output.suffix.lower() in (".mp4", ".m4v", ".mov", ".m4a") else []
+    output.parent.mkdir(exist_ok=True)
     passes, staged = [], None
     try:
         for _ in range(MASTER_PASSES):

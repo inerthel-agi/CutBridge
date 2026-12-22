@@ -157,6 +157,12 @@ class SchemaTests(unittest.TestCase):
                     self.assertTrue((project / "exports").is_dir())
                     with self.assertRaisesRegex(ToolError, "does not exist"):   # any other name is not created
                         validate_tool(name, dict(self.outputs(project / "renders"))[name])
+            blocked = self.dir / "file-exports"
+            blocked.mkdir()
+            (blocked / "exports").write_bytes(b"not a directory")
+            for name, arguments in self.outputs(blocked / "exports"):
+                with self.subTest(name=name, blocked=True), self.assertRaisesRegex(ToolError, "does not exist"):
+                    validate_tool(name, arguments)
 
     # PROTO-01/02/03
     def test_schema_descriptions_name_the_index_spaces_defaults_and_fades(self):

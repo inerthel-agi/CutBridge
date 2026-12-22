@@ -109,6 +109,30 @@ class ServerTests(unittest.TestCase):
             copy.write_bytes(b"png")
             self.assertEqual(self.bridge.call("vegas_add_clips", {"clips": [{"path": str(copy), "start": 0, "duration": 1}]})["state"], "pending")
 
+    def test_failed_calls_do_not_create_missing_project_folders(self):
+        project = Path(self.temp.name) / "edit"
+        project.mkdir()
+        clip = project / "clip.mp4"
+        clip.write_bytes(b"mp4")
+        cache = self.bridge.media_cache()
+        cache.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ):
+            os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+            with self.assertRaises(ToolError):   # VEGAS is disconnected
+                self.bridge.call("vegas_render", {"path": str(project / "exports" / "out.mp4"), "renderer": "R", "template": "T"})
+            self.assertFalse((project / "exports").exists())
+            with self.assertRaisesRegex(ToolError, "media cache"):
+                self.bridge.call("cutbridge_fx_bake", {"output_dir": str(cache / "fx"),
+                                                       "bakes": [{"source": str(clip), "start": 0, "frames": 2, "chain": [{"effect": "impact_bloom"}]}]})
+            self.assertFalse((cache / "fx").exists())
+            with self.assertRaises(ToolError):   # invalid download URL
+                self.bridge.call("cutbridge_download_asset", {"url": "ftp://example.com/a.mp4", "destination": str(project / "sources" / "a.mp4")})
+            self.assertFalse((project / "sources").exists())
+            self.online()
+            receipt = self.bridge.call("vegas_save_project", {"path": str(project / "exports" / "edit.veg")})
+            self.assertEqual(receipt["state"], "pending")
+            self.assertTrue((project / "exports").is_dir())
+
     def test_initialize_and_tool_schemas(self):
         result = self.initialize()["result"]
         self.assertEqual(result["protocolVersion"], "2025-11-25")
