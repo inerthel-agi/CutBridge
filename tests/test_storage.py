@@ -78,6 +78,28 @@ class StorageTests(unittest.TestCase):
         self.assertEqual({Path(item["path"]).name: item["removable"] for item in report["leftovers"]},
                          {f"edit.cutbridge-{HEX}.partial.mp4": False, f".fresh.{HEX}.cutbridge-master.mp4": False, running.name: False, stranger.name: False})
 
+    def test_archive_root_lists_only_partial_copies_without_expanding_cleanup(self):
+        workspace = self.out / HEX[:16]
+        report = workspace / "reports" / f".{HEX}.cutbridge-partial"
+        image = self.write(report / "images" / "frame.png", 30, days=2)
+        sketch = self.write(workspace / "sketches" / f".{HEX}.cutbridge-partial", 40, days=2)
+        other = self.write(workspace / "sketches" / f".{HEX}.cutbridge-master.mp4", days=2)
+        self.write(workspace / "unrelated" / sketch.name, days=2)
+        self.write(workspace / "reports" / "0001" / sketch.name, days=2)
+        os.utime(report, (1000, 1000))
+        for folders in ([self.out], [self.out, sketch.parent, report.parent]):
+            result = storage.storage(Bridge(self.home, create=False), list(map(str, folders)), clean=len(folders) == 1)
+            self.assertEqual(len(result["leftovers"]), 2 if len(folders) == 1 else 3)
+            partials = {Path(item["path"]): (item["bytes"], item["removable"]) for item in result["leftovers"] if item["path"].endswith(".cutbridge-partial")}
+            self.assertEqual(partials, {report: (30, False), sketch: (40, False)})
+        self.assertTrue(image.exists() and sketch.exists() and other.exists())
+
+    def test_an_interrupted_download_in_a_project_folder_is_still_cleaned(self):
+        download = self.write(self.out / "short_x" / "sketches" / ".clip.mp4.cutbridge-partial", days=2)
+        self.assertEqual(storage.storage(Bridge(self.home, create=False), [str(self.out)])["leftovers"], [])   # not an archive
+        storage.storage(Bridge(self.home, create=False), [str(download.parent)], clean=True)
+        self.assertFalse(download.exists())
+
     def test_a_linked_folder_is_refused_and_a_linked_leftover_is_left_alone(self):
         outside = self.write(self.base / "outside" / "b000" / "keep.png", days=9).parent.parent
         os.utime(outside, (1000, 1000))
@@ -343,6 +365,51 @@ class WorkspaceAuditTests(unittest.TestCase):
         item = next(entry for entry in report["archive"]["items"] if entry["kind"] == "report" and entry["status"] == "archived")
         self.assertEqual((item["copy_bytes"], item["freed_bytes"], old.exists()), (item["bytes"], item["bytes"], False))
         self.assertEqual(list(self.dest.rglob("*.cutbridge-partial")), [])
+
+    def test_archive_preserves_an_existing_partial_and_empty_directories(self):
+        old = self.report(1, days=90)
+        (old / "empty").mkdir()
+        self.report(2, days=60)
+        target = Path(self.audit(archive=str(self.dest))["archive"]["items"][0]["destination"])
+        prior = self.write(target.with_name(target.name + ".cutbridge-partial") / "prior.txt")
+        with patch("cutbridge.storage._same_volume", return_value=False):
+            report = self.audit(archive=str(self.dest), apply=True)
+        self.assertEqual(report["archive"]["items"][0]["status"], "archived")
+        self.assertTrue((target / "empty").is_dir())
+        self.assertEqual(prior.read_bytes(), b"x" * 10)
+
+    def test_archive_aborts_on_a_transient_directory_read_error(self):
+        old = self.report(1, days=90)
+        image = self.write(old / "images" / "frame.png", days=90)
+        self.report(2, days=60)
+        scan = os.scandir
+
+        def denied(path):
+            partials = [] if isinstance(path, int) or Path(path) != image.parent else list(self.dest.rglob("*.cutbridge-partial"))
+            if partials:
+                self.assertTrue(storage.LEFTOVER.fullmatch(partials[0].name), partials)   # --storage can list it after a crash
+                raise PermissionError("transient read failure")
+            return scan(path)
+
+        with patch("cutbridge.storage._same_volume", return_value=False), patch("os.scandir", denied):
+            report = self.audit(archive=str(self.dest), apply=True)
+        self.assertTrue(report["archive"]["items"][0]["status"].startswith("failed:"))
+        self.assertEqual(image.read_bytes(), b"x" * 10)
+        self.assertFalse(list(self.dest.rglob("*.cutbridge-partial")))
+
+    def test_archive_rechecks_the_tree_before_removing_the_source(self):
+        old = self.report(1, days=90)
+        self.report(2, days=60)
+        copy = storage._copy_file
+
+        def changed(source, target):
+            copy(source, target)
+            self.write(old / "late.txt")
+
+        with patch("cutbridge.storage._same_volume", return_value=False), patch("cutbridge.storage._copy_file", changed):
+            report = self.audit(archive=str(self.dest), apply=True)
+        self.assertTrue(report["archive"]["items"][0]["status"].startswith("failed:"))
+        self.assertTrue((old / "late.txt").is_file() and (old / "report.html").is_file())
 
     def test_a_copy_to_another_volume_keeps_the_modified_time_a_sketch_is_known_by(self):
         _, clip = self.discarded_sketch("take.mp4")

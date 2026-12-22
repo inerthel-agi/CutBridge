@@ -1528,6 +1528,20 @@ def render_check(path, cache, black_min_duration=None, expect=None):
         reference = next((stream["duration"] for stream in ([video] if video else []) + audio[:1] if stream.get("duration")), None) or meta["duration"]
         tolerance = max(0.25, 4 / fps if fps else 0)
         problems, warnings = [], []
+        end_delta = None
+        end_limit = expect.get("max_av_end_delta_seconds", 0.1)
+        end_warning = None if "max_av_end_delta_seconds" in expect else 0.04
+        if video and audio and all(stream.get(key) is not None for stream in (video, audio[0]) for key in ("start_time", "duration")):
+            end_delta = round((audio[0]["start_time"] + audio[0]["duration"]) - (video["start_time"] + video["duration"]), 6)
+            message = f"Audio ends {abs(end_delta)} s {'before' if end_delta < 0 else 'after'} video"
+            if abs(end_delta) > end_limit:
+                problems.append(f"{message} (limit {end_limit} s)")
+            elif end_warning is not None and abs(end_delta) > end_warning:
+                warnings.append(f"{message} (warning above {end_warning} s)")
+        elif "max_av_end_delta_seconds" in expect:
+            problems.append("Cannot compare endpoints: both video and audio need a start time and duration")
+        elif video and audio:
+            warnings.append("Cannot compare audio and video endpoints: missing stream start time or duration")
         if decode_errors:
             problems.append(f"FFmpeg reported {decode_errors} decoding error line(s); the file may be corrupt or truncated")
         if reference and decoded is not None and abs(decoded - reference) > tolerance:
@@ -1549,7 +1563,9 @@ def render_check(path, cache, black_min_duration=None, expect=None):
                   "black_seconds": round(sum(item["duration"] for item in black), 3) if video is not None else None,
                   "mostly_black_intervals": mostly[:MAX_BLACK_LISTED], "mostly_black_intervals_total": len(mostly),
                   "integrated_lufs": number(loud.group(1)) if loud else None, "true_peak_dbfs": number(loud.group(2)) if loud else None,
-                  "thresholds": {"black_min_duration": minimum, "pixel_black": 0.10, "picture_black": 0.98, "mostly_black_picture": 0.80}}
+                  "av_end_delta_seconds": end_delta,
+                  "thresholds": {"max_av_end_delta_seconds": end_limit, "warn_av_end_delta_seconds": end_warning,
+                                 "black_min_duration": minimum, "pixel_black": 0.10, "picture_black": 0.98, "mostly_black_picture": 0.80}}
         if "allowed_black" in expect:
             result.update(unexpected_black=unexpected[:MAX_BLACK_LISTED], unexpected_black_total=len(unexpected),
                           unexpected_black_truncated=len(unexpected) > MAX_BLACK_LISTED)
@@ -1565,7 +1581,7 @@ def render_check(path, cache, black_min_duration=None, expect=None):
         if expect:
             problems += _expect_problems(expect, result, changes, frames, unexpected)
         return {**result, "problems": problems, "warnings": warnings, "ok": not problems}
-    return _cached(cache, _key(path, "check", black_min_duration=minimum, expect=expect or None), build)
+    return _cached(cache, _key(path, "check", shape=4, black_min_duration=minimum, expect=expect or None), build)
 
 
 SSIM = re.compile(r"Parsed_ssim_\d+ @ \w+\] SSIM .*?All:([\d.]+)")

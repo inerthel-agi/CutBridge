@@ -203,7 +203,7 @@ For the agent these endings are ordinary `failed` replies (the `approval` field
 says which); the panel's job tape counts them apart, as **declined** (a hollow
 orange tick), and keeps **failed** (a full-height red tick) for real errors.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.3.0", "updated_utc":
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.3.1", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
@@ -365,12 +365,17 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   one that ends before it stays, as the left half of a split does: VEGAS keeps both halves in one group); a locked event; a
   marker, region edge or envelope point strictly inside a removed span; track motion keyframes after `start` on a chosen
   track. A marker or region end exactly at the start of a removed span stays. The envelope points of a moved track move with
-  it; its point at 0 s stays, as every track has one. An off-grid `delta` is reported in `warnings`, not refused.
+  it; its point at 0 s stays, as every track has one. Since 1.3.1, points at both ends of a removed span in the same
+  envelope must have identical values and curves to merge. Otherwise the move is refused before editing.
+  An off-grid `delta` is reported in `warnings`, not refused.
 - `set_audio` with `duck` (expanded by the server): `{speech:[{start,end}] (file seconds), shift?, within?,
   depth_db -12, attack 0.15, hold 0.2, release 0.8}` becomes an `envelope` in `cutbridge/ducking.py` before submission:
   envelope times are timeline seconds, `shift` is the timeline time of file 0 s (as in `vegas_add_subtitles`), `within`
   cuts the speech, not the release after it. Over 500 points is refused. The server adds `trim_to_project: true` (connector
-  1.3.0; left out for an older one): points past the project's end are dropped and the level reached there is kept. The receipt has `duck: {intervals, points}`.
+  1.3.0; left out for an older one): points past the project's end are dropped and the level reached there is kept.
+  The submission receipt has `duck: {intervals, points}` before trimming. Since 1.3.1, the result (also in a batch step)
+  reports `duck_intervals_applied`, the number of merged passages starting before the project ends. Later passages
+  contribute no attack. If none qualify, the step fails before writing.
 
 - `get_project`: `{offset?:0, limit?:500, track_indices?, start?, end?}`.
   Return project path, video width/height/fps, `project_token`, `revision`,
@@ -791,7 +796,15 @@ destination and its sidecar must not exist.
   2,592,000 s; `event_id` must fit an `Int64`.
 - Media inspection: `check_render` reports `container_duration`,
   `decoded_seconds`, `decode_errors`, black intervals (default threshold: half a
-  frame), loudness, `problems`, `warnings` and `ok`. A render is clean only when
+  frame), loudness, `problems`, `warnings` and `ok`. `av_end_delta_seconds` is the
+  first audio stream's end minus the first video stream's end (start time plus
+  duration), or null when unavailable. By default an absolute difference up to
+  0.04 s passes, over 0.04 through 0.1 s warns, and over 0.1 s fails. Missing
+  timing on an A/V file warns. Single-stream files need no comparison.
+  `expect.max_av_end_delta_seconds` replaces both thresholds with one limit
+  and requires both endpoints. An excess or missing endpoint fails the check.
+  `thresholds.warn_av_end_delta_seconds` is null with this override.
+  A render is clean only when
   `ok` is true and no black interval lies outside `expect.allowed_black`
   (`[{start, end}]`, planned black such as a fade-out, each with `end` greater
   than `start` or the call is refused before decoding; the parts outside make a

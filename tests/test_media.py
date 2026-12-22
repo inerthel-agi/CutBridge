@@ -275,6 +275,48 @@ class RenderCheckTests(unittest.TestCase):
         self.assertAlmostEqual(check["decoded_seconds"], check["container_duration"], delta=0.25)
         self.assertEqual(check["decoded_frames"], 120)
 
+    def test_stream_endpoints_use_start_times_and_a_configurable_tolerance(self):
+        source = self.make("short-audio.mp4", "color=blue:s=160x90:r=60:d=2", "sine=sample_rate=48000:d=1.935", extra=("-c:a", "aac"))
+        check = media.render_check(source, self.cache)
+        self.assertAlmostEqual(check["av_end_delta_seconds"], -0.065, delta=0.002)
+        self.assertTrue(check["ok"], check["problems"])   # VEGAS NVENC exports all end this early: a warning until the plan sets a limit
+        self.assertIn("before video", check["warnings"][0])
+        strict = media.render_check(source, self.cache, expect={"max_av_end_delta_seconds": 0.04})
+        self.assertFalse(strict["ok"])
+        self.assertIn("before video", strict["problems"][0])
+        self.assertTrue(media.render_check(source, self.cache, expect={"max_av_end_delta_seconds": 0.07})["ok"])
+        meta = media.info(source, self.cache)
+        video, audio = meta["streams"]
+        audio["start_time"] = video["start_time"] + video["duration"] - audio["duration"]
+        with patch.object(media, "info", return_value=meta):
+            self.assertTrue(media.render_check(source, self.cache, expect={"max_av_end_delta_seconds": 0})["ok"])
+            audio["start_time"] += 0.1
+            late = media.render_check(source, self.cache, expect={"max_av_end_delta_seconds": 0.05})
+            self.assertIn("after video", late["problems"][0])
+            audio["duration"] = None
+            missing = media.render_check(source, self.cache, expect={"max_av_end_delta_seconds": 0.1})
+            self.assertFalse(missing["ok"])
+            self.assertIsNone(missing["av_end_delta_seconds"])
+
+    def test_av_end_thresholds_are_inclusive_in_both_directions(self):
+        source = self.make("end-limits.mp4", "color=blue:s=160x90:r=60:d=2", "sine=sample_rate=48000:d=2", extra=("-c:a", "aac"))
+        meta = media.info(source, self.cache)
+        video, audio = meta["streams"]
+        with patch.object(media, "info", return_value=meta):
+            for sign in (-1, 1):
+                for ms in (40, 41, 100, 101):
+                    with self.subTest(delta=sign * ms):
+                        audio["duration"] = video["duration"] + sign * ms / 1000
+                        cache = self.cache / str(sign * ms)
+                        result = media.render_check(source, cache)
+                        self.assertEqual(result["av_end_delta_seconds"], sign * ms / 1000)
+                        self.assertEqual(result["ok"], ms <= 100)
+                        self.assertEqual(bool(result["warnings"]), 40 < ms <= 100)
+                        if ms == 101:
+                            relaxed = media.render_check(source, cache, expect={"max_av_end_delta_seconds": 0.101})
+                            self.assertTrue(relaxed["ok"])
+                            self.assertEqual(relaxed["warnings"], [])
+
     def test_truncated_and_corrupt_renders_are_not_reported_clean(self):
         whole = self.make("source.mp4", "testsrc=s=160x90:r=30:d=6", "sine=d=6", extra=("-c:a", "aac", "-movflags", "+faststart"))
         data = whole.read_bytes()

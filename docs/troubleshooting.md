@@ -82,6 +82,12 @@ An archive on the same drive frees nothing. Archive to another drive, or delete
 the archive folder by hand when you no longer need it. The archive has one
 manifest per run, listing each source, its destination and its status.
 
+After an interrupted archive, run `python -m cutbridge --storage --folder
+"E:\old-cuts"` on the archive root. The `leftovers` list includes
+`*.cutbridge-partial` files and directories under each workspace's `reports`
+and `sketches`. They may contain recoverable data. Even `--clean` leaves
+these entries in place.
+
 `cutbridge_check_render` decodes the whole file and blocks the MCP session until
 FFmpeg returns, so a long render can pass a short tool timeout in your client.
 

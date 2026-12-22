@@ -362,10 +362,25 @@ namespace CutBridge.VegasConnector
             Assert(Plan(4 * S, 0, true, true, gapped, null, null, new List<long[]> { new long[] { 3 * S, 2 * S } }).Refusal.Contains("empty the region"), "a region that is the gap is refused");
             Assert(RipplePlanner.ShiftedEnd(5 * S, 5 * S, S) == 5 * S, "a region that ends where time is inserted keeps its length");
 
-            RippleTrack resting = new RippleTrack { Index = 2 }; resting.EnvelopePoints.Add(0); resting.MotionKeys.Add(0);
+            RippleTrack resting = new RippleTrack { Index = 2 }; resting.MotionKeys.Add(0);
+            var levels = new Dictionary<long, Tuple<double, int>> { { 0, Tuple.Create(1.0, 0) } };
+            resting.Envelopes.Add(levels);
             Assert(Plan(0, S, false, true, new List<RippleEvent> { Ev(1, 0, 0, S) }, new List<RippleTrack> { resting }).Refusal == null
                 && Plan(S, 0, true, true, new List<RippleEvent> { Ev(1, 0, 2 * S, 3 * S) }, new List<RippleTrack> { resting }).Refusal == null,
                 "the points every track has at 0 s never block a ripple at the start");
+            var scope = new List<RippleTrack> { resting };
+            levels[3 * S] = Tuple.Create(1.0, 0);
+            levels[5 * S] = Tuple.Create(0.5, 0);
+            Assert(Plan(4 * S, 0, true, true, gapped, scope).Refusal.Contains("incompatible"), "closing a gap cannot overwrite a level");
+            levels[5 * S] = Tuple.Create(1.0, 1);
+            Assert(Plan(5 * S, -2 * S, false, true, gapped, scope).Refusal.Contains("incompatible"), "negative delta cannot overwrite a curve");
+            levels[5 * S] = Tuple.Create(1.0, 0);
+            Assert(Plan(4 * S, 0, true, true, gapped, scope).Refusal == null, "identical edge points may coalesce");
+            levels.Remove(5 * S);
+            resting.Envelopes.Add(new Dictionary<long, Tuple<double, int>> { { 5 * S, Tuple.Create(0.5, 1) } });
+            Assert(Plan(4 * S, 0, true, true, gapped, scope).Refusal == null, "separate envelopes cannot collide");
+            levels[4 * S] = Tuple.Create(1.0, 0);
+            Assert(Plan(4 * S, 0, true, true, gapped, scope).Refusal.Contains("inside"), "an interior point still blocks closure");
             RippleTrack motion = new RippleTrack { Index = 3 }; motion.MotionKeys.Add(15 * S);
             Assert(Plan(10 * S, S, false, true, new List<RippleEvent>(), new List<RippleTrack> { motion }).Refusal.Contains("track motion"), "track motion after the point is refused");
 
@@ -378,6 +393,19 @@ namespace CutBridge.VegasConnector
             List<double[]> trimmed = OutputRules.TrimEnvelope(new List<double[]> { new double[] { 0, 0 }, new double[] { 9, -12 }, new double[] { 11, 0 } }, 10);
             Assert(trimmed.Count == 3 && trimmed[2][0] == 10 && trimmed[2][1] == -6, "an envelope is cut at the project end at the level it has there");
             Assert(OutputRules.TrimEnvelope(new List<double[]> { new double[] { 0, 0 }, new double[] { 10, -3 } }, 10).Count == 2, "an envelope inside the project is unchanged");
+            int applied;
+            var duck = new List<double[]> { new double[] { 0, 0 }, new double[] { 9.85, 0 }, new double[] { 10, -12 }, new double[] { 11, -12 }, new double[] { 12, 0 } };
+            foreach (double length in new double[] { 5, 10 })
+            {
+                try { OutputRules.TrimDuck(duck, length, out applied); Assert(false, "future speech must be refused"); }
+                catch (ArgumentException error) { Assert(error.Message.Contains("No speech"), "speech at or after the project end"); }
+            }
+            duck.InsertRange(0, new double[][] { new double[] { 0, -12 }, new double[] { 1, -12 }, new double[] { 2, 0 } });
+            duck.RemoveAt(3);
+            trimmed = OutputRules.TrimDuck(duck, 9.95, out applied);
+            Assert(applied == 1 && trimmed.Last()[1] == 0, "a future attack is omitted and the passage at zero counts");
+            trimmed = OutputRules.TrimDuck(duck, 11.5, out applied);
+            Assert(applied == 2 && trimmed.Last()[1] == -6, "a partial release is retained");
 
             // Batch references: "$step.n" names event n of an earlier step's events, in reply order.
             List<List<long>> made = new List<List<long>> { new List<long> { 11, 12 }, new List<long> { 21 } };

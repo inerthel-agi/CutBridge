@@ -1,5 +1,49 @@
 # Verification record
 
+## 1.3.1, 2026-12-22 (VEGAS Pro 23 build 302)
+
+Live connector SHA-256 `e90c5672bd950df44678f35dea12a6b0dbb5b15be52b6dc74c993a91162aee1b`.
+The tests used the local Python 1.3.1 bridge, a disposable project and generated
+1080p30 media. VEGAS returned to its original empty timeline before closing.
+
+- Closing a gap from 3 to 5 s with -3 and -12 dB at its edges failed without a
+  revision change. Matching -3 dB points merged. Picture and audio moved together
+  to 3 s. Different curves at equal levels were tested in the offline planner.
+- Speech starting at the project end failed without replacing the existing
+  envelope. A batch that changed gain before a future-only duck failed and the
+  next inspection confirmed the original revision. A valid batch counted one
+  passage and omitted the attack of a future one. A single call counted two of
+  three passages, keeping the last in-project passage at -12 dB through 6 s.
+- The approved AVC NVENC export used 29.97 fps on the 30 fps project, as warned
+  in the receipt. Video ended at 6.006 s and audio at 5.930667 s. Both inline
+  and background render checks reported the 75.333 ms shortfall and failed the
+  40 ms limit. No black intervals or decode errors. This detects a short stream
+  without identifying its cause or repairing the export.
+- That default was then made a warning. Stream times of 20 earlier VEGAS exports
+  showed the sound ending 65 to 85 ms early in every one, so the check would have
+  failed each. The final default warns above 40 ms and fails above 100 ms.
+- Rechecked on a second disposable project with the source, project and AVC
+  NVENC template all at 30000/1001 fps. The approved 180-frame export had
+  no black intervals or decode errors. Its audio ended 75.333 ms early. The
+  default check warned, an explicit 40 ms limit failed and an explicit 100 ms
+  limit passed without warning. A fresh MCP 1.3.1 process returned the same
+  results. Background checks on FFmpeg copies retaining that video passed with
+  aligned audio and failed with audio shortened by 200 ms. The two copies were
+  test fixtures, not additional VEGAS exports.
+- A CLI archive between two Windows volumes preserved nested content, an empty
+  directory, the newest report and a previous partial copy. The automated tests
+  simulated a transient directory read failure and a file added during copying.
+- Interrupted a cross-volume copy after its first file in a temporary project.
+  The CLI audit from the archive root listed the partial report, an older
+  partial directory and a staged sketch file. All three survived `--clean`.
+  The audit skipped junctions at the workspace and report folder levels.
+- After closing VEGAS, `python -m unittest discover -s tests -v` passed all
+  636 tests, including both directions at 40, 41, 100 and 101 ms. The build passed, as did
+  132 protocol, 44 session, 492 rule and 129 simulated mailbox checks.
+- On 2026-12-23 the audit was limited to 16-digit hex workspace names. Any
+  lowercase project folder had counted as an archive, so `--clean` no longer
+  removed an old interrupted download from its `sketches`. All 637 tests passed.
+
 ## Connector 1.3.0, live check 2026-12-22 (VEGAS Pro 23 build 302)
 
 Installed with VEGAS closed, on disposable projects with generated media. First

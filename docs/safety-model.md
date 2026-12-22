@@ -35,7 +35,9 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   days (default 30). Without `--apply` it prints the plan and changes nothing.
   With `--apply` it moves each item to `<DIR>\<workspace id>\reports` or
   `sketches`, after a copy and a byte comparison when DIR is on another drive,
-  and writes a manifest in DIR. The newest report of a workspace is always kept.
+  and writes a manifest in DIR. On another drive each copy uses a unique
+  temporary name. An unreadable or changed report tree aborts the move before
+  source removal. The newest report of a workspace is always kept.
   A sketch is moved only when its workspace verifies, its file still matches its
   record, no other document names it and VEGAS is proven closed: no connector holds
   the mailbox, whatever its last sign of life, and no VEGAS process runs. The other

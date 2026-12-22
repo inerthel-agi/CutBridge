@@ -67,7 +67,7 @@ when unknown. Never guess a model from an application name or subscription.
    is the reply's `expected_revision`, then decide; never resend it unread.
    `vegas_ripple` moves everything after a point by `delta` seconds or closes
    an empty gap (`close_gap: true`), on all tracks with their markers or only
-   on `track_indices`. It refuses to part grouped picture and sound.
+   on `track_indices`. It refuses to part grouped picture and sound or merge incompatible envelope points.
 7. Save to a new absolute `.veg` path with `vegas_save_project`. Set `overwrite`
    only when the user requested replacement. Keep original media files.
 8. Call `vegas_list_renderers` and use its exact renderer and template strings
@@ -157,8 +157,14 @@ when unknown. Never guess a model from an application name or subscription.
    short render before changing settings. Never disable resampling solely
    because preflight flagged an event.
 9. Run `cutbridge_check_render` on the output: black intervals, loudness and
-   true peak, decoded duration, decode errors, size and frame rate. Pass `expect`
-   with the plan's values: `lufs_min`/`lufs_max` around the target, `true_peak_max`,
+   true peak, decoded duration, decode errors, size and frame rate. Compare
+   the ends of the first audio and video streams. Up to 40 ms apart passes,
+   over 40 through 100 ms warns, and over 100 ms fails. Review the ending
+   on a warning, especially when sound should reach the final frame.
+   `av_end_delta_seconds` is audio end minus video end, including stream starts.
+   Set `expect.max_av_end_delta_seconds` to replace both thresholds with one
+   limit. Exceeding it or missing either endpoint fails the check.
+   Pass `expect` with the plan's values: `lufs_min`/`lufs_max` around the target, `true_peak_max`,
    the planned hard `cuts`, and `frames` checks at key moments (`min_luma` where
    a frame must not be dark), and `allowed_black` with the planned black spans
    (a fade to black, a black card): black inside them is kept in the measurements
@@ -242,7 +248,8 @@ taste is the user's: ask before planning, unless the brief already says it.
    `vegas_set_audio` `duck: {speech: <transcribe cues>, shift, within}`:
    `shift` and `within` mean the same as for the subtitles below. Defaults:
    -12 dB, 0.15 s attack, 0.2 s hold, 0.8 s release. It writes the volume
-   envelope, so listen to the result. Master the render with
+   envelope. Check `duck_intervals_applied` for the merged passages that fit
+   the project and listen to the result. Master the render with
    `cutbridge_master_audio` (default -14 LUFS).
 6. **Subtitles**: `vegas_add_subtitles` with the transcript cues. For each kept
    clip, `shift` = event start - event source offset and `within` = the event's

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.3.1 (2026-12-23)
+
+Close VEGAS, run `scripts/Install-Vegas.ps1` and restart the CutBridge MCP
+connection to use the updated connector and render checks.
+
+- Cross-drive archiving uses unique staging names and checks the entire
+  report tree before removing the source. Unreadable subfolders abort the move.
+  Running `--storage --folder` on the archive root lists partial reports and
+  sketches under each workspace. They stay on disk even with `--clean`.
+- Ripple refuses to merge points with different levels or curves in one envelope.
+- Render checks warn when audio and video end more than 40 ms apart and
+  fail above 100 ms. Set `expect.max_av_end_delta_seconds` to replace both
+  defaults with one limit and require both endpoints.
+- Ducking refuses speech entirely outside the project. The result reports
+  `duck_intervals_applied` after trimming, including in batch steps.
+
 ## 1.3.0 (2026-12-22)
 
 To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`

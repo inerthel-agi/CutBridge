@@ -27,6 +27,7 @@ LEFTOVER = re.compile(r"\.(?:.+\.)?[0-9a-f]{32}\.cutbridge-(?:master|sheet|fx|in
 KEPT_RENDER = re.compile(r".+\.cutbridge-[0-9a-f]{32}\.partial(?:\.[^.]+)?")
 INTERPOLATION_ENTRY = re.compile(r"b\d{3,}|chunk\d{3,}\.mp4|list\.txt|video\.mp4")
 REPORT_NAME = re.compile(r"\d{4,6}")
+WORKSPACE_ID = re.compile(r"[0-9a-f]{16}")   # direction.new_id: an archive's folders; an ordinary project folder has another name
 BAKE_RECEIPT = re.compile(r".+\.fx-[0-9a-f]{12}\.json")
 SIDE_FILES = (".sfk", ".sfap0", ".sfvp0", ".veg.bak")   # VEGAS side files: listed by name only, never opened or removed
 NOT_READ = ("*.veg projects are not read (binary format, no offline reader). The side files above are matched by name only.")
@@ -302,16 +303,25 @@ def _age_days(last, now):
     return round((now - last) / 86400, 1) if last else None
 
 
-def _leftovers(folder, unreadable):
-    """Staging files and folders CutBridge left directly in `folder`, each with whether a cleanup may delete it."""
+def _leftovers(folder, unreadable, *, archive_only=False):
+    """Inspect direct leftovers and the two staging locations under each archived workspace."""
     if media.is_link(os.lstat(folder)):
         raise ToolError(f"--folder cannot be a symbolic link or junction: {folder}")
+    archive_leaf = folder.name in ("reports", "sketches") and WORKSPACE_ID.fullmatch(folder.parent.name)
     found = []
     try:
         with os.scandir(folder) as entries:
             for entry in entries:
+                if not archive_only and WORKSPACE_ID.fullmatch(entry.name) and _is_plain_dir(entry.path):
+                    for kind in ("reports", "sketches"):
+                        child = Path(entry.path) / kind
+                        if _is_plain_dir(child):
+                            found.extend(_leftovers(child, unreadable, archive_only=True))
+                archive_partial = archive_leaf and entry.name.endswith(".cutbridge-partial")
+                if archive_only and not archive_partial:
+                    continue
                 kept = KEPT_RENDER.fullmatch(entry.name)
-                if not kept and not LEFTOVER.fullmatch(entry.name):
+                if not archive_partial and not kept and not LEFTOVER.fullmatch(entry.name):
                     continue
                 try:
                     metadata = entry.stat(follow_symlinks=False)
@@ -327,7 +337,7 @@ def _leftovers(folder, unreadable):
                         except OSError:
                             expected = False
                     found.append({"path": entry.path, "bytes": size, "age_hours": round((time.time() - last) / 3600, 1),
-                                  "removable": not kept and expected and time.time() - last > LEFTOVER_AGE})
+                                  "removable": not archive_partial and not kept and expected and time.time() - last > LEFTOVER_AGE})
                 except FileNotFoundError:
                     continue
                 except OSError as error:
@@ -465,18 +475,22 @@ def _copy_file(source, target):
         raise ValueError("the copy differs from its source")
 
 
-def _copy(source, target, is_dir):
-    """Copy a file, or a folder with its subfolders, to a new name; every byte is compared before the copy counts."""
-    if not is_dir:
-        _copy_file(source, target)
-        return
-    target.mkdir(parents=True)
-    for root, folders, files in os.walk(source):
-        relative = Path(root).relative_to(source)
-        for name in folders:
-            (target / relative / name).mkdir(parents=True, exist_ok=True)
-        for name in files:
-            _copy_file(Path(root) / name, target / relative / name)
+def _archive_tree(root):
+    """Include empty directories. Unlike the audit, any unreadable entry must abort an archive."""
+    entries = {}
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as children:
+            for child in children:
+                path = Path(child.path)
+                metadata = os.lstat(path)
+                if media.is_link(metadata) or not (stat.S_ISDIR(metadata.st_mode) or stat.S_ISREG(metadata.st_mode)):
+                    raise ValueError(f"cannot archive a link or special file: {path}")
+                directory = stat.S_ISDIR(metadata.st_mode)
+                entries[path.relative_to(root)] = None if directory else (metadata.st_size, metadata.st_mtime_ns)
+                if directory:
+                    pending.append(path)
+    return entries
 
 
 def _execute(item, units, same):
@@ -499,15 +513,36 @@ def _execute(item, units, same):
             return
         item.update(status="archived", copy_bytes=0, freed_bytes=0)
         return
-    finals, partials = [], []
+    finals, partials, trees = [], [], []
     try:
         for source, target, is_dir in units:
-            partial = target.with_name(target.name + ".cutbridge-partial")
-            partials.append((partial, is_dir))
+            partial = target.with_name(f".{uuid.uuid4().hex}.cutbridge-partial")   # the name LEFTOVER lists after a crash
             target.parent.mkdir(parents=True, exist_ok=True)
-            _copy(source, partial, is_dir)
-            os.replace(partial, target)
+            if is_dir:
+                partial.mkdir()
+            else:
+                partial.touch(exist_ok=False)
+            partials.append((partial, is_dir))
+            if is_dir:
+                tree = _archive_tree(source)
+                trees.append((source, target, tree))
+                for relative, metadata in tree.items():
+                    if metadata is None:
+                        (partial / relative).mkdir()
+                    else:
+                        _copy_file(source / relative, partial / relative)
+            else:
+                _copy_file(source, partial)
+            if os.path.lexists(target):
+                raise FileExistsError(str(target))
+            os.rename(partial, target)
+            partials.pop()
             finals.append((target, is_dir))
+        for source, target, tree in trees:
+            copied = _archive_tree(target)
+            if tree != _archive_tree(source) or tree.keys() != copied.keys() or any(
+                    (entry is None) != (copied[path] is None) for path, entry in tree.items()):
+                raise ValueError("the report changed or its copy is incomplete")
     except (OSError, ValueError) as error:
         for path, is_dir in [*finals, *partials]:
             if os.path.lexists(path):
@@ -707,7 +742,7 @@ def storage(bridge, folders=(), clean=False, archive=None, older_than=30, sketch
     cache = bridge.media_cache()
     before = _usage(cache)
     unreadable = []
-    leftovers = [item for folder in folders for item in _leftovers(folder, unreadable)]
+    leftovers = list({_name(item["path"]): item for folder in folders for item in _leftovers(folder, unreadable)}.values())
     removed = []
     if clean:
         media._prune(cache)

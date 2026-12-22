@@ -182,6 +182,25 @@ namespace CutBridge.VegasConnector
             return null;
         }
 
+        // ducking.py reaches depth at the start of each merged passage, after a neutral attack point (except at zero).
+        internal static List<double[]> TrimDuck(List<double[]> points, double projectLength, out int intervals)
+        {
+            intervals = 0;
+            for (int i = 0; i < points.Count; i++)
+            {
+                if (points[i][1] >= 0 || (i > 0 && points[i - 1][1] < 0)) continue;
+                if (points[i][0] >= projectLength)
+                {
+                    // Even the attack of a future passage must not lower the music before the last frame.
+                    if (intervals > 0) points = points.GetRange(0, i);
+                    break;
+                }
+                intervals++;
+            }
+            if (intervals == 0) throw new ArgumentException("No speech falls inside the project. Check shift and within. Nothing was written.");
+            return TrimEnvelope(points, projectLength);
+        }
+
         // Points {seconds, dB} up to the end of the project: those after it are dropped and the level reached there is kept.
         internal static List<double[]> TrimEnvelope(List<double[]> points, double projectLength)
         {
@@ -1355,7 +1374,7 @@ namespace CutBridge.VegasConnector
     internal sealed class RippleTrack
     {
         internal int Index;
-        internal List<long> EnvelopePoints = new List<long>();
+        internal List<Dictionary<long, Tuple<double, int>>> Envelopes = new List<Dictionary<long, Tuple<double, int>>>();
         internal List<long> MotionKeys = new List<long>();
     }
 
@@ -1461,9 +1480,18 @@ namespace CutBridge.VegasConnector
             }
             foreach (RippleTrack track in tracks)
             {
-                foreach (long time in track.EnvelopePoints)
-                    if (time > holeStart && time < point)
-                    { plan.Refusal = "Track " + track.Index + " has an envelope point at " + S(time) + " inside the span to close."; return plan; }
+                foreach (var envelope in track.Envelopes)
+                {
+                    foreach (long time in envelope.Keys)
+                        if (time > holeStart && time < point)
+                        { plan.Refusal = "Track " + track.Index + " has an envelope point at " + S(time) + " inside the span to close."; return plan; }
+                    // Only the two edges can coincide once the open interval is empty.
+                    if (shift < 0 && envelope.ContainsKey(holeStart) && envelope.ContainsKey(point) && !envelope[holeStart].Equals(envelope[point]))
+                    {
+                        plan.Refusal = "Track " + track.Index + " has incompatible envelope points at " + S(holeStart) + " and " + S(point) + " (different values or curves).";
+                        return plan;
+                    }
+                }
                 // The keyframe at 0 s is the track's resting place.
                 foreach (long time in track.MotionKeys)
                     if (time > 0 && time >= holeStart) { plan.Refusal = "Track " + track.Index + " has track motion keyframes at or after the point: move them with vegas_set_track_motion first."; return plan; }

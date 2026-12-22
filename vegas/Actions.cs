@@ -459,6 +459,7 @@ namespace CutBridge.VegasConnector
             }
             if (!p.ContainsKey("volume_db") && !p.ContainsKey("envelope")) throw new ArgumentException("Supply volume_db and/or envelope.");
             double gainDb = p.ContainsKey("volume_db") ? Protocol.Number(p, "volume_db", -60, 12) : 0;
+            int duckIntervals = 0;
             List<double[]> points = null;
             if (p.ContainsKey("envelope"))
             {
@@ -473,7 +474,7 @@ namespace CutBridge.VegasConnector
                     if (timeProblem != null) throw new ArgumentException(timeProblem);
                     points.Add(new double[] { time, Protocol.Number(point, "volume_db", -60, 12) }); previous = time;
                 }
-                if (trim) points = OutputRules.TrimEnvelope(points, length);
+                if (trim) points = OutputRules.TrimDuck(points, length, out duckIntervals);
             }
             Envelope existing = track.Envelopes.FindByType(EnvelopeType.Volume);
             if (points != null && existing != null && existing.Points.Count > 0 && !Protocol.Boolean(p, "replace_envelope", false))
@@ -562,10 +563,12 @@ namespace CutBridge.VegasConnector
                 throw;
             }
             vegas.UpdateUI();
-            return new Dictionary<string, object>
+            var receipt = new Dictionary<string, object>
             {
                 { "track_index", index }, { "volume", track.Volume }, { "volume_db", Db(track.Volume) }, { "volume_envelope", EnvelopeInfo(track) }
             };
+            if (duckIntervals > 0) receipt["duck_intervals_applied"] = duckIntervals;
+            return receipt;
         }
 
         private static readonly Dictionary<string, VideoKeyframeType> Interpolations = new Dictionary<string, VideoKeyframeType>
@@ -1782,7 +1785,11 @@ namespace CutBridge.VegasConnector
         {
             RippleTrack item = new RippleTrack { Index = track.Index };
             foreach (Envelope envelope in track.Envelopes)
-                foreach (EnvelopePoint point in envelope.Points) item.EnvelopePoints.Add(point.X.Nanos);
+            {
+                var points = new Dictionary<long, Tuple<double, int>>();
+                foreach (EnvelopePoint point in envelope.Points) points.Add(point.X.Nanos, Tuple.Create(point.Y, (int)point.Curve));
+                item.Envelopes.Add(points);
+            }
             VideoTrack video = track as VideoTrack;
             if (video != null)
                 InUndoBlock(delegate

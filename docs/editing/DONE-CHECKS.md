@@ -33,9 +33,10 @@ Record failures as `evaluation` findings with `register: "technical"`.
   - `cutbridge_evidence` (`kind: "scopes"`): for shots meant to match, compare
     the frames on each side of the cut.
   - `cutbridge_detect` (`kind: "silence"`): zero unplanned audio holes.
-  - If sound should reach the last frame, compare `start_time + duration`
-    for the first audio and video streams in `cutbridge_media_info`. Check
-    a known sync cue too. A short AAC stream can pass the render check.
+  - If sound should reach the last frame, pass `expect.max_av_end_delta_seconds`
+    with the allowed difference in seconds to require measurable endpoints.
+    A negative `av_end_delta_seconds` means audio ends early. Check a known
+    sync cue too, since matching endpoints alone cannot prove sync.
     See [audio endpoint recovery](AUDIO-AND-FX.md#audio-endpoint-recovery).
   - `cutbridge_compare`: verify key moments (first frame of major shots, kills,
     titles) match their planned source frame (`offset` within 1 frame, `weak`
