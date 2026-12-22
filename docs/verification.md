@@ -8,6 +8,11 @@ then `ed92221df16c...` with the group fix below, then
 `e8dc3bb0f7d44962fb15a23adcda933134a89c2f74113bb265e32f1d80698f3f` after a review
 of the pull request.
 
+The build installed from `main` for the release is
+`1354d732c04635d43257fc5c1c16965d3f3b4829c2ce6a123729761c6fc7e6ef`, from the same
+connector sources as the last one above. VEGAS loaded it (heartbeat 1.3.0, same
+SHA-256) and answered one `get_project`; the edits below were not repeated on it.
+
 - **Revision after the review.** It now covers keyframe interpolation and
   smoothness and every track envelope with its curves. Before, a failed batch
   whose only change was one of these was reported `not_needed` and stayed
@@ -56,7 +61,7 @@ of the pull request.
 Not verified: a LUT judged by the user; the looks judged inside VEGAS; ripple on
 a project with many tracks or nested groups.
 
-## Batch, ripple, looks, kits and audit, 2026-12-22 (CutBridge and connector 1.3.0, not released)
+## Batch, ripple, looks, kits and audit, 2026-12-22 (CutBridge and connector 1.3.0)
 
 Simulated and offline only; the live check of the same evening is above.
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 (unreleased)
+## 1.3.0 (2026-12-22)
 
 To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
 and restart the CutBridge MCP connection. The server expects connector 1.3.0.
@@ -14,6 +14,8 @@ An older connector keeps working for every existing tool; `vegas_batch` and
   markers, regions and track envelopes. It refuses to part grouped events.
 - `vegas_set_audio` accepts `duck`: speech cues become a volume envelope with
   attack, hold and release, cut at the end of the project.
+- The project `revision` now also changes with keyframe interpolation and
+  smoothness and with every track envelope.
 - Three built-in effects: `film_halation`, `film_grain` and `color_grade`, each
   with a level `0` that leaves the picture unchanged. `transform_blur` gains the
   levels `shake_light` and `shake_strong`.
@@ -35,10 +37,13 @@ An older connector keeps working for every existing tool; `vegas_batch` and
   `verify` lists the ones it does not name. `cutbridge_memory` `list` filters by
   `applies_to` and `keywords`.
 - The HTML report shows shots, loudness and motion on one time axis, compared
-  pairs side by side, and links each finding to its evidence.
+  pairs side by side, and links each finding to its evidence. Each profile names
+  the file it measured.
 - `python -m cutbridge --storage --folder` audits a project folder. `--archive`
   plans the move of old reports and discarded sketches; it moves them only with
   `--apply` and deletes nothing.
+- A refused call no longer leaves an empty project folder behind, and a cropped
+  difference map keeps its shape.
 
 ## 1.2.0 (2026-12-22)
 
