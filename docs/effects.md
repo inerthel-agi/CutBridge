@@ -9,7 +9,8 @@ Built so far: the effect format, `cutbridge_fx_preview`, which renders a strip o
 frames to look at, `cutbridge_fx_bake`, which writes a clip, nine effects (below)
 and the `lut` step, which applies a 3D LUT (`.cube`) at its place in the chain.
 Nothing here runs in VEGAS. Baked clips were placed in VEGAS on 2026-11-10
-(`docs/verification.md`); none with a LUT or one of the three newest looks yet.
+(`docs/verification.md`), and with a LUT, a grade and grain on 2026-12-22: VEGAS
+draws them as it draws their source.
 
 ## Built-in effects
 

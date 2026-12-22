@@ -75,14 +75,15 @@ exists but was not executed. Re-check after a VEGAS update.
   2560x1440 sources at 23.976, the frames of the previous batch and one Failed
   shot; the retry was right. Re-take a snapshot that does not match the plan.
 
-## Not verified
+## Undo and units, and what is not verified
 
 - Killing VEGAS mid-job: the recovery path is covered by the offline mailbox
   test only.
 - `Project.Undo()` after a successful job that is the last CutBridge mutation: measured and restored the exact revision for
   `edit_event`, `add_clips`, `add_effect`, `set_event_motion`, track motion and `merge_project` (one undo removed a whole merge):
-  `docs/verification.md` (records of 2026-10-17 to 2026-10-22). Not measured: a job that FAILED after changing the timeline and
-  then `Project.Undo()`; `vegas_batch` relies on it for its rollback (`docs/live-checks.md`, connector 1.3.0). Measured hazard:
+  `docs/verification.md` (records of 2026-10-17 to 2026-10-22). After a job that
+  FAILED with partial changes (`vegas_batch`, 19 kinds of edits; also with the Video FX window open) the undo of its closed block was as
+  exact (2026-12-22). A split keeps both halves of an event in one group, and setting `TrackEvent.Start` moves that event only. Measured hazard:
   a read, `WaitForIdle()` or a revision read after `Project.Undo()` in the same job hung VEGAS (2026-10-17, Video FX window open),
   so the connector reads nothing after it.
 - `Timecode.Nanos` counts hundred-nanosecond units despite its name (`ScriptPortal.Vegas.xml`, `FromNanos`; the IL of

@@ -1,10 +1,48 @@
 # Verification record
 
+## Connector 1.3.0, live check 2026-12-22 (VEGAS Pro 23 build 302)
+
+Installed with VEGAS closed, on disposable projects with generated media. First
+DLL SHA-256 `0334ecfa4a9af88a5bd05e4fcfe4a64b256065db2006b02e82ab567a3f5c05db`,
+then `ed92221df16c...` with the group fix below; the last commit only changes the
+text of a batch error after that build.
+
+- **Batch rollback.** A batch that failed at its fourth step, after a new track,
+  a clip, a transition and an effect: `rollback: requested`, and the next
+  `get_project` had the first revision, tracks and events. The same with 19
+  steps, one of each kind but `ripple` (which was undone in its own batch), then
+  with the Video FX window open: no freeze, revision exact each time.
+- **Batch undo.** The 19 steps then succeeded, and one `undo_last` restored the
+  first revision. 64 steps took 1.1 s (10.7 kB reply) and one undo; five single
+  edits took 1.8 s.
+- **After a failure.** With nothing changed (`not_needed`) the edit before the
+  batch was still undoable. After `requested` it was kept in the timeline and
+  its `undo_last` was refused.
+- **Ripple.** `delta: 1` moved events by 1.000 s. Gaps closed with no gap and no
+  overlap at 30 and 59.94 fps from times rounded to 3 decimals. Markers, a
+  caption and region edges moved as documented. A ducking envelope moved with
+  its track and kept its curves, at 4 s and at 0 s. Picture alone, and track
+  motion after the point, were refused.
+- **Failed, then fixed: ripple after a split.** VEGAS keeps both halves of a
+  split in one group, so inserting time after splitting a grouped clip was
+  refused. Partners that end before the point may now stay. Re-run: split,
+  insert 30 frames, close again, undo: picture and sound in step.
+- **Ducking.** From cues with a shift, up to the last frame of the project. The
+  render, approved by the user in the panel: -18.9 LUFS outside speech, -31.0
+  under it (12.1 LU for 12 dB), back to -18.9 between passages.
+- **Looks.** Bakes of `identity`, `color_grade`, a LUT, and a grade with grain
+  against VEGAS snapshots: the same frame, a mean shift of at most 1.0 level per
+  channel (0.6 for the source itself). Numbers only, not looked at.
+- **Older connector.** Connector 1.2.0 with this server: `batch` and `ripple`
+  refused with nothing queued; `duck` worked, and was refused past the end of
+  the project, as 1.2.0 does.
+
+Not verified: the looks judged by the user, in motion or on real footage; ripple
+on a project with many tracks or nested groups; a batch on a long project.
+
 ## Batch, ripple, looks, kits and audit, 2026-12-22 (CutBridge and connector 1.3.0, not released)
 
-Simulated and offline only: **nothing was run in VEGAS**. VEGAS was open with
-the user's own project and connector 1.2.0; the new connector was built, not
-installed. The checks to run live are in `docs/live-checks.md`, connector 1.3.0.
+Simulated and offline only; the live check of the same evening is above.
 
 - **Python tests.** 628 tests pass on Python 3.14 with FFmpeg 8.1 (none
   skipped), started in parallel processes by module; the set is the one `python
@@ -15,9 +53,6 @@ installed. The checks to run live are in `docs/live-checks.md`, connector 1.3.0.
   (`ScriptPortal.Vegas.xml`); the first ripple took them for nanoseconds and
   would have moved events 100 times too far, with every simulated check green.
   A simulated connector test proves the rule it was given, not the unit.
-- **Batch rollback** relies on `Project.Undo()` of the batch's own entry. Live
-  records show that undo exact after successful jobs; after a failed one it has
-  not been measured.
 - **One decoding pass for `picture: true`**, cold cache, three alternating runs
   on generated clips: 1080p60, 20 s: 2.7 to 2.8 s before, 1.6 to 1.7 s now;
   4K60, 15 s: 5.2 to 5.8 s before, 3.5 s now. Cuts, shots, motion and palette
@@ -39,7 +74,7 @@ installed. The checks to run live are in `docs/live-checks.md`, connector 1.3.0.
   them, and none has been seen in motion or on real footage.
 - Tool list: 64687 bytes of 64800.
 
-Not verified: everything in VEGAS; the archive on a real second drive (the copy
+Not verified: the archive on a real second drive (the copy
 path runs with the drive test replaced); Python 3.10 to 3.13.
 
 ## Storage and review tools, live check 2026-12-22 (CutBridge 1.2.0, VEGAS Pro 23 build 302)

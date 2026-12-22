@@ -143,29 +143,19 @@ MCP server.
 
 ## Checks for connector 1.3.0 (batch, ripple, ducking)
 
-Nothing below has run in VEGAS: the simulated tests cannot prove what
-`Project.Undo()` does after a failure, nor how VEGAS moves markers, regions and
-envelope points. Install the 1.3.0 connector with VEGAS closed, restart the MCP
-server, and use a disposable project saved to a new path. Read `get_project`
-before and after each row and compare `revision`.
+Run on 2026-12-22 (`docs/verification.md`): all passed, one after a fix. Run the
+first four again after a VEGAS update: `vegas_batch` relies on what
+`Project.Undo()` does, which no simulated test can prove. Use a disposable
+project and compare `revision` before and after.
 
-Run the first row before any real use of `vegas_batch`.
-
-| Check | How | Expected / record |
+| Check | How | Expected |
 |---|---|---|
-| Batch rollback | On a project with two clips: `vegas_batch` with `add_clips` on a new `video_track` (creates the track), `set_transition` on `"$0.0"`, `add_effect` on `"$0.0"`, then a step VEGAS refuses, such as `add_effect` with an unknown parameter. | Failed reply with `failed_step: 3`, `rollback: requested`, no `revision_after`; VEGAS answers. The next `get_project` has `revision` = `expected_revision`: no new track, transition or effect. Record the number of entries left in Edit > Undo. |
-| Rollback with Video FX open | Repeat with the Video FX window of a clip open. | Same result, no freeze. |
-| Batch success and undo | `vegas_batch`: add two clips, split `"$0.0"`, fade `"$1.0"`, two markers; then one `vegas_undo_last`. | One undo entry; the revision returns to the first one. |
-| Batch that fails first | A batch whose first step is refused (unknown `event_id`), right after a successful `edit_event`; then `vegas_undo_last` of that edit. | `rollback: not_needed`, revision unchanged, and the edit is still undoable. |
-| Large batch | 64 steps with clips. | Done within the job's time; the reply is under 1 MiB. Record the duration against single calls. |
-| Ripple distance | `vegas_ripple` `delta: 1` on a clip that starts at 10 s. | It starts at 11.000 s. (`Timecode.Nanos` counts 100 ns units: a factor of 100 would show here.) |
-| Close a gap, grouped | Two grouped picture and sound pairs 2 s apart on two tracks: `close_gap` with both tracks, then (after undo) with the picture track only. | Closed to the frame, picture and sound still in sync; then refused, naming the partner's track. |
-| Close a gap at 59.94 | The same in a 60000/1001 project, gap edges read from `get_project` and rounded to 3 decimals. | No gap and no overlap between the events (`vegas_preflight`: no black gap). |
-| Markers, regions, captions | All tracks: insert 3 s inside a region, before a marker and a caption marker; then close it. | The region grows by 3 s then shrinks back; marker and caption move and return. Record any change of order in the lists. |
-| Envelopes and track motion | Ripple a music track with a ducking envelope, at 0 s and later; a video track with track motion keyframes. | Points move with the track and keep their curves; the point at 0 s stays; track motion after the point is refused. |
-| Ducking | `vegas_set_audio` with `duck` from transcribe cues, including a sentence that ends with the project; render and measure with `cutbridge_loudness` in and out of speech. | About 12 LU lower under speech, back to the level after it; accepted at the project's end. |
-| Older connector | Before installing: the 1.2.0 connector with this server. | Single tools work, `duck` included; `vegas_batch` and `vegas_ripple` are refused with nothing queued. |
-| Looks in VEGAS | Import a bake with `color_grade`, one with a LUT and one with `film_grain`; compare snapshots with the bake's own frames (`cutbridge_evidence kind=diff`). | The same colours as the file. The user judges the looks in motion on their own footage. |
+| Batch rollback | `vegas_batch`: `add_clips` on a new `video_track`, `set_transition` and `add_effect` on `"$0.0"`, then `add_effect` with an unknown parameter. Repeat with the Video FX window of a clip open. | `failed_step: 3`, `rollback: requested`, no `revision_after`; the next `get_project` has `expected_revision`, no new track. No freeze. |
+| Batch undo | The same without the last step, then one `vegas_undo_last`. | One undo entry; the first revision returns. |
+| Ripple distance | `vegas_ripple` `delta: 1` on a clip at 4 s. | It starts at 5.000 s (`Timecode.Nanos` counts 100 ns units). |
+| Ripple after a split | Split a grouped picture and sound at one time, insert 1 s there, close it with `close_gap`. | The left halves stay, the right halves move; in step after both. |
+| Looks | The user watches bakes of `film_halation`, `film_grain`, `color_grade` and a LUT in motion, on their own footage. **Open.** | The user's verdict, recorded in `docs/effects.md`. |
+| Large timelines | A batch and a ripple on a project of 1000 or more events. **Open.** | Done within the job's time; record the duration. |
 
 ## Checks for connector 1.0.0 (tally panel)
 
