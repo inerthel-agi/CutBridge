@@ -413,8 +413,8 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   `duration`, `source.start` and `cache_hit`; it usually arrives in the call,
   otherwise poll `cutbridge_job_status`. The same request reuses its clip. A
   failure keeps the clips already written (`result.bakes`) and is not retried.
-  Use a folder next to the montage for `output_dir`, never the media cache or a
-  folder inside it. The source is never written. Place a baked clip (checked in
+  Use a folder next to the montage for `output_dir` (its `fx` folder is created
+  when missing), never the media cache, the CutBridge folder or a folder inside them. The source is never written. Place a baked clip (checked in
   VEGAS 2026-11-10) with
   `vegas_add_clips` on the video track above the source
   event (or use `insert_video_track` with `expected_revision` to insert a dedicated

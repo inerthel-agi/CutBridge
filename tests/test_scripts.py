@@ -620,8 +620,9 @@ class LiveScriptApprovalTests(unittest.TestCase):
     def test_smoke_vegas_save_announces_and_waits_for_render_approval(self):
         mod = _load_script("smoke-vegas.py")
         tag = "testl1" + "0" * 26
-        scratch = ROOT / "work" / f"smoke-{tag}"
-        self.addCleanup(shutil.rmtree, scratch, True)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        scratch = Path(folder.name) / "checks" / f"smoke-{tag}"
         now = [0.0]
 
         class SmokeBridge:
@@ -685,7 +686,7 @@ class LiveScriptApprovalTests(unittest.TestCase):
 
         fake_uuid = mock.Mock(hex=tag)
         out = io.StringIO()
-        with mock.patch.object(mod, "Bridge", SmokeBridge), \
+        with mock.patch.object(mod, "Bridge", SmokeBridge), mock.patch.object(mod, "user_folder", return_value=Path(folder.name)), \
              mock.patch.object(mod.uuid, "uuid4", return_value=fake_uuid), \
              mock.patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
              mock.patch.object(mod.time, "sleep", side_effect=advance), \
@@ -696,6 +697,13 @@ class LiveScriptApprovalTests(unittest.TestCase):
         self.assertIn("approval", text.lower())
         self.assertIn("render.wav", text)
         self.assertIn("Export", text)
+        self.assertTrue((scratch / "smoke.veg").is_file())
+
+    def test_live_scripts_never_write_in_the_cutbridge_folder(self):
+        # Their saves and renders go through the bridge, which refuses that folder.
+        for name in ("smoke-vegas.py", "verify-render.py", "verify-targets.py", "verify-creative.py", "make-live-fixtures.py"):
+            with self.subTest(script=name):
+                self.assertNotRegex((ROOT / "scripts" / name).read_text("utf-8"), r"""["']work["']""")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 Requires an empty, unsaved VEGAS project with the CutBridge extension open and
 FFmpeg on PATH (it generates the video for the long render; a missing FFmpeg is a
 failed check unless --skip-long-render says so).
-Generated media and the saved test project go to work/verify-<id>/.
+Generated media and the saved test project go to CutBridge/checks/verify-<id>/ in your profile.
 Run with --stale-token TOKEN after opening another project to check invalidation.
 """
 
@@ -21,7 +21,7 @@ import uuid
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from cutbridge.bridge import Bridge
+from cutbridge.bridge import Bridge, user_folder
 from cutbridge.schemas import ToolError
 
 bridge = Bridge()
@@ -123,7 +123,7 @@ def main():
     if project["event_count"] or project["path"]:
         raise ToolError("Open an empty, unsaved project first. Existing work was not changed.")
     token = project["project_token"]
-    scratch = Path(__file__).resolve().parent.parent / "work" / ("verify-" + uuid.uuid4().hex[:8])
+    scratch = user_folder() / "checks" / ("verify-" + uuid.uuid4().hex[:8])
     scratch.mkdir(parents=True)
     audio = scratch / "tone.wav"
     tone(audio, 10)

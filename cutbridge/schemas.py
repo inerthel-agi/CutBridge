@@ -527,12 +527,46 @@ def within_output_root(path):
     return target.startswith(root_real.rstrip("\\/") + os.sep)
 
 
+def refuse_server_root(path, label):
+    """No output in the CutBridge folder: it holds code, the mailbox and tools, and a clone or an update must not carry videos.
+    A CUTBRIDGE_OUTPUT_ROOT set to a folder below it is the user's explicit exception, for that folder only."""
+    if not inside_dir(path, SERVER_ROOT):
+        return
+    root = os.environ.get("CUTBRIDGE_OUTPUT_ROOT")
+    if root and inside_dir(root, SERVER_ROOT) and not inside_dir(SERVER_ROOT, root) and inside_dir(path, root):
+        return
+    raise ToolError(f"{label}: output cannot be inside the CutBridge folder ({SERVER_ROOT}). Write next to the edited project, "
+                    "for example in its exports folder. Nothing was written.")
+
+
+# Folders of a montage the server creates when the montage's own folder exists; a direction workspace has its own init.
+PROJECT_FOLDERS = frozenset(("sources", "fx", "sketches", "exports"))
+# Where each tool names what it writes: a file, or for a bake the folder of its clips.
+OUTPUT_FIELDS = {"vegas_save_project": "path", "vegas_render": "path", "cutbridge_download_asset": "destination", "cutbridge_interpolate": "output",
+                 "cutbridge_master_audio": "output", "cutbridge_contact_sheet": "output", "cutbridge_frame_sheet": "output",
+                 "cutbridge_fx_bake": "output_dir"}
+
+
+def usable_folder(folder):
+    """True for an existing folder, or a project folder that create_project_folder can add to an existing one."""
+    return folder.is_dir() or (folder.name.lower() in PROJECT_FOLDERS and folder.parent.is_dir())
+
+
+def create_project_folder(name, arguments):
+    """Create the project folder a validated call writes into. Validation itself never writes."""
+    field = OUTPUT_FIELDS.get(name)
+    if field in arguments:
+        target = Path(arguments[field])
+        (target if name == "cutbridge_fx_bake" else target.parent).mkdir(exist_ok=True)
+
+
 def output_path(value, overwrite=False, *, veg=False, label="path"):
     path = absolute_path(value, label=label)
     if veg and path.suffix.lower() != ".veg":
         raise ToolError(f"{label}: project path must have the .veg extension")
-    if not path.parent.is_dir():
+    if not usable_folder(path.parent):
         raise ToolError(f"{label}: output parent does not exist: {path.parent}")
+    refuse_server_root(path, label)
     if not within_output_root(path):
         raise ToolError(f"{label}: output must be inside CUTBRIDGE_OUTPUT_ROOT ({os.environ.get('CUTBRIDGE_OUTPUT_ROOT')}).")
     if path.is_dir():
@@ -597,6 +631,9 @@ def validate_tool(name, arguments):
     elif name == "vegas_probe_media":
         for index, path in enumerate(arguments["paths"]):
             absolute_path(path, file=True, label=f"arguments.paths[{index}]")
+    elif name == "vegas_generate_proxies":
+        for index, path in enumerate(arguments["paths"]):
+            refuse_server_root(absolute_path(path, label=f"arguments.paths[{index}]"), f"arguments.paths[{index}] (VEGAS writes the proxy next to the file)")
     elif name == "vegas_replace_media":
         for index, item in enumerate(arguments["items"]):
             absolute_path(item["path"], file=True, label=f"arguments.items[{index}].path")
@@ -634,7 +671,10 @@ def validate_tool(name, arguments):
             elif arguments.get("audio"):
                 raise ToolError("arguments.audio needs output clip: a strip has no sound")
     elif name == "cutbridge_fx_bake":
-        target = absolute_path(arguments["output_dir"], directory=True, label="arguments.output_dir")
+        target = absolute_path(arguments["output_dir"], label="arguments.output_dir")
+        if not usable_folder(target):
+            raise ToolError(f"arguments.output_dir: directory does not exist: {target}")
+        refuse_server_root(target, "arguments.output_dir")
         if not within_output_root(target / "clip.mp4"):
             raise ToolError(f"arguments.output_dir must be inside CUTBRIDGE_OUTPUT_ROOT ({os.environ.get('CUTBRIDGE_OUTPUT_ROOT')}).")
         for index, item in enumerate(arguments["bakes"]):

@@ -7,7 +7,7 @@ FFmpeg on PATH. The landscape and vertical sections need the rush, passed with
 source needs new thresholds measured in VEGAS. A requested section that cannot
 run is a failed check, never a silent skip. Rendered frames are compared with
 references that FFmpeg computes from the same source, using SSIM.
-Everything is written to work/verify-creative-<id>/.
+Everything is written to CutBridge/checks/verify-creative-<id>/ in your profile.
 """
 
 import json
@@ -24,7 +24,7 @@ import uuid
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from cutbridge.bridge import Bridge
+from cutbridge.bridge import Bridge, user_folder
 from cutbridge.schemas import ToolError
 
 RUSH = None  # set from --rush / CUTBRIDGE_RUSH in main()
@@ -305,7 +305,7 @@ def main():
     project = ok("vegas_get_project", {})
     if project["event_count"] or project["path"]:
         raise ToolError("Open an empty, unsaved project first (File > New). Existing work was not changed.")
-    scratch = Path(__file__).resolve().parent.parent / "work" / ("verify-creative-" + uuid.uuid4().hex[:8])
+    scratch = user_folder() / "checks" / ("verify-creative-" + uuid.uuid4().hex[:8])
     scratch.mkdir(parents=True)
     s = Session(project["project_token"], scratch)
     functions = {"audio": audio_section, "landscape": landscape_section, "vertical": vertical_section}

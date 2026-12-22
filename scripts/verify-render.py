@@ -2,7 +2,7 @@
 error values, status versions and cutbridge_check_render.
 
 Requires an empty, unsaved VEGAS project with the CutBridge extension open, and FFmpeg on PATH.
-Generated media and renders go to work/verify-render-<id>/. Nothing is saved over a project.
+Generated media and renders go to CutBridge/checks/verify-render-<id>/ in your profile. Nothing is saved over a project.
 """
 
 import json
@@ -14,7 +14,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from cutbridge.bridge import EXPECTED_CONNECTOR, Bridge
+from cutbridge.bridge import EXPECTED_CONNECTOR, Bridge, user_folder
 from cutbridge.schemas import ToolError
 
 bridge = Bridge()
@@ -87,7 +87,7 @@ def main():
     names = {event["name"] for track in project["tracks"] for event in track["events"]}
     if project["path"] or (project["event_count"] and names != {"verify"}):
         raise SystemExit("Open an empty, unsaved project first (File > New). Nothing was changed.")
-    folder = Path(__file__).resolve().parent.parent / "work" / f"verify-render-{uuid.uuid4().hex[:8]}"
+    folder = user_folder() / "checks" / f"verify-render-{uuid.uuid4().hex[:8]}"
     folder.mkdir(parents=True)
     source = folder / "source-60fps.mp4"
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=60:d=60", "-f", "lavfi", "-i", "sine=f=440:d=60",

@@ -726,6 +726,12 @@ destination and its sidecar must not exist.
   `DavWWWRoot`). `CUTBRIDGE_OUTPUT_ROOT`, when set, confines every output path
   (render, save, download) even with `overwrite=true`. Mailbox and session
   files are operational data and stay in `CUTBRIDGE_HOME`.
+- Outputs in the CutBridge folder are refused before queueing, links resolved:
+  save, render, download, interpolation, mastered audio, saved sheets, bakes
+  and VEGAS proxies (written next to their file). Exception: a
+  `CUTBRIDGE_OUTPUT_ROOT` that names a subfolder of it, for that subfolder
+  only. An output's parent folder must exist, or be a `sources`, `fx`,
+  `sketches` or `exports` folder to create in an existing one.
 - Media cache folder, first match: `CUTBRIDGE_CACHE_DIR` (created when its
   parent exists, refused inside the CutBridge folder; the user's own choice, so
   it may lie outside `CUTBRIDGE_OUTPUT_ROOT`); `<root>\cutbridge-media-cache`

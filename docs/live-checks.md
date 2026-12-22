@@ -10,8 +10,9 @@ never reported as tested in VEGAS.
 1. VEGAS closed. `python -m unittest discover -s tests -v` and
    `scripts/Test-Vegas.ps1` are green.
 2. `python scripts/make-live-fixtures.py` writes the test media to
-   `work/live-fixtures` (about 60 MiB, git-ignored; `fixtures.json` lists sizes
-   and SHA-256). Use a short output folder such as `work/live-out/`.
+   `CutBridge\checks\live-fixtures` in your profile (about 60 MiB; `fixtures.json`
+   lists sizes and SHA-256). Use a short output folder outside the CutBridge
+   folder, such as `CutBridge\checks\live-out` in your profile (`live-out` below).
 3. `scripts/Install-Vegas.ps1` (check 1 below). If it warns that other accounts
    can write to the mailbox, note it; fix with a private folder (`CUTBRIDGE_HOME`).
 4. Open VEGAS, File > New (empty project), open Tools > Extensions > CutBridge.
@@ -21,7 +22,7 @@ never reported as tested in VEGAS.
    window footer. Ask the agent to follow `docs/agent-usage.md`: one job at a time,
    poll to a terminal state, never replay a failed job.
 
-Fixtures (in `work/live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
+Fixtures (in `live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
 `clip_1080p60.mp4`, `dual_audio.mp4` (silent first stream, tone second),
 `vfr.mp4`, `long_clip.mp4` (600 s), `black_flash.mp4`, `truncated.mp4`,
 `png_in_mov.mov` (a format that opens a modal dialog), `still.png`,
@@ -34,7 +35,7 @@ Fixtures (in `work/live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
 | 1 | Install and reinstall (VEGAS closed) | Run `Install-Vegas.ps1`, then again. Open the DLL in an exclusive handle (a second VEGAS, or `Install` while VEGAS runs) and run it a third time. | Second run: "Already installed", no new backup. Third: "CutBridge.Vegas.dll is in use", no backup, hash unchanged. |
 | 2 | Start paths | Menu entry, then `Start-Vegas.ps1`; rename `CutBridge.home` and open the window; start a second window/VEGAS. | One window. A renamed sidecar shows its cause in the hero text. A second start names the other process id. |
 | 3 | Status and token | `python -m cutbridge --status` (exit code), Stop then Start, read `project_token` before/after; submit a request written before the start. | Exit 0 when ready; token changes; the old request is refused as stale. |
-| 4 | Render over an existing file (REL-01) | Copy `existing_render.mp4` to `work/live-out/`, note its SHA-256 (`Get-FileHash`). Render onto it with `overwrite=true` and `vegas_cancel_render` at about 50 %; list the folder. Repeat with a complete render. Repeat onto `readonly_render.mp4`. | Cancelled: hash unchanged, no `.partial` file. Complete: file replaced, `replaced_existing: true`. Read-only: failed reply, no `.partial`. |
+| 4 | Render over an existing file (REL-01) | Copy `existing_render.mp4` to `live-out`, note its SHA-256 (`Get-FileHash`). Render onto it with `overwrite=true` and `vegas_cancel_render` at about 50 %; list the folder. Repeat with a complete render. Repeat onto `readonly_render.mp4`. | Cancelled: hash unchanged, no `.partial` file. Complete: file replaced, `replaced_existing: true`. Read-only: failed reply, no `.partial`. |
 | 5 | Cancel probe (REL-15) | Start a long render, cancel. Repeat with another window that has a Cancel button open (File > Open). Read the probe lines. | Render stops. The log lists window class, title and control ID of each Cancel button found: copy them into the record. The other window is not pressed. |
 | 6 | Rollback (REL-09/10/11) | Measure `UndoBlock.Cancel` on an empty project (revision and Undo entry before/after). `add_effect` with an unknown parameter; `undo_last` of the previous job after a failure; `set_event_motion replace=true` with a rejected keyframe. | `revision_after == revision_before` after the failed effect and the chain count is unchanged. Record whether `Cancel` really rolls back. |
 | 7 | Dense timeline (REL-05) | Add 500+ events with keyframes (several `add_clips` calls), then `get_project detail=true`, default page and paged. | Reply under 1 MiB or a clean `oversize` failure; `next_offset` works; the connector keeps running. |
@@ -128,6 +129,16 @@ what a check shows.
 | High contrast | The user turns Windows high contrast on, opens the window, then turns it off. | System colours; focus ring visible; record any text that disappears. |
 | A baked clip in VEGAS | Import an `identity` bake of an SDR source and of a PQ-tagged source (8-bit test pictures); `vegas_probe_media`, a snapshot of each. | Record what VEGAS reports for each and the snapshot's `frame_stats` against the source's. Tags alone prove no HDR fidelity. |
 
+## Checks for the storage changes (1.2.0, Python side only)
+
+Offline tests only so far. The connector is unchanged; restart the MCP server.
+
+| Check | How | Expected |
+|---|---|---|
+| Cache from each client | From each installed agent client, on any open project: `vegas_snapshot` at one time, then `cutbridge_frame_stats` on the path it returns; `vegas_preview_effect` on one event. | The files lie in `cache_dir` from `cutbridge_status`, and each client reads what VEGAS wrote. |
+| Outputs in the CutBridge folder | `vegas_save_project` and `vegas_render` to a path under the CutBridge folder, then to `<project folder>\exports\` when that folder does not exist yet. | Refused with nothing queued; then the folder is created and the file is written. |
+| Older projects | Open a project whose media includes a snapshot of `work/media-cache`. | No Missing Media dialog. |
+
 ## Checks for connector 1.0.0 (tally panel)
 
 Seen only in the design-preview build so far (the window drawn outside VEGAS
@@ -146,6 +157,6 @@ mismatch.
 ## After the session
 
 - Reset VEGAS to File > New; do not leave the test project saved.
-- Delete `work/live-out/`. Keep `work/live-fixtures` for the next session.
+- Delete `live-out`. Keep `live-fixtures` for the next session.
 - Fix what failed in code, rerun the offline tests, and note the remaining
   open questions in `docs/verification.md`.

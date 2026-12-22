@@ -20,7 +20,7 @@ else:
     import fcntl
 
 from . import __version__
-from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, SERVER_ROOT, ToolError, absolute_path, inside_dir, validate_tool
+from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, SERVER_ROOT, ToolError, absolute_path, create_project_folder, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
 EXPECTED_CONNECTOR = "1.2.0"
@@ -1073,6 +1073,7 @@ class Bridge:
         own. Nothing is ever resubmitted. author is the MCP session's declared identity, recorded by cutbridge_direction.
         """
         arguments = validate_tool(name, arguments)
+        create_project_folder(name, arguments)
         if name in AUTHORED_TOOLS:
             from . import direction  # documents and measurements only: no VEGAS job, no image
             return direction.call(self, name, arguments, author)

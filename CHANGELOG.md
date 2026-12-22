@@ -34,6 +34,14 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
 - `vegas_add_clips` and `vegas_replace_media` refuse files of the media cache.
   CutBridge deletes them over time, which would leave the project with
   missing media.
+- Tools refuse to write inside the CutBridge folder: saves, renders,
+  downloads, interpolated or mastered copies, saved sheets, bakes and VEGAS
+  proxies. To keep working on projects saved there, set
+  `CUTBRIDGE_OUTPUT_ROOT` to the subfolder that holds them.
+- Tools create a missing `sources`, `fx`, `sketches` or `exports` folder in
+  an existing project folder.
+- The live check scripts write to `CutBridge\checks` in your profile instead
+  of `work/`.
 
 ## 1.1.0 (2026-12-20)
 

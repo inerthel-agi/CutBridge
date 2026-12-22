@@ -11,8 +11,9 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   output stays under the temporary name. With `overwrite=true`, a complete
   render replaces the file. Keep a copy of a render you care about before
   approving an overwrite.
-- **Output goes to any writable absolute path.** Render, project save and
-  downloads are not confined to a folder unless you set `CUTBRIDGE_OUTPUT_ROOT`
+- **Output goes to any writable absolute path outside the CutBridge folder.**
+  Outputs inside it are refused, unless `CUTBRIDGE_OUTPUT_ROOT` names one of its
+  subfolders. Render, project save and downloads are not otherwise confined to a folder unless you set `CUTBRIDGE_OUTPUT_ROOT`
   (it then applies even with `overwrite=true`). Frames and contact sheets are
   generated in a cache: `CutBridge\cache` in your profile by default, in
   `CUTBRIDGE_OUTPUT_ROOT\cutbridge-media-cache` when the root is set (refused if

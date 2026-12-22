@@ -11,7 +11,7 @@ import uuid
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from cutbridge.bridge import Bridge
+from cutbridge.bridge import Bridge, user_folder
 from cutbridge.schemas import ToolError
 
 
@@ -21,7 +21,7 @@ def main():
     parser.add_argument('--edit-empty-project', action='store_true',
                         help='Add generated audio and edit it (needs an empty, unsaved project)')
     parser.add_argument('--save', action='store_true',
-                        help='Also save the project and render into work/. VEGAS may then reopen the saved test project at startup')
+                        help='Also save the project and render into CutBridge/checks in your profile. VEGAS may then reopen the saved test project at startup')
     arguments = parser.parse_args()
     bridge = Bridge(arguments.home)
 
@@ -78,7 +78,7 @@ def main():
         return
     if project.get('tracks') or project.get('path') or project.get('truncated'):
         raise ToolError('The smoke edit requires an empty, unsaved project. Existing work was not changed.')
-    scratch = Path(__file__).resolve().parent.parent / 'work' / ('smoke-' + uuid.uuid4().hex)
+    scratch = user_folder() / 'checks' / ('smoke-' + uuid.uuid4().hex)
     scratch.mkdir(parents=True)
     source = scratch / 'source.wav'
     with wave.open(str(source), 'wb') as output:

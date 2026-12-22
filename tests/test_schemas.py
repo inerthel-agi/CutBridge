@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -82,6 +83,80 @@ class SchemaTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
             validate_tool("vegas_save_project", {"path": str(existing), "overwrite": True})
+
+    def outputs(self, folder):
+        """One call per tool that writes, into `folder`."""
+        clip, download = str(self.clip), {"url": "https://example.com/a", "source": "s", "author": "a", "license": "l", "credits": "c"}
+        return [("vegas_save_project", {"path": str(folder / "a.veg")}),
+                ("vegas_render", {"path": str(folder / "a.mp4"), "renderer": "r", "template": "t"}),
+                ("cutbridge_download_asset", {**download, "destination": str(folder / "a.mp3")}),
+                ("cutbridge_interpolate", {"path": clip, "output": str(folder / "i.mp4"), "factor": 2}),
+                ("cutbridge_master_audio", {"path": clip, "output": str(folder / "m.mp4")}),
+                ("cutbridge_contact_sheet", {"path": clip, "output": str(folder / "c.jpg")}),
+                ("cutbridge_frame_sheet", {"items": [{"path": clip, "time": 0}], "output": str(folder / "f.jpg")}),
+                ("cutbridge_fx_bake", {"output_dir": str(folder), "bakes": [{"source": clip, "start": 0, "frames": 1, "chain": [{"effect": "identity"}]}]})]
+
+    def test_every_output_in_the_cutbridge_folder_is_refused_unless_the_user_names_a_subfolder(self):
+        repo = self.dir / "CutBridge"
+        work, media = repo / "work", self.dir / "edit"
+        for folder in (work, media):
+            folder.mkdir(parents=True)
+        source = work / "rush.mp4"
+        source.write_bytes(b"x")
+        self.assertEqual({name for name, _ in self.outputs(work)}, set(schemas.OUTPUT_FIELDS), "every tool with an output is covered")
+        with patch.dict(os.environ), patch.object(schemas, "SERVER_ROOT", repo):
+            os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+            for name, arguments in self.outputs(work) + [("vegas_generate_proxies", {"paths": [str(source)]})]:
+                with self.subTest(name=name), self.assertRaisesRegex(ToolError, "inside the CutBridge folder"):
+                    validate_tool(name, arguments)
+            with self.assertRaisesRegex(ToolError, "inside the CutBridge folder"):   # overwriting changes nothing
+                (work / "old.veg").write_bytes(b"x")
+                validate_tool("vegas_save_project", {"path": str(work / "old.veg"), "overwrite": True})
+            for name, arguments in self.outputs(media):
+                with self.subTest(name=name, folder="edit"):
+                    validate_tool(name, arguments)
+            validate_tool("vegas_add_clips", {"clips": [{"path": str(source), "start": 0, "duration": 1}]})   # reading stays allowed
+            os.environ["CUTBRIDGE_OUTPUT_ROOT"] = str(work)
+            for name, arguments in self.outputs(work) + [("vegas_generate_proxies", {"paths": [str(source)]})]:
+                with self.subTest(name=name, root="work"):
+                    validate_tool(name, arguments)
+            with self.assertRaisesRegex(ToolError, "inside the CutBridge folder"):   # the exception covers that subfolder only
+                validate_tool("vegas_save_project", {"path": str(repo / "a.veg")})
+            os.environ["CUTBRIDGE_OUTPUT_ROOT"] = str(repo)
+            with self.assertRaisesRegex(ToolError, "inside the CutBridge folder"):
+                validate_tool("vegas_save_project", {"path": str(work / "a.veg")})
+
+    def test_a_link_into_the_cutbridge_folder_does_not_get_around_the_refusal(self):
+        repo, link = self.dir / "CutBridge", self.dir / "exports-link"
+        repo.mkdir()
+        try:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(repo)], check=True, capture_output=True)
+            else:
+                os.symlink(repo, link)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("cannot create a link or junction here")
+        with patch.dict(os.environ), patch.object(schemas, "SERVER_ROOT", repo), self.assertRaisesRegex(ToolError, "inside the CutBridge folder"):
+            os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+            validate_tool("vegas_save_project", {"path": str(link / "a.veg")})
+
+    def test_a_missing_project_folder_is_created_by_the_call_not_by_validation(self):
+        with patch.dict(os.environ):
+            os.environ.pop("CUTBRIDGE_OUTPUT_ROOT", None)
+            for name, arguments in self.outputs(self.dir / "edit" / "exports"):
+                with self.subTest(name=name), self.assertRaisesRegex(ToolError, "does not exist"):   # the project's own folder is missing
+                    validate_tool(name, arguments)
+            for index, (name, _) in enumerate(self.outputs(self.dir)):
+                project = self.dir / f"edit{index}"
+                project.mkdir()
+                with self.subTest(name=name):
+                    arguments = dict(self.outputs(project / "exports"))[name]
+                    normalized = validate_tool(name, arguments)
+                    self.assertFalse((project / "exports").exists())
+                    schemas.create_project_folder(name, normalized)
+                    self.assertTrue((project / "exports").is_dir())
+                    with self.assertRaisesRegex(ToolError, "does not exist"):   # any other name is not created
+                        validate_tool(name, dict(self.outputs(project / "renders"))[name])
 
     # PROTO-01/02/03
     def test_schema_descriptions_name_the_index_spaces_defaults_and_fades(self):
@@ -353,7 +428,7 @@ class SchemaTests(unittest.TestCase):
         validate_tool("vegas_set_captions", {"captions": [{"time": 1, "text": "Hello"}, {"time": 2, "text": "Bye", "kind": "windows_media"}]})
         with self.assertRaisesRegex(ToolError, "Supply captions"):
             validate_tool("vegas_set_captions", {})
-        validate_tool("vegas_generate_proxies", {"paths": [str(Path(__file__).resolve())]})
+        validate_tool("vegas_generate_proxies", {"paths": [str(self.clip)]})
 
     def test_open_and_replace_are_validated(self):
         here = str(Path(__file__).resolve())

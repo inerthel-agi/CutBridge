@@ -161,14 +161,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 - Jobs run one at a time. Use one editing agent per project. Failed jobs can
   leave partial changes; inspect before continuing.
 - Timeline inspection returns at most 256 tracks and 500 events per page.
-- Input files are retained. Output parent folders must already exist.
+- Input files are retained. Output parent folders must already exist, except
+  `sources`, `fx`, `sketches` and `exports` in an existing folder: CutBridge
+  creates those.
+- Outputs inside the CutBridge folder are refused. To keep working on projects
+  saved there, set `CUTBRIDGE_OUTPUT_ROOT` to the subfolder that holds them, for
+  example `work`. VEGAS still writes its audio peak files next to the media.
 - Tested only with VEGAS Pro 23.0 build 302 (Steam) on Windows 11 and Python
   3.14. Python 3.10 and the retail install path were not run.
 - Automated tests use simulated responses. Real editor behavior and codec
   rendering need a smoke test in your VEGAS: `python .\scripts\smoke-vegas.py`
   checks the connection; `--edit-empty-project` (empty, unsaved project only)
   also edits and exports audio, and `--save` adds saving and a WAV render into
-  `work/`, leaving that saved project as the one VEGAS may reopen.
+  `CutBridge\checks` in your profile, leaving that saved project as the one VEGAS
+  may reopen.
 
 ## License
 

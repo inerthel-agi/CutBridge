@@ -3,7 +3,7 @@
     python scripts/make-live-fixtures.py [--out FOLDER] [--long-seconds N]
 
 Needs FFmpeg and FFprobe on PATH. Writes only under the output folder
-(default work/live-fixtures, which git ignores). Never touches VEGAS. Files:
+(default CutBridge/checks/live-fixtures in your profile). Never touches VEGAS. Files:
 
   clip_a.mp4, clip_b.mp4      5 s, 1280x720, 30 fps, H.264 + AAC (tone)
   clip_1080p60.mp4            10 s, 1920x1080, 59.94 fps
@@ -28,8 +28,6 @@ import stat
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-
 
 def run(*args):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
@@ -45,7 +43,7 @@ def sha256(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out", default=str(ROOT / "work" / "live-fixtures"))
+    parser.add_argument("--out", default=str(pathlib.Path.home() / "CutBridge" / "checks" / "live-fixtures"))
     parser.add_argument("--long-seconds", type=int, default=600)
     options = parser.parse_args()
     for tool in ("ffmpeg", "ffprobe"):
