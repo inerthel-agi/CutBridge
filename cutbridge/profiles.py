@@ -164,8 +164,10 @@ def _palette(pixels):
     mean = lambda group: [total / group[0] for total in group[1:]]
     while left and len(found) < PALETTE_COLOURS:
         seed = mean(left[0])
-        near = [group for group in left if math.dist(seed, mean(group)) <= SAME_COLOUR]
-        left = [group for group in left if math.dist(seed, mean(group)) > SAME_COLOUR]
+        near, rest = [], []
+        for group in left:
+            (near if math.dist(seed, mean(group)) <= SAME_COLOUR else rest).append(group)
+        left = rest
         total = [sum(column) for column in zip(*near)]
         found.append({"color": "#" + "".join(f"{round(value):02x}" for value in mean(total)), "share": round(total[0] * 3 / len(pixels), 3)})
     return sorted(found, key=lambda item: -item["share"])
@@ -186,15 +188,16 @@ def _picture(path, cache, rate, total, cuts, threshold):
                     "-map", "[c]", "-fps_mode", "passthrough", "-f", "null", "-", "-map", "[d]", "-fps_mode", "passthrough", "-f", "rawvideo", str(colours)],
                    1800, cwd=cache)
         steps = [{name: [] for name in PICTURE} for _ in range(math.ceil(Fraction(total) / rate / STEP))]
-        names, first_frames, frame = {f"lavfi.signalstats.{key}": name for name, key in PICTURE.items()}, {0, *cuts}, -1
+        names, first_frames, frame, step = {f"lavfi.signalstats.{key}": name for name, key in PICTURE.items()}, {0, *cuts}, -1, -1
         with stats.open(encoding="ascii", errors="replace") as lines:
             for line in lines:
                 if line.startswith("frame:"):
                     frame = int(line[6:].split()[0])
+                    step = int(Fraction(frame) / rate / STEP)
                     continue
                 key, _, value = line.partition("=")
-                name, step = names.get(key), int(Fraction(frame) / rate / STEP) if key in names else 0
-                if name and step < len(steps) and not (name == "motion" and frame in first_frames):
+                name = names.get(key)
+                if name and 0 <= step < len(steps) and not (name == "motion" and frame in first_frames):
                     steps[step][name].append(float(value))
         if frame < 0:
             raise ToolError("FFmpeg measured no frame of this file.")
@@ -220,9 +223,10 @@ def _summary(start, end, rate, cuts, beat_offsets, loudness, first_end, picture=
                                           if start / rate <= first_end + k * STEP <= end / rate])}
     if picture:
         result["average_shot_seconds"] = round(float(seconds / result["shots"]), 2)
+        start_s, end_s = start / rate, end / rate
         for name in ("motion", "luma", "saturation"):
             spreads[name] = _spread([value for k, value in enumerate(picture[name])
-                                     if value is not None and start / rate <= k * STEP and (k + 1) * STEP <= end / rate])
+                                     if value is not None and (k + 1) * STEP > start_s and k * STEP < end_s])
     return {**result, **{key: value for key, value in spreads.items() if value}}
 
 

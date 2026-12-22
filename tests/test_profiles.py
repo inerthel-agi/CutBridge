@@ -354,6 +354,23 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn("palette", dark)
         self.assertEqual(call(action="get", id=result["id"])["document"]["tracks"]["picture"], result["tracks"]["picture"])
 
+    def test_picture_summarises_short_sequences_and_non_half_second_clips(self):
+        short_clip = make(self.root / "short-1p2s.mov", "30", [18], seconds=1.2, audio=False)
+        folder = self.root / "short-picture-direction"
+        self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(folder)})
+        call = lambda **arguments: self.bridge.call("cutbridge_direction", {"workspace": str(folder), **arguments})
+        intention = call(action="put", document={"cutbridge_doc": {"type": "intention", "version": 1}, "stance": "Short cut.", "sequences": [
+            {"range": {"start": 6, "end": 27}, "purpose": "0.2 s to 0.9 s."}]})
+        call(action="seal", id=intention["id"], timeline={"rate": "30/1", "length": 36})
+        result = self.profile(short_clip, picture=True, workspace=str(folder), intention=intention["id"])
+        self.assertEqual(len(result["tracks"]["picture"]["luma"]), 3)   # 0..0.5, 0.5..1.0, 1.0..1.2
+        self.assertIn("luma", result["summaries"]["whole"])
+        self.assertIn("motion", result["summaries"]["whole"])
+        seq = result["summaries"]["sequences"][0]
+        self.assertIn("luma", seq)
+        self.assertIn("motion", seq)
+        self.assertIn("saturation", seq)
+
     def test_cuts_are_exact_to_the_frame_at_each_rate(self):
         for rate, clip in self.clips.items():
             with self.subTest(rate=rate):
