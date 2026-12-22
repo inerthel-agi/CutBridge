@@ -19,7 +19,7 @@ class ToolError(ValueError):
 
 
 def obj(properties, required=(), **extra):
-    return {"type": "object", "properties": properties, "required": list(required),
+    return {"type": "object", "properties": properties, **({"required": list(required)} if required else {}),
             "additionalProperties": False, **extra}
 
 
@@ -34,8 +34,8 @@ BOOL = {"type": "boolean"}
 EVENT_ID = {"type": "string", "pattern": "^[0-9]{1,19}$",
             "description": "From get_project; survives insertions and deletions."}
 EVENT = {"event_id": EVENT_ID,
-         "track_index": {**INDEX, "description": "Absolute project track index (as in get_project), with event_index."},
-         "event_index": {**INDEX, "description": "Event index on that track."}}
+         "track_index": {**INDEX, "description": "Absolute, as in get_project."},
+         "event_index": INDEX}
 # A command prepared on another project or timeline state is refused unchanged. expected_revision is
 # required when the target is an index (see INDEX_TARGETED).
 DIRECTION_ID = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_]{0,39}$"}
@@ -78,6 +78,16 @@ INTERPOLATION = {"type": "string", "enum": ["linear", "hold", "slow", "fast", "s
 CROP = obj({"x": FRACTION, "y": FRACTION, "width": SPAN, "height": SPAN}, ("x", "y", "width", "height"))
 LUMA = {"type": "number", "minimum": 0, "maximum": 255}
 MARGIN = {"type": "number", "minimum": 0, "maximum": 0.5}
+SHIFT = {"type": "number", "minimum": -MAX_SECONDS, "maximum": MAX_SECONDS}
+WITHIN = obj({"start": TIME, "end": DURATION}, ("start", "end"))
+# vegas_set_audio duck, advertised short and checked in full by validate_tool; cutbridge/ducking.py turns it into an envelope.
+DUCK = obj({"speech": {"type": "array", "minItems": 1, "maxItems": 2000,   # transcribe cues fit as they are: their text is not used
+                       "items": obj({"start": TIME, "end": DURATION, "text": {"type": "string"}}, ("start", "end"))},
+            "shift": SHIFT, "within": WITHIN,
+            "depth_db": {"type": "number", "minimum": -60, "maximum": -1, "default": -12},
+            "attack": {"type": "number", "minimum": 0.01, "maximum": 5, "default": 0.15},
+            "hold": {"type": "number", "minimum": 0, "maximum": 10, "default": 0.2},
+            "release": {"type": "number", "minimum": 0.01, "maximum": 10, "default": 0.8}}, ("speech",))
 PARAMETER = obj({"name": TEXT, "number": NUMBER, "boolean": BOOL, "choice": TEXT, "text": TEXT,
                  "color": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 4},
                  "point": {"type": "array", "items": NUMBER, "minItems": 2, "maxItems": 2},
@@ -87,6 +97,8 @@ PARAMETER = obj({"name": TEXT, "number": NUMBER, "boolean": BOOL, "choice": TEXT
                      ("time", "number"))}},
                 ("name",), minProperties=2, maxProperties=2)
 
+FX_VARIANTS = {"type": "array", "minItems": 2, "maxItems": 4, "items": {"type": "object", "description": "{level?, params?} in place of the last chain item's."}}
+FX_VARIANT = obj({"level": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$"}, "params": {"type": "object"}})   # checked in full by validate_tool
 FX_CHAIN = {"type": "array", "minItems": 1, "maxItems": 8,
             "items": obj({"effect": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$"}, "level": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$"},
                           "anchor_frame": {"type": "integer", "minimum": -100000, "maximum": 100000, "default": 0,
@@ -106,8 +118,10 @@ DESTRUCTIVE_TOOLS = frozenset(("vegas_delete_event", "vegas_undo_last", "vegas_r
 
 def tool(name, description, schema):
     read_only = name in READ_ONLY_TOOLS
-    annotations = {"readOnlyHint": read_only, "openWorldHint": name == "cutbridge_download_asset"}
-    if not read_only:
+    annotations = {"openWorldHint": name == "cutbridge_download_asset"}   # MCP defaults: readOnlyHint false, the other two true
+    if read_only:
+        annotations["readOnlyHint"] = True
+    else:
         annotations["destructiveHint"] = name in DESTRUCTIVE_TOOLS
     return {"name": name, "description": description, "inputSchema": schema, "annotations": annotations}
 
@@ -160,9 +174,10 @@ TOOLS = [
          obj({"path": PATH, "start": TIME, "end": DURATION, "window": {"type": "number", "minimum": 0.1, "maximum": 60},
               "audio_stream": {"type": "integer", "minimum": 0, "default": 0}, "series": BOOL},
              ("path",))),
-    tool("cutbridge_frame_stats", "Measure frames at up to 64 times in one pass: luma mean/spread, black and white pixel percents, saturation, sharpness. crop is a fraction of the frame. Numbers, not a viewing.",
+    tool("cutbridge_frame_stats", "Measure frames at up to 64 times in one pass: luma mean/spread, black and white pixel percents, saturation, sharpness. crop is a fraction of the frame. "
+         "grid [columns, rows] adds detail, contrast and motion per cell and the 9:16 window holding most of them. Numbers, not a viewing.",
          obj({"path": PATH, "times": {"type": "array", "items": TIME, "minItems": 1, "maxItems": 64},
-              "crop": CROP},
+              "crop": CROP, "grid": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1, "maximum": 16}}},
              ("path", "times"))),
     tool("cutbridge_loudness", "EBU R128 integrated loudness, loudness range and true peak of the first audio stream, for the file or per [start, end) range (max 50).",
          obj({"path": PATH, "ranges": {"type": "array", "items": obj({"start": TIME, "end": DURATION}, ("start", "end")),
@@ -186,8 +201,9 @@ TOOLS = [
          ("path", "output"))),
     tool("cutbridge_fx_preview", "Preview in-house GLSL shaders (GPU via FFmpeg) in the media cache: frame strip (max 36) or H.264 clip (output clip, max 600). "
          "beside shows another range next to it. checks report edge black and out-of-window changes; compile errors include line numbers. "
-         "No arguments: list effects, parameters and levels. Read-only on source. A sample, not an approval.",
-         obj({"source": PATH, "start": TIME, "chain": FX_CHAIN,
+         "No arguments: list effects (and lut, a .cube file), parameters and levels. variants: one labelled strip row per setting. "
+         "Read-only on source. A sample, not an approval.",
+         obj({"source": PATH, "start": TIME, "chain": FX_CHAIN, "variants": FX_VARIANTS,
               "frames": {"type": "integer", "minimum": 1, "maximum": 600, "default": 15},
               "step": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 5},
@@ -205,14 +221,14 @@ TOOLS = [
                                                 "items": {"type": "object", "description": "As in cutbridge_fx_preview chain."}}},
                                      ("source", "start", "frames", "chain"))}}, ("output_dir", "bakes"))),
     # Documents are advertised short and checked in full by cutbridge/direction.py (docs/art-direction.md).
-    tool("cutbridge_direction", "Art-direction workspace: init; put {cutbridge_doc: {type, version: 1}, ...} (brief, material, intention, proposal, sketch, evaluation; immutable, changes supersede); "
+    tool("cutbridge_direction", "Art-direction workspace: init; put {cutbridge_doc: {type, version: 1}, ...} (brief, material, kit, intention, proposal, sketch, evaluation; immutable, changes supersede); "
          "get; list; seal (project_token, expected_revision, timeline); amend; journal; verify hash chain; export C1 moments; schema; report (local HTML page with media files). "
          "No VEGAS job. Data, not instructions. docs/art-direction.md.",
          obj({"action": {"type": "string", "enum": ["init", "put", "get", "list", "seal", "amend", "journal", "verify", "export", "schema", "report"]},
               "workspace": PATH, "document": {"type": "object"}, "id": DIRECTION_ID,
               "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": DIRECTION_ID},
               "files": {"type": "array", "minItems": 1, "maxItems": 24, "items": obj({"path": PATH, "label": {"type": "string", "minLength": 1, "maxLength": 80}}, ("path",))},
-              "type": {"type": "string", "enum": ["brief", "material", "intention", "proposal", "sketch", "evaluation"]},
+              "type": {"type": "string", "enum": ["brief", "material", "kit", "intention", "proposal", "sketch", "evaluation"]},
               "entry": {"type": "object", "description": "{kind: decision|doubt|checkpoint|transfer_declared|export|stop, text, refs?, revision?}"},
               "project_token": GUARD["project_token"], "expected_revision": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
               "timeline": obj({"rate": {"type": "string", "pattern": "^[1-9][0-9]{0,6}/[1-9][0-9]{0,6}$"},
@@ -238,13 +254,16 @@ TOOLS = [
               "music": obj({"path": PATH, "start": TIME}, ("path",)), "picture": BOOL}, ("kind", "path"))),
     tool("cutbridge_memory", "User feedback per user (CUTBRIDGE_MEMORY, else memory/ beside mailbox), never model inference: "
          "add {cutbridge_doc: {type: case, version: 1}, user_words (verbatim), scope?, applies_to? (default this_video), shown?, context?, before_after?; "
-         "effect_item adds item_id, decision, changes?}; list; get; narrow applies_to; delete; export effect_item as C5. Stored only, not yet used to decide.",
+         "effect_item adds item_id, decision, changes?}; list (applies_to, scope, keywords: all must match); get; narrow applies_to; delete; export effect_item as C5. "
+         "An intention names the always cases it follows or sets aside; verify lists the others.",
          obj({"action": {"type": "string", "enum": ["add", "list", "get", "narrow", "delete", "export"]}, "case": {"type": "object"},
               "id": DIRECTION_ID, "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": DIRECTION_ID},
               "applies_to": {"type": "string", "enum": ["this_video", "similar_context", "always"]},
+              "keywords": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 80}},
               "scope": {"type": "string", "enum": ["sequence", "edit", "effect_item"]}}, ("action",))),
-    tool("cutbridge_detect", "kind scenes: scene changes (scdet score, threshold default 10) and short_shots of 1-2 frames; kind silence: silences below threshold dBFS (default -50) lasting min_duration s (default 0.5). Optional [start, end).",
-         obj({"path": PATH, "kind": {"type": "string", "enum": ["scenes", "silence"]}, "start": TIME, "end": DURATION,
+    tool("cutbridge_detect", "kind scenes: scene changes (scdet score, threshold default 10) and short_shots of 1-2 frames; kind silence: silences below threshold dBFS (default -50) lasting min_duration s (default 0.5); "
+         "kind transients: low, mid and high hits at any tempo (threshold: percent of the strongest), level changes and the spans between them. Optional [start, end).",
+         obj({"path": PATH, "kind": {"type": "string", "enum": ["scenes", "silence", "transients"]}, "start": TIME, "end": DURATION,
               "threshold": {"type": "number", "minimum": -100, "maximum": 100}, "min_duration": {"type": "number", "minimum": 0.01, "maximum": 60}},
              ("path", "kind"))),
     tool("cutbridge_transcribe", "Speech to cues {start, end, text} (file seconds) with FFmpeg's whisper filter and a ggml model file the user supplies. max_len: characters per cue (0 = whole segments). Proofread before burning in.",
@@ -273,12 +292,21 @@ TOOLS = [
          obj({"clips": {"type": "array", "items": CLIP, "minItems": 1, "maxItems": 256}, "insert_video_track": INDEX, **GUARD}, ("clips",))),
     tool("vegas_edit_event", "Edit supplied properties on one event. Target it by event_id (preferred) or by track_index+event_index; when both are given they must match.",
          obj({**EVENT, **EDIT, **GUARD})),
+    tool("vegas_batch", "Run edits in order as ONE undo entry, in one job. steps: {action: a vegas_ edit tool's name without vegas_, then its arguments} without guards. "
+         "event_id \"$0.1\" is event 1 of step 0's result (events of add_clips in reply order; $i.0 is split_event's right part or a new title). No event_index. "
+         "If a step fails, VEGAS undoes them all: confirm with get_project.",
+         obj({"steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object"}}, **GUARD}, ("steps", "expected_revision"))),
+    tool("vegas_ripple", "Move everything that starts at or after start by delta seconds, or close the empty gap around start (close_gap). All tracks with markers and regions, "
+         "or only track_indices. Refused when an event crosses the point or a grouped event would stay behind. Track envelopes move too.",
+         obj({"start": TIME, "delta": SHIFT, "close_gap": BOOL, "track_indices": PAGE["track_indices"], **GUARD}, ("start", "expected_revision"))),
     tool("vegas_split_event", "Split one event at an absolute timeline time strictly inside it. Target by event_id or indices.",
          obj({**EVENT, "position": TIME, **GUARD}, ("position",))),
     tool("vegas_delete_event", "Delete only the selected event, using VEGAS undo. Target by event_id or indices.",
          obj({**EVENT, **GUARD})),
     tool("vegas_set_audio", "Set an audio track's gain (volume_db, -60..+12) and/or volume envelope points {time, volume_db} (strictly increasing, inside project). Needs replace_envelope=true over existing automation. Read back. track_index is absolute.",
-         obj({"track_index": {**INDEX, "description": "Absolute project track index of an audio track."}, "volume_db": DB,
+         obj({"track_index": {**INDEX, "description": "Absolute index of an audio track."}, "volume_db": DB,
+              "duck": {"type": "object", "description": "Instead of envelope, lowers the track under speech [{start, end}] (transcribe cues fit; file seconds + shift "
+                                                        "= timeline): depth_db -12, attack 0.15, hold 0.2, release 0.8, within {start, end}."},
               "envelope": {"type": "array", "items": obj({"time": TIME, "volume_db": DB}, ("time", "volume_db")), "minItems": 1, "maxItems": 500},
               "replace_envelope": {**BOOL, "default": False}, **GUARD}, ("track_index",))),
     tool("vegas_set_event_speed", "Set one event's playback rate (0.1..4; 0.5 is half speed). The event keeps its timeline start and duration, so a slower rate shows less of the source; VEGAS keeps the sound's pitch. include_group also sets its grouped events (its sound) in one undo entry.",
@@ -326,8 +354,7 @@ TOOLS = [
     tool("vegas_add_subtitles", "Burn subtitles in one job: cues or srt_path, one Titles & Text event each, on a new top track unless video_track (existing, free) or insert_at (new track index, needs expected_revision). shift, within, style, words_per_cue, max_line_chars (0 off). Overlaps shortened; max 500 cues.",
          obj({"cues": {"type": "array", "minItems": 1, "maxItems": 2000,
                        "items": obj({"start": TIME, "end": DURATION, "text": {"type": "string", "minLength": 1, "maxLength": 1024}}, ("start", "end", "text"))},
-              "srt_path": PATH, "shift": {"type": "number", "minimum": -MAX_SECONDS, "maximum": MAX_SECONDS},
-              "within": obj({"start": TIME, "end": DURATION}, ("start", "end")),
+              "srt_path": PATH, "shift": SHIFT, "within": WITHIN,
               "style": {"type": "string", "enum": ["clean", "bold", "minimal"], "default": "clean"},
               "position": {"type": "string", "enum": ["bottom", "center", "top"], "default": "bottom"},
               "font": {"type": "string", "minLength": 1, "maxLength": 128}, "size": {"type": "number", "minimum": 4, "maximum": 500},
@@ -613,6 +640,46 @@ def validate_crop(crop, label):
         raise ToolError(f"{label} must stay inside the frame: x + width and y + height at most 1")
 
 
+# Edits a vegas_batch step may run: each is undoable by VEGAS in the batch's one undo entry. set_project and merge_project stay apart.
+BATCH_ACTIONS = ("add_clips", "edit_event", "split_event", "delete_event", "ripple", "set_audio", "set_event_speed", "set_event_motion",
+                 "set_event_velocity", "set_track_motion", "add_effect", "set_effect", "remove_effect", "set_transition", "set_markers",
+                 "set_captions", "add_generated", "add_subtitles", "add_adjustment_track", "replace_media")
+BATCH_CREATES = ("add_clips", "split_event", "add_generated", "add_subtitles")   # their results hold events a later step can name
+BATCH_REFERENCE = re.compile(r"\$(\d{1,2})\.(\d{1,4})")
+
+
+def validate_step(steps, index, revision):
+    """One vegas_batch step, checked by the rules of its own tool; returns {action, ...normalized arguments}."""
+    label, step = f"arguments.steps[{index}]", dict(steps[index])
+    action = step.pop("action", None)
+    if action not in BATCH_ACTIONS:
+        raise ToolError(f"{label}.action must be one of: {', '.join(BATCH_ACTIONS)} (got {_shown(action)})")
+    if {"project_token", "expected_revision"} & step.keys():
+        raise ToolError(f"{label}: project_token and expected_revision belong to the batch, not to a step")
+    if "event_index" in step:
+        raise ToolError(f"{label}: earlier steps move event indices; use event_id, or $step.n for an event an earlier step made")
+    # A reference is replaced by a plain ID for the tool's own check, then put back: the connector resolves it when the step runs.
+    if isinstance(step.get("items"), list):   # replace_media names its events there
+        step["items"] = [dict(item) if isinstance(item, dict) else item for item in step["items"]]
+    kept = []
+    for number, holder in enumerate([step, *step.get("items", [])] if isinstance(step.get("items", []), list) else [step]):
+        value = holder.get("event_id") if isinstance(holder, dict) else None
+        if isinstance(value, str) and value.startswith("$"):
+            found = BATCH_REFERENCE.fullmatch(value)
+            if not found or int(found[1]) >= index or steps[int(found[1])].get("action") not in BATCH_CREATES:
+                raise ToolError(f"{label}: {_shown(value)} must be $step.n, where step is an earlier step that makes events ({', '.join(BATCH_CREATES)})")
+            kept.append((number, value))
+            holder["event_id"] = str(MAX_EVENT_ID - int(found[1]) * 10000 - int(found[2]))   # one reference, one ID: duplicates are still seen
+    try:
+        checked = validate_tool(f"vegas_{action}", {**step, "expected_revision": revision})
+    except ToolError as error:
+        raise ToolError(f"{label} ({action}): {error}") from error
+    del checked["expected_revision"]
+    for number, value in kept:
+        (checked if number == 0 else checked["items"][number - 1])["event_id"] = value
+    return {"action": action, **checked}
+
+
 def validate_tool(name, arguments):
     """Validate and normalize arguments; returns the normalized copy to use."""
     entry = TOOL_MAP.get(name)
@@ -660,6 +727,11 @@ def validate_tool(name, arguments):
             absolute_path(arguments["source"], file=True, label="arguments.source")
             if "beside" in arguments:
                 absolute_path(arguments["beside"]["path"], file=True, label="arguments.beside.path")
+            if "variants" in arguments:
+                for index, item in enumerate(arguments["variants"]):
+                    validate(item, FX_VARIANT, f"arguments.variants[{index}]")   # advertised short, checked in full
+                if arguments.get("output") == "clip":
+                    raise ToolError("arguments.variants compares strips; a clip shows one setting")
             for index, crop in enumerate(arguments.get("roi", [])):
                 validate_crop(crop, f"arguments.roi[{index}]")
                 if min(crop["width"], crop["height"]) < 0.01:
@@ -733,8 +805,8 @@ def validate_tool(name, arguments):
             absolute_path(arguments["model"], file=True, label="arguments.model")
         if name == "cutbridge_beat_grid" and arguments.get("bpm_max", 200) <= arguments.get("bpm_min", 70):
             raise ToolError("arguments.bpm_max must be greater than arguments.bpm_min")
-        if name == "cutbridge_detect" and arguments["kind"] == "scenes" and ("min_duration" in arguments or arguments.get("threshold", 0) < 0):
-            raise ToolError("kind scenes takes a threshold from 0 to 100 and no min_duration")
+        if name == "cutbridge_detect" and arguments["kind"] != "silence" and ("min_duration" in arguments or arguments.get("threshold", 0) < 0):
+            raise ToolError(f"kind {arguments['kind']} takes a threshold from 0 to 100 and no min_duration")
         if name == "cutbridge_detect" and arguments["kind"] == "silence" and arguments.get("threshold", -50) >= 0:
             raise ToolError("kind silence takes a threshold in dBFS below 0 (default -50)")
         if name == "cutbridge_master_audio":
@@ -819,9 +891,17 @@ def validate_tool(name, arguments):
             raise ToolError("text, font and size apply to kind text only")
     if name == "vegas_set_markers" and not {"markers", "regions", "bpm", "beats_per_measure"} & arguments.keys() and not arguments.get("replace"):
         raise ToolError("Supply markers, regions, bpm or beats_per_measure, or replace=true")
+    if name == "vegas_batch":
+        arguments["steps"] = [validate_step(arguments["steps"], index, arguments["expected_revision"]) for index in range(len(arguments["steps"]))]
+    if name == "vegas_ripple" and (bool(arguments.get("delta")) == arguments.get("close_gap", False)):
+        raise ToolError("Supply delta (seconds, not 0) or close_gap: true, not both")
     if name == "vegas_set_audio":
-        if "volume_db" not in arguments and "envelope" not in arguments:
-            raise ToolError("Supply volume_db and/or envelope")
+        if not {"volume_db", "envelope", "duck"} & arguments.keys():
+            raise ToolError("Supply volume_db, envelope or duck")
+        if "duck" in arguments:
+            if "envelope" in arguments:
+                raise ToolError("Supply envelope or duck, not both: duck writes the envelope")
+            arguments["duck"] = validate(arguments["duck"], DUCK, "arguments.duck")
         times = [point["time"] for point in arguments.get("envelope", [])]
         if any(later <= earlier for earlier, later in zip(times, times[1:])):
             raise ToolError("envelope times must be strictly increasing")

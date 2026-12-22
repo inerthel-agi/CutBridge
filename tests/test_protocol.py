@@ -541,7 +541,7 @@ class ProtocolTests(unittest.TestCase):
         for entry in replies[1]["result"]["tools"]:
             schema = entry["inputSchema"]
             self.assertEqual(schema["type"], "object")
-            self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
+            self.assertLessEqual(set(schema.get("required", [])), set(schema["properties"]))
         self.assertEqual(json.loads(replies[2]["result"]["content"][0]["text"])["state"], "disconnected")
 
 
