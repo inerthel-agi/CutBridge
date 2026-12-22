@@ -28,6 +28,9 @@ and [AUDIO-AND-FX.md](../AUDIO-AND-FX.md).
   - top ~12% (status bar / tabs),
   - bottom ~20–25% (caption, username, audio ticker),
   - right ~15% (like, comment, share buttons).
+  Draw them on a `vegas_snapshot` with `cutbridge_frame_sheet` (`time: 0`,
+  `tile_width: 640`, `guides: {"top": 0.12, "right": 0.15, "bottom": 0.25}`).
+  The values are estimates: platforms move their buttons.
 - Keep burned-in captions short (`words_per_cue`: 2–4 words, `bold` or `clean`
   style) and verify with `vegas_snapshot` that `refitted` / `moved` warnings in
   the `vegas_add_subtitles` receipt leave the text inside the safe zone and

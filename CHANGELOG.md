@@ -51,6 +51,11 @@ and restart the CutBridge MCP connection. The server expects connector 1.2.0.
   to delete those older than a day.
 - `cutbridge_direction` `verify` lists the sketches of discarded proposals in
   `coherence.discarded_sketches`.
+- `cutbridge_evidence` `cuts` rows give the mean luma of each frame and the
+  luma and picture difference across the cut. Add `music` for the offset to
+  the nearest beat.
+- `cutbridge_frame_sheet` accepts `guides`: lines at the thirds and the share
+  of each side you reserve for a platform's buttons and captions.
 
 ## 1.1.0 (2026-12-20)
 

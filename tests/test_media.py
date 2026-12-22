@@ -1184,6 +1184,39 @@ class AnalysisToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "not before the end"):
             self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.square), "time": 5}]})
 
+    def test_frame_sheet_guides_mark_the_thirds_and_the_sides_the_caller_reserves(self):
+        def pixels(**options):
+            sheet = self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.gray), "time": 1}], "labels": False, **options})
+            data = subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-i", sheet["path"], "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                  check=True, capture_output=True, timeout=60).stdout
+            return sheet, lambda x, y: tuple(data[(y * 320 + x) * 3:(y * 320 + x) * 3 + 3])
+
+        plain, at = pixels()
+        self.assertNotIn("guides", plain)
+        base = at(50, 90)
+        thirds, at = pixels(guides={})
+        self.assertEqual(thirds["guides"], {})
+        self.assertNotEqual(thirds["path"], plain["path"])
+        for x, y in ((106, 90), (213, 90), (50, 60), (50, 120)):                       # one line at each third
+            self.assertGreater(max(at(px, py)[1] for px in range(x - 1, x + 2) for py in range(y - 1, y + 2)), base[1] + 25)
+        self.assertAlmostEqual(at(50, 90)[1], base[1], delta=6)
+        _, at = pixels(guides={"top": 0.1, "right": 0.15, "bottom": 0.25, "left": 0})
+        for (x, y), reserved in {(50, 8): True, (300, 90): True, (50, 170): True, (50, 145): True, (5, 90): False, (50, 90): False}.items():
+            red, green, _ = at(x, y)
+            self.assertEqual(red - green > 40, reserved, (x, y, red, green))
+        for wrong in ({"top": 0.6}, {"middle": 0.1}, {"top": -0.1}):
+            with self.subTest(wrong=wrong), self.assertRaises(ToolError):
+                self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.gray), "time": 1}], "guides": wrong})
+
+    def test_guides_follow_the_crop_and_stay_on_the_picture(self):
+        # A 9:16 crop of a 16:9 frame fills 101 of the cell's 320 columns: the reserved right side is inside it, never on the grey bars.
+        sheet = self.bridge.call("cutbridge_frame_sheet", {"items": [{"path": str(self.gray), "time": 1, "crop": {"x": 0.3, "y": 0, "width": 0.31640625, "height": 1}}],
+                                                           "labels": False, "guides": {"right": 0.2}})
+        data = subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-i", sheet["path"], "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                              check=True, capture_output=True, timeout=60).stdout
+        red = [x for x in range(320) if data[(90 * 320 + x) * 3] - data[(90 * 320 + x) * 3 + 1] > 40]
+        self.assertTrue(red and 185 <= red[0] <= 195 and 205 <= red[-1] <= 212, (red[:1], red[-1:]))
+
     def test_frame_sheet_labels_survive_a_quote_in_the_cache_path(self):
         cache = Path(self.temp.name) / "O'Brien" / "cache"   # the default cache is in the user's profile
         items = [{"path": self.pattern, "time": 1, "label": "it's 50% : a\\b"}]

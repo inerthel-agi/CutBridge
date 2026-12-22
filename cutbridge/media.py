@@ -343,9 +343,24 @@ def _publish_sheet(result, target):
     return {**result, "path": str(target)}
 
 
-def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=None):
+def _guides(guides):
+    """Filters drawing framing guides on a picture: lines at its thirds and, over the share of each side the caller reserves (a
+    platform's buttons and captions), a red veil. The shares are the caller's: no platform's layout is written here."""
+    lines = [f"drawbox=x={x}:y={y}:w={w}:h={h}:color=white@0.5:t=fill" for part in (1, 2)
+             for x, y, w, h in ((f"iw*{part}/3", 0, 1, "ih"), (0, f"ih*{part}/3", "iw", 1))]
+    boxes = {"top": lambda share: (0, 0, "iw", f"ih*{share}"), "bottom": lambda share: (0, f"ih*(1-{share})", "iw", f"ih*{share}"),
+             "left": lambda share: (0, 0, f"iw*{share}", "ih"), "right": lambda share: (f"iw*(1-{share})", 0, f"iw*{share}", "ih")}
+    for side, share in guides.items():
+        if share:
+            x, y, w, h = boxes[side](f"{share:.6f}")
+            lines.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=red@0.3:t=fill")
+    return ",".join(lines)
+
+
+def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=None, guides=None):
     """A sheet of chosen frames, from one or several files: {path, time, crop?, label?} per tile, in reading order. Tiles
-    keep their aspect ratio inside a 16:9 cell (grey bars), so files of any size line up."""
+    keep their aspect ratio inside a 16:9 cell (grey bars), so files of any size line up. `guides` ({} for thirds only) are
+    drawn on each picture, after its crop."""
     dest = output_path(str(output), label="arguments.output") if output is not None else None
     for item in items:
         _media_time(item["path"], cache, item["time"])
@@ -364,7 +379,7 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=Non
             crop = item.get("crop")
             if crop:
                 chain += f",crop=iw*{crop['width']}:ih*{crop['height']}:iw*{crop['x']}:ih*{crop['y']}"
-            chain += f",{_fit(tile_width, tile_height)},pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,showinfo"
+            chain += f",{_fit(tile_width, tile_height)}{',' + _guides(guides) if guides is not None else ''},pad={tile_width}:{tile_height}:(ow-iw)/2:(oh-ih)/2:color=0x808080,showinfo"
             if use_labels:
                 # The label is the caller's text: read from a file with expansion off, so no character is interpreted. The file is
                 # named without its folder (FFmpeg runs in the cache): a quote in that path (O'Brien) would end the option.
@@ -382,9 +397,9 @@ def frame_sheet(cache, items, columns=4, tile_width=320, labels=True, output=Non
                 "rows": math.ceil(len(items) / columns), "tiles": [{"path": str(item["path"]), "requested_time": item["time"],
                                                                    "observed_time": round(item["time"] + found[k][1], 3)}
                                                                   for k, item in enumerate(items)],
-                "labels_burned": use_labels, "order": "left to right, top to bottom"}
-    result = _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
-                     build)
+                "labels_burned": use_labels, "order": "left to right, top to bottom", **({"guides": guides} if guides is not None else {})}
+    result = _cached(cache, _key(items[0]["path"], "frame_sheet", items=signature, columns=columns, tile_width=tile_width, labels=use_labels, fit=2,
+                                 **({"guides": guides} if guides is not None else {})), build)
     return _publish_sheet(result, dest)
 
 

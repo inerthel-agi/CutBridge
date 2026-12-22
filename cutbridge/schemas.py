@@ -77,6 +77,7 @@ COORD = {"type": "number", "minimum": -100000, "maximum": 100000}
 INTERPOLATION = {"type": "string", "enum": ["linear", "hold", "slow", "fast", "smooth", "sharp"], "default": "linear"}
 CROP = obj({"x": FRACTION, "y": FRACTION, "width": SPAN, "height": SPAN}, ("x", "y", "width", "height"))
 LUMA = {"type": "number", "minimum": 0, "maximum": 255}
+MARGIN = {"type": "number", "minimum": 0, "maximum": 0.5}
 PARAMETER = obj({"name": TEXT, "number": NUMBER, "boolean": BOOL, "choice": TEXT, "text": TEXT,
                  "color": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1}, "minItems": 3, "maxItems": 4},
                  "point": {"type": "array", "items": NUMBER, "minItems": 2, "maxItems": 2},
@@ -170,12 +171,13 @@ TOOLS = [
          obj({"path": PATH, "output": PATH, "target_lufs": {"type": "number", "minimum": -30, "maximum": -5, "default": -14},
               "true_peak_max": {"type": "number", "minimum": -6, "maximum": 0, "default": -1}, "overwrite": {**BOOL, "default": False}},
              ("path", "output"))),
-    tool("cutbridge_frame_sheet", "Sheet of chosen frames {path, time, crop?, label?} (max 36, files may differ) in 16:9 cells, labelled. Returns path and tile times. Optional output (.jpg) saves a copy outside the cache. Frames are samples, not an understanding.",
+    tool("cutbridge_frame_sheet", "Sheet of chosen frames {path, time, crop?, label?} (max 36, files may differ) in 16:9 cells, labelled. Returns path and tile times. "
+         "guides draws thirds and the share of each side you reserve ({} = thirds). Optional output (.jpg) saves a copy outside the cache. Frames are samples, not an understanding.",
          obj({"items": {"type": "array", "minItems": 1, "maxItems": 36,
                         "items": obj({"path": PATH, "time": TIME, "crop": CROP, "label": {"type": "string", "minLength": 1, "maxLength": 80}}, ("path", "time"))},
               "columns": {"type": "integer", "minimum": 1, "maximum": 8, "default": 4},
               "tile_width": {"type": "integer", "minimum": 64, "maximum": 640, "default": 320}, "labels": {**BOOL, "default": True},
-              "output": PATH}, ("items",))),
+              "guides": obj({"top": MARGIN, "right": MARGIN, "bottom": MARGIN, "left": MARGIN}), "output": PATH}, ("items",))),
     tool("cutbridge_interpolate", "Write a copy at factor x the frame rate (RIFE on the GPU; audio copied, source never written). factor 2, 3, 4 or 6; omit for live "
          "panel choice (Off/offline refuses). Background job: poll cutbridge_job_status. Needs RIFE (user-installed). Generated frames can smear fast motion, text "
          "and HUD; most players cap at 60 fps; codec h264 opens on more devices (auto prefers HEVC).",
@@ -224,7 +226,7 @@ TOOLS = [
          obj({"path": PATH, "threshold": {"type": "number", "minimum": 0, "maximum": 100}, "music": obj({"path": PATH, "start": TIME}, ("path",)),
               "workspace": PATH, "intention": DIRECTION_ID, "region_start": TIME, "background": BOOL}, ("path",))),
     tool("cutbridge_evidence", "Cached files labelled by source frame (from 0). clip: up to 600 output frames, fps up to source rate, crop, beside by elapsed time, "
-         "left audio only. Slow speed excludes fps and audio. cuts: 2*around+1 per cut. score: cuts, beats, loudness and shots.",
+         "left audio only. Slow speed excludes fps and audio. cuts: 2*around+1 per cut, with luma, step across the cut and offset to music beats. score: cuts, beats, loudness and shots.",
          obj({"kind": {"type": "string", "enum": ["clip", "cuts", "score"]}, "path": PATH,
               "start_frame": FRAME, "frames": {"type": "integer", "minimum": 1, "maximum": 600},
               "beside": obj({"path": PATH, "start_frame": FRAME}, ("path", "start_frame")),
@@ -690,7 +692,7 @@ def validate_tool(name, arguments):
             raise ToolError("arguments.region_start places the intention's sequences; pass intention too")
     elif name == "cutbridge_evidence":
         absolute_path(arguments["path"], file=True, label="arguments.path")
-        allowed = {"clip": {"start_frame", "frames", "fps", "width", "audio", "crop", "beside", "speed"}, "cuts": {"cuts", "around"},
+        allowed = {"clip": {"start_frame", "frames", "fps", "width", "audio", "crop", "beside", "speed"}, "cuts": {"cuts", "around", "music"},
                    "score": {"threshold", "music"}}[arguments["kind"]]
         needed = {"clip": {"start_frame", "frames"}, "cuts": {"cuts"}, "score": set()}[arguments["kind"]]
         extra, missing = arguments.keys() - allowed - {"kind", "path"}, needed - arguments.keys()

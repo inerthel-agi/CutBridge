@@ -261,7 +261,7 @@ the bottom left; no file path is burned in.
 | `kind` | Arguments | File |
 |---|---|---|
 | `clip` | `start_frame`, `frames` (≤ 600), `fps`?, `width`? (160 to 960, default 480), `audio`?, `crop`?, `beside`?, `speed`? | An MP4 at the source rate by default. With `audio`, sound keeps its timing, including a delayed start. |
-| `cuts` | `cuts` (≤ 12 frame numbers), `around`? (1 to 4, default 2) | A JPEG, one row per cut: the cut frame in the middle, moved inside the file near its edges |
+| `cuts` | `cuts` (≤ 12 frame numbers), `around`? (1 to 4, default 2), `music`? | A JPEG, one row per cut: the cut frame in the middle, moved inside the file near its edges. Each row is measured (below) |
 | `score` | `threshold`?, `music`? | A PNG of the profile over the picture's length (frames / rate): cuts as white lines; along the top, a lighter band where beats were measured and grey ticks for the beats inside it; momentary loudness as bars from -70 to 0 LUFS where it was measured; above the middle frame of up to 16 shots |
 
 For a longer review, set `fps` to a whole number from 1 to 30 at or below
@@ -270,6 +270,15 @@ output frames. For example, on a 30 fps source, `start_frame: 90, frames: 600,
 fps: 10, audio: true` covers 60 seconds from second 3, labelled 90, 93, 96
 and so on. The whole interval must fit in the video. The reply gives the
 output `rate` and, when `fps` is set, the original `source_rate`.
+
+**Read a cut.** Each row of `cuts` gives `luma`, the mean of each of its
+frames (0 to 255), and `step`, from the frame before the cut to the cut frame:
+the change of `luma` and `rgb`, the mean absolute difference of the pictures. A
+row whose luma jumps for one frame and comes back holds a flash. A small `rgb`
+joins two similar pictures, as in a jump cut. With `music: {path, start?}`,
+`beat_offset_ms` is the distance to the nearest beat (positive = after it),
+absent outside the music; `beats_absent` says why there is no grid. These are
+measurements: a flash or a jump cut can be the choice.
 
 **Compare two ranges.** For A/B sketches or a before/after, set
 `beside: {path, start_frame}`. Both fields are required. Give an absolute

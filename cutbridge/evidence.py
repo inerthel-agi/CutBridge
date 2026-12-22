@@ -17,6 +17,7 @@ MAX_CLIP_FRAMES = 600
 ENCODERS = (("libx264", ["-crf", "23", "-preset", "veryfast"]), ("mpeg4", ["-q:v", "3"]))
 SCORE_WIDTH, TRACK_HEIGHT, LOUDNESS_HEIGHT, BEAT_HEIGHT = 1280, 160, 100, 12
 THUMBNAILS, THUMB_SIZE = 16, (80, 45)
+CUT_SIZE = (64, 36)   # rgb copy of each frame of a cut row: means need no more
 
 
 def _facts(path, cache):
@@ -136,8 +137,22 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None, fp
                                            **({"sync": 2} if with_audio else {}), **({"fps": fps} if fps is not None else {}), **key_options), build)
 
 
-def cut_rows(path, cache, cuts, around=2, tile_width=192):
-    """One row per cut: the 2 * around + 1 frames around it (moved inside the file near its edges), each labelled."""
+def _cut_measures(data, index):
+    """Mean luma of each frame of a row (0-255, as frame_stats) and, between the frame before the cut and the cut frame (`index`),
+    the luma change and the mean absolute RGB difference: two takes of one shot differ little, a flash changes and comes back."""
+    size = CUT_SIZE[0] * CUT_SIZE[1] * 3
+    frames = [data[at:at + size] for at in range(0, len(data), size)]
+    luma = [media._picture_stats(frame, *CUT_SIZE)["luma_mean"] for frame in frames]
+    if not index:
+        return {"luma": luma}
+    before, after = frames[index - 1], frames[index]
+    return {"luma": luma, "step": {"luma": round(luma[index] - luma[index - 1], 1),
+                                   "rgb": round(sum(abs(a - b) for a, b in zip(before, after)) / size, 1)}}
+
+
+def cut_rows(path, cache, cuts, around=2, tile_width=192, music=None):
+    """One row per cut: the 2 * around + 1 frames around it (moved inside the file near its edges), each labelled and measured;
+    with `music`, how far the cut lands from its nearest beat."""
     meta, video, rate, total = _facts(path, cache)
     count = 2 * around + 1
     if total < count:
@@ -149,18 +164,44 @@ def cut_rows(path, cache, cuts, around=2, tile_width=192):
 
     def build(base):
         out = base.with_suffix(".jpg")
-        command, branches = [media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y"], []
+        command, branches, small = [media._tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y"], [], []
         for index, row in enumerate(rows):
             command += [*_seek(row["first_frame"], rate, video), "-i", str(path)]
-            branches.append(f"[{index}:v:0]{_frames(row['first_frame'], count, rate)},{media._width(tile_width)},"
-                            f"{_number(row['first_frame'], 14)},tile={count}x1[r{index}]")
+            branches.append(f"[{index}:v:0]{_frames(row['first_frame'], count, rate)},split[p{index}][q{index}];"
+                            f"[p{index}]{media._width(tile_width)},{_number(row['first_frame'], 14)},tile={count}x1[r{index}];"
+                            f"[q{index}]scale={CUT_SIZE[0]}:{CUT_SIZE[1]},format=rgb24[m{index}]")
+            small.append(base.with_suffix(f".{index}.rgb"))
         stack = "" if len(rows) == 1 else ";" + "".join(f"[r{index}]" for index in range(len(rows))) + f"vstack=inputs={len(rows)}[sheet]"
         media._run([*command, "-filter_complex", ";".join(branches) + stack, "-map", "[sheet]" if stack else "[r0]",
-                    "-frames:v", "1", "-q:v", "3", str(out)], 300)
+                    "-frames:v", "1", "-q:v", "3", str(out),
+                    *(part for index, raw in enumerate(small) for part in ("-map", f"[m{index}]", "-fps_mode", "passthrough", "-f", "rawvideo", str(raw)))],
+                   300)
+        measured = []
+        for row, raw in zip(rows, small):
+            data = raw.read_bytes()
+            if len(data) != count * CUT_SIZE[0] * CUT_SIZE[1] * 3:
+                raise ToolError(f"The row of cut {row['cut']} does not hold {count} frames; the file's timestamps are not regular enough.")
+            measured.append({**row, **_cut_measures(data, row["cut"] - row["first_frame"])})
         w, h = media._size(out)
-        return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "rows": rows,
-                "rate": f"{rate.numerator}/{rate.denominator}", "order": "one row per cut, frames left to right, each labelled"}
-    return media._cached(cache, media._key(path, "evidence_cuts", cuts=list(cuts), around=around, tile_width=tile_width, fit=2), build)
+        return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size, "rows": measured,
+                "rate": f"{rate.numerator}/{rate.denominator}", "order": "one row per cut, frames left to right, each labelled",
+                "units": "luma: mean of each frame, 0-255; step: from the frame before the cut to the cut frame, the luma change and the mean "
+                         "absolute RGB difference (0-255)"}
+    # measures=1: the rows carry luma and step.
+    result = media._cached(cache, media._key(path, "evidence_cuts", cuts=list(cuts), around=around, tile_width=tile_width, fit=2, measures=1), build)
+    if music:   # the grid has its own cache entry
+        try:
+            grid = profiles._beats(path, cache, music, meta, *profiles.leads(meta))
+        except media.BeatGridTooShort as error:
+            grid = None, str(error)
+        if len(grid) == 4:
+            for row in result["rows"]:
+                offset = profiles.beat_offset(row["cut"], rate, grid)
+                if offset is not None:
+                    row["beat_offset_ms"] = round(float(offset) * 1000, 1)
+        else:
+            result["beats_absent"] = grid[1]
+    return result
 
 
 def _canvas(measured):
@@ -245,5 +286,5 @@ def call(cache, arguments):
         return clip(path, cache, arguments["start_frame"], arguments["frames"], arguments.get("width", 480), arguments.get("audio", False),
                     arguments.get("crop"), arguments.get("fps"), arguments.get("beside"), arguments.get("speed", 1))
     if kind == "cuts":
-        return cut_rows(path, cache, arguments["cuts"], arguments.get("around", 2))
+        return cut_rows(path, cache, arguments["cuts"], arguments.get("around", 2), music=arguments.get("music"))
     return score(path, cache, arguments.get("threshold"), arguments.get("music"))

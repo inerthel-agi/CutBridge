@@ -133,6 +133,13 @@ def _beats(path, cache, music, meta, video_lead, audio_lead):
     return (Fraction(grid["first_beat"]), Fraction(grid["beat_seconds"]), (audio_lead, Fraction(grid["end"])), "file")
 
 
+def beat_offset(frame, rate, grid):
+    """Seconds from the nearest beat of a grid (_beats) to a frame of the file, positive after the beat; None outside its span."""
+    first, beat, (low, high), _ = grid
+    at = Fraction(frame) / rate
+    return at - (first + round((at - first) / beat) * beat) if low <= at <= high else None
+
+
 def _spread(values):
     return {"min": min(values), "median": median(values), "max": max(values)} if values else {}
 
@@ -179,9 +186,8 @@ def profile(path, cache, threshold=None, music=None, sequences=()):
             first, beat, (low, high), source = grid
             offsets = []
             for cut in cuts:
-                at = Fraction(cut) / rate
-                if low <= at <= high:
-                    offset = at - (first + round((at - first) / beat) * beat)
+                offset = beat_offset(cut, rate, grid)
+                if offset is not None:
                     offsets.append({"cut": cut, "ms": round(float(offset) * 1000, 1), "frames": round(float(offset * rate), 2)})
             tracks["cut_to_beat"] = offsets
             measures["cut_to_beat"].update(beats=source, bpm=round(float(60 / beat), 3), first_beat=round(float(first), 3),

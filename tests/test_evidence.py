@@ -14,7 +14,7 @@ from cutbridge.bridge import Bridge
 from cutbridge.schemas import ToolError
 from cutbridge.server import MCPServer
 from test_media import white_box, white_source
-from test_profiles import cuts_at, make, shifted
+from test_profiles import KICKS, cuts_at, make, shifted
 
 FFMPEG = shutil.which("ffmpeg")
 HAVE_FFMPEG = bool(FFMPEG and shutil.which("ffprobe"))
@@ -285,6 +285,37 @@ class EvidenceTests(unittest.TestCase):
                       for tile in range(5)]
             for tile, level in enumerate(levels):
                 self.assertAlmostEqual(level, before if tile < 2 else after, delta=30, msg=f"row {row} tile {tile}")
+
+    def test_rows_measure_the_step_across_the_cut_and_its_beat_offset(self):
+        music = self.root / "kicks.wav"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"aevalsrc='{KICKS}':s=44100:d=12", "-y", str(music)],
+                       check=True, capture_output=True, timeout=60)
+        cuts = cuts_at("30")
+        args = dict(kind="cuts", path=str(self.cuts), cuts=[0, 30, *cuts])
+        plain = self.evidence(**args)
+        rows = plain["rows"]
+        self.assertNotIn("step", rows[0])                                            # no frame before the first one
+        self.assertEqual(rows[1]["step"], {"luma": 0.0, "rgb": 0.0})                 # inside a shot
+        for row, sign in zip(rows[2:], (1, -1, 1, -1)):                              # dark (28 of 255) to light (214) and back
+            self.assertEqual(len(row["luma"]), 5)
+            self.assertAlmostEqual(row["step"]["luma"], sign * 186, delta=4)
+            self.assertAlmostEqual(row["step"]["rgb"], 186, delta=4)
+            self.assertEqual([level > 120 for level in row["luma"]], [sign < 0] * 2 + [sign > 0] * 3)
+        self.assertNotIn("beat_offset_ms", rows[2])
+        beside_music = self.evidence(**args, music={"path": str(music)})
+        self.assertTrue(beside_music["cached"], "the pictures are the same")
+        for row, beat in zip(beside_music["rows"][2:], (2.25, 4.75, 7.25, 9.75)):
+            self.assertAlmostEqual(row["beat_offset_ms"], (row["cut"] / 30 - beat) * 1000, delta=10)
+        shifted_music = self.evidence(**args, music={"path": str(music), "start": 5})   # nothing plays under the first cuts
+        self.assertEqual(["beat_offset_ms" in row for row in shifted_music["rows"]], [False, False, False, False, True, True])
+        short = self.root / "short.wav"
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=d=3", "-y", str(short)], check=True, capture_output=True, timeout=60)
+        self.assertIn("at least 10 s", self.evidence(**args, music={"path": str(short)})["beats_absent"])
+
+    def test_a_one_frame_flash_shows_in_the_luma_of_its_row(self):
+        flash = make(self.root / "flash.mov", "30", [30, 31], seconds=2, audio=False)
+        row = self.evidence(kind="cuts", path=str(flash), cuts=[30])["rows"][0]
+        self.assertEqual([level > 120 for level in row["luma"]], [False, False, True, False, False])
 
     def test_a_stream_that_does_not_start_at_zero_shows_the_right_frames(self):
         self.assertEqual(self.bridge.call("cutbridge_profile", {"path": str(self.late)})["tracks"]["cuts"], [60])

@@ -593,7 +593,8 @@ class SchemaTests(unittest.TestCase):
         # 63590 with cutbridge_profile background, paid in part by a shorter description.
         # 63596 with list_effects inspection, set_effect generator and cutbridge_direction schema, paid in part by shorter
         # event_id and expected_revision descriptions (repeated 12 and 25 times).
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 63600)
+        # 63985 with cutbridge_frame_sheet guides and cutbridge_evidence cut measures (about 0.4 kB).
+        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 64000)
 
 
 if __name__ == "__main__":

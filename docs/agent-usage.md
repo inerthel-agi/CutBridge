@@ -421,11 +421,16 @@ FFmpeg, as plain tools that do not use the VEGAS queue:
   track at an exact index between a mask and the footage), at a frame-aligned timeline
   start and `duration`, with `include_audio: false`,
   leaving the source event and its sound in place.
-- `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?,output?}`:
+- `cutbridge_frame_sheet {items[≤36]{path,time,crop?,label?},columns?,tile_width?,guides?,output?}`:
   one JPEG of chosen frames, from one or several files, each in a 16:9 cell
   (grey bars keep its shape) with its label (default: number, file, time). Use it
   for an audit board: the planned moment of each shot next to the render's, or a
   kill banner crop across clips. Labels are drawn as written, nothing interpreted.
+  For 2 x 2 variants, pass four frames with `columns: 2`. `guides` draws lines at
+  the thirds of each picture and a red veil over the share of each side you
+  reserve (`top`, `right`, `bottom`, `left`, 0 to 0.5; `{}` for the thirds only),
+  after its `crop`. Pass the PNG of a `vegas_snapshot` at time 0 to check
+  framing and captions.
   Pass `output` (a new `.jpg`/`.jpeg` path whose parent exists) to save a copy
   outside the pruned cache.
 - `cutbridge_detect {path,kind: scenes|silence,start?,end?,threshold?,min_duration?}`:

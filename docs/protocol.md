@@ -780,6 +780,7 @@ destination and its sidecar must not exist.
   `frames`). Thresholds come from the caller.
 - Analysis tools (Python only, no VEGAS job): `frame_sheet` (chosen frames from
   several files, 16:9 cells, labels drawn from a text file with expansion off;
+  `guides` drawn on each picture after its crop, from the caller's shares only;
   optional `output` `.jpg`/`.jpeg` writes a new copy outside the cache using the
   usual output-path rules, as `contact_sheet` also accepts), `contact_sheet`
   (with optional `fps` 1 to 30, mutually exclusive with `count` and at most the
