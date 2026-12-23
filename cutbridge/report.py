@@ -90,6 +90,37 @@ ol.findings li{display:block}
 @media (forced-colors:active){.a,.b,.col>i,.seq,.key i{border:1px solid CanvasText}}
 @media print{nav.toc{display:none}article,figure,.pair,.track{break-inside:avoid}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
 """
+# Added only to a page that holds quality audits: a page without them keeps STYLE and its markup byte for byte.
+AUDIT_STYLE = """
+:root{--blocker:#a4262c;--warning:#7a4b00;--info:#1f5fa8}
+@media (prefers-color-scheme:dark){:root{--blocker:#ff9e97;--warning:#ffc978;--info:#a6cdff}}
+.skip{position:absolute;left:.5rem;top:-3rem;padding:.3rem .6rem;background:Canvas;color:CanvasText;z-index:1}
+.skip:focus{top:.5rem;outline:2px solid Highlight}
+main:focus{outline:none}
+.verdict{font-size:1.05rem;margin:.5rem 0}
+.sev{font-weight:600;white-space:nowrap}
+.sev-blocker{color:var(--blocker)}
+.sev-warning{color:var(--warning)}
+.sev-info{color:var(--info)}
+.mark{display:inline-block;width:.7em;height:.7em;margin-right:.35em;border:2px solid currentColor;background:currentColor;vertical-align:-.05em}
+.counts{text-align:right;white-space:nowrap}
+.back{font-size:.9rem}
+@media print{details:not([open])>summary::after{content:" (closed: open it before printing to print what it holds)";font-weight:400}}
+@media (forced-colors:active){.mark{border-color:CanvasText;background:CanvasText}}
+@media print{.skip{display:none}}
+"""
+SKIP_BODY = '<body><a class="skip" href="#main">Skip to content</a>'
+MAIN_OPEN = '<main id="main" tabindex="-1">'
+SEVERITIES = {"blocker": ("Blocker", "sev-blocker"), "warning": ("Warning", "sev-warning"), "info": ("Information", "sev-info")}
+VERDICTS = {"fail": "Fail: a blocker was measured.", "review": "Review: no blocker, but warnings to read.",
+            "incomplete": "Incomplete: a required check was not measured.",
+            "pass": "Pass: no blocker or warning was measured. This is a technical result, not an approval."}
+VERDICT_SHORT = {"fail": "Fail", "review": "Review", "incomplete": "Incomplete", "pass": "Pass"}
+DOMAINS = (("integrity", "Technical integrity"), ("video", "Picture"), ("audio", "Sound"), ("sync", "Sync"), ("editing", "Editing"),
+           ("effects", "Effects"), ("direction", "Art direction"), ("intent", "Declared intent"), ("human", "Human review"))
+DONE = ("measured", "not_applicable")   # checks that need no further reading
+MAX_FILES = 24   # copied media per report, the files given and the stills together
+DOCUMENT_NAME = re.compile(r"[a-z0-9_]{1,40}")
 
 
 def _text(value):
@@ -108,8 +139,8 @@ def _style(value):
 
 
 def _clock(frames, fps):
-    seconds = frames / fps
-    return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+    tenths = round(frames / fps * 10)   # rounded before the split: 59.97 s reads 1:00.0, not 0:60.0
+    return f"{tenths // 600}:{tenths % 600 / 10:04.1f}"
 
 
 def _value(value, depth=0):
@@ -146,10 +177,6 @@ def _figure(item):
     tag = (f'<a href="{name}"><img src="{name}" alt="{_text(label)}"></a>' if name.endswith(IMAGES) else
            f'<video src="{name}" controls preload="metadata" aria-label="{_text(label)}"></video>')
     return f'<figure id="{item["id"]}">{tag}<figcaption>{_text(label)}</figcaption></figure>'
-
-
-def _same(first, second):
-    return os.path.normcase(os.path.normpath(str(first))) == os.path.normcase(os.path.normpath(str(second)))
 
 
 def _shots(tracks, total):
@@ -392,7 +419,9 @@ def _cell(ident, letter, sketch, media_by_path, used):
     if item is None:
         return f'<figure><figcaption>{_text(letter)}: {_text(ident)} (no copy: give its file in files)</figcaption></figure>'
     used.add(item["name"])
-    return f'<div>{_figure({**item, "label": letter + ": " + item["label"]})}</div>'
+    # A file also shown under its finding takes its own id in the pair: the finding's copy keeps the id the evidence links point to.
+    anchor = "pair-" + item["id"] if "finding" in item else item["id"]
+    return f'<div>{_figure({**item, "id": anchor, "label": letter + ": " + item["label"]})}</div>'
 
 
 def _kit_table(measures_for_kit, files):
@@ -448,7 +477,7 @@ def _looks_table(looks):
             '<th scope="col">Parameters that differ</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>")
 
 
-def _page(ws, bridge, media):
+def _page(ws, bridge, media, quality=None):
     from .direction import verify
     checked, docs = verify(ws, bridge), ws.index()
     by_type, content = {}, {}
@@ -464,25 +493,30 @@ def _page(ws, bridge, media):
     media_by_path = {os.path.normcase(os.path.normpath(item["path"])): item for item in media}
     evaluations = [(doc_id, document) for doc_id, (doc_type, document, modified) in content.items() if doc_type == "evaluation" and not modified]
     pairs, used = _pairs(_unmodified(content), evaluations, media_by_path)
-    free = [item for item in media if item["name"] not in used]
+    free = [item for item in media if item["name"] not in used and "finding" not in item]
     entries = ws.entries()
     kit_measures = {entry["kit"]: entry for entry in checked["coherence"].get("kits", [])}
     files = {doc_id: Path(document["target"]["path"]).name for doc_id, (doc_type, document, modified) in content.items()
              if doc_type == "profile" and not modified}
     looks = checked["coherence"].get("bindings", [])
     look_rows = [item for binding in looks for item in binding.get("looks", [])]
+    head_style = STYLE + AUDIT_STYLE if quality else STYLE
+    body_open = SKIP_BODY if quality else "<body>"
+    main_open = MAIN_OPEN if quality else "<main>"
     parts = [f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{_text(POLICY)}">'
              f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>Edit review: {_text(ws.folder.parent.name)}</title>'
-             f"<style>{STYLE}</style></head><body><header><h1>Edit review: {_text(ws.folder.parent.name)}</h1>"
+             f"<style>{head_style}</style></head>{body_open}<header><h1>Edit review: {_text(ws.folder.parent.name)}</h1>"
              f'<p class="meta">{_text(ws.folder)}<br>Written {_text(timestamp(utc_now()))}. A copy of the workspace at that time: nothing on this page '
-             "changes the edit.</p></header><main>"]
+             f"changes the edit.</p></header>{main_open}"]
     if checked["problems"]:
         parts.append(f'<div class="notice"><strong>The journal check reports:</strong>{_value(checked["problems"])}</div>')
     for doc_id, (doc_type, _, _) in content.items():
         by_type.setdefault(doc_type, []).append(doc_id)
-    links_toc = ([("sec-media", "To watch")] if free else []) + ([("sec-pairs", "Compared")] if pairs else []) + [
+    links_toc = ([("sec-quality", "Quality")] if quality else []) + ([("sec-media", "To watch")] if free else []) + ([("sec-pairs", "Compared")] if pairs else []) + [
         (f"sec-{kind}", title) for kind, title in SECTIONS if kind in by_type] + [("sec-checks", "Checks of the conventions"), ("sec-journal", f"Journal ({len(entries)})")]
     parts.append('<nav class="toc" aria-label="Sections">' + "".join(f'<a href="#{anchor}">{_text(label)}</a>' for anchor, label in links_toc) + "</nav>")
+    if quality:
+        parts.append(_quality_html(quality, media))
     if free:
         parts.append('<h2 id="sec-media">To watch</h2><div class="media">' + "".join(_figure(item) for item in free) + "</div>")
     if pairs:
@@ -514,15 +548,430 @@ def _page(ws, bridge, media):
         f'<li><time>{_text(entry.get("utc", ""))}</time> <strong>{_name(entry.get("kind", ""))}</strong> {_text(entry.get("text", ""))} '
         f'<span class="meta">{_text(", ".join(map(str, entry["refs"])) if isinstance(entry.get("refs"), list) else "")}</span></li>' for entry in entries)
         + "</ol></details></main></body></html>")
-    return "".join(parts), len(content)
+    page = "".join(parts)
+    if quality:   # every scroll container of a quality page can take the keyboard (the page's own tables included)
+        page = page.replace('<div class="scroll">', '<div class="scroll" tabindex="0">')
+    return page, len(content)
 
 
 def _unmodified(content):
     return {doc_id: (doc_type, document) for doc_id, (doc_type, document, modified) in content.items() if not modified}
 
 
-def write(ws, bridge, files=()):
-    """Write <workspace>/reports/NNNN/report.html with copies of `files` ({path, label?}) beside it; returns their paths."""
+def _plain(value, unit=""):
+    """A measured number with its unit (escaped); a missing one says so, never a blank."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "not measured"
+    text = f"{value:.6g}" if isinstance(value, float) else str(value)
+    return _text(f"{text} {unit}".strip())
+
+
+def _count(counts, key):
+    return str(counts[key]) if isinstance(counts.get(key), int) else "not recorded"
+
+
+def _when(modified_ns):
+    try:
+        return timestamp(datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(modified_ns) // 1000))
+    except (OverflowError, ValueError, TypeError):
+        return f"{modified_ns} ns since 1970"
+
+
+def _instant(seconds, frame):
+    return ", ".join(part for part in (None if seconds is None else f"{seconds:.3f} s", None if frame is None else f"frame {frame}") if part)
+
+
+def _span(start, frame, end, end_frame):
+    """A time as a person copies it into VEGAS: seconds to the millisecond and the frame number, from start to end when given."""
+    return _text(" to ".join(part for part in (_instant(start, frame), _instant(end, end_frame)) if part))
+
+
+def _dl(pairs):
+    """A definition list: labels are plain text, values are HTML already escaped."""
+    return "<dl>" + "".join(f"<dt>{_text(label)}</dt><dd>{value}</dd>" for label, value in pairs) + "</dl>"
+
+
+def _status(target, *, verify_content=True):
+    """Verify the digest once per audit, then recheck metadata before each still."""
+    try:
+        path = absolute_path(target["path"], file=True)
+        metadata = path.stat()
+        now = {"bytes": metadata.st_size, "modified_ns": str(metadata.st_mtime_ns)}
+        same = now["bytes"] == target["bytes"] and now["modified_ns"] == target["modified_ns"]
+        if same and verify_content and target.get("sha256"):
+            from .media import file_sha256
+            same = file_sha256(path) == target["sha256"]
+    except (OSError, ToolError):
+        return "gone", None
+    return ("same" if same else "changed"), now
+
+
+def _view(ws, docs, doc_id, document):
+    """One audit as the page shows it: its findings in rank order (pages included), what is missing, and the state of its file."""
+    counts = document.get("counts") if isinstance(document.get("counts"), dict) else {}
+    total = sum(counts[key] for key in SEVERITIES) if all(isinstance(counts.get(key), int) for key in SEVERITIES) else None
+    rows = [{**item, "pid": item.get("id") or f"{doc_id}_q{item['n']}"} for item in document.get("findings", [])]
+    missing = []
+    for page_id in document.get("pages", []):
+        info = docs.get(page_id)
+        if info is None or info.get("type") != "audit_page":
+            missing.append((page_id, "is not in this workspace"))
+            continue
+        page, modified = ws.read(page_id, info)
+        if not isinstance(page, dict) or modified:
+            missing.append((page_id, "was modified outside CutBridge or is unreadable"))
+        elif page.get("audit_key") != document.get("audit_key"):
+            missing.append((page_id, "belongs to another audit"))
+        else:
+            rows += [{**item, "pid": item.get("id") or f"{doc_id}_q{item['n']}"} for item in page.get("findings", [])]
+    rows.sort(key=lambda item: item["n"])
+    if missing:
+        from .quality import without   # here: quality imports direction, which imports this module
+        document = without({"counts": counts, "coverage": [], "verdict": None, **document}, len(rows), len(missing))
+    status, now = _status(document["target"])
+    return {"id": doc_id, "document": document, "counts": counts, "rows": rows, "total": total, "missing": missing,
+            "remaining": None if total is None else max(0, total - len(rows)), "status": status, "now": now}
+
+
+def _quality(ws, bridge, ids):
+    """The audits the page shows, and the rest as history. ids names the audits to show. Without them, the latest audit of each file
+    version is shown. Size, modification time and the recorded SHA-256 distinguish exports at one path."""
+    docs = ws.index()
+    audits = sorted(((info["seq"], doc_id) for doc_id, info in docs.items() if info.get("type") == "audit"), reverse=True)
+    readable = {}
+    for _, doc_id in audits:
+        document, modified = ws.read(doc_id, docs[doc_id])
+        if isinstance(document, dict) and not modified and isinstance(document.get("target"), dict):
+            readable[doc_id] = document
+    if ids:
+        chosen = []
+        for index, doc_id in enumerate(ids):
+            if docs.get(doc_id, {}).get("type") != "audit":
+                raise ToolError(f"arguments.ids[{index}]: {doc_id} is not an audit of this workspace.")
+            if doc_id not in readable:
+                raise ToolError(f"arguments.ids[{index}]: audit {doc_id} is unreadable or was modified outside CutBridge; it cannot be shown.")
+            if doc_id not in chosen:
+                chosen.append(doc_id)
+    else:
+        chosen, versions = [], set()
+        for _, doc_id in audits:
+            if doc_id not in readable or "superseded_by" in docs[doc_id]:
+                continue
+            target = readable[doc_id]["target"]
+            version = (os.path.normcase(os.path.normpath(str(target.get("path")))), target.get("bytes"), target.get("modified_ns"), target.get("sha256"))
+            if version not in versions:
+                versions.add(version)
+                chosen.append(doc_id)
+    views = [_view(ws, docs, doc_id, readable[doc_id]) for doc_id in chosen]
+    shown = set(chosen)
+    return {"present": bool(audits), "shown": views, "finding_of": {item["pid"] for view in views for item in view["rows"]},
+            "history": [{"id": doc_id, "document": readable.get(doc_id), "info": docs[doc_id]} for _, doc_id in audits if doc_id not in shown],
+            "notes": {}}
+
+
+def _sheet(media_tools, cache, path, item, measures):
+    """The frames before, at and after one finding, as one labelled sheet in the cache: {path, bytes, label}."""
+    fps, duration = measures.get("fps"), measures.get("duration")
+    rate = fps if isinstance(fps, (int, float)) and not isinstance(fps, bool) and fps > 0 else None
+    if "start" in item:
+        at = float(item["start"])
+    elif rate:
+        at = item["frame"] / rate
+    else:
+        raise ToolError("no frame rate was measured, so the frame cannot be placed")
+    step = 1 / rate if rate else 0.0
+    last = duration - 0.001 if isinstance(duration, (int, float)) and duration > 0.001 else None
+    names = [("before", at - step), ("at", at), ("after", at + step)] if step else [("at", at)]
+    tiles = []
+    for word, time in names:
+        time = max(0.0, time) if last is None else min(max(0.0, time), last)   # inside the file: a frame past its end is refused
+        tiles.append({"path": str(path), "time": time, "label": f"{word} {time:.3f} s"})
+    sheet = media_tools.frame_sheet(cache, tiles)
+    return {"path": sheet["path"], "bytes": Path(sheet["path"]).stat().st_size,
+            "label": f"Finding {item['n']} ({item['code']}), {tiles[len(tiles) // 2]['time']:.3f} s: frames before, at and after"}
+
+
+def _stills(quality, count, size, cache, cache_error, place):
+    """A labelled sheet of the frames around each finding that has a time, in rank order, while the page's budget holds. Only for a
+    file unchanged since it was measured. place(sheet, index) copies each sheet into the report as it is made: the cache may prune
+    it later. What is left out is said at its finding (quality['notes']). Returns [{name, path, label, pid, bytes}]."""
+    from . import media as media_tools
+    notes, out, total = quality["notes"], [], size
+    for view in quality["shown"]:
+        measures = view["document"].get("measures") if isinstance(view["document"].get("measures"), dict) else {}
+        target = view["document"]["target"]
+        for item in view["rows"]:
+            if "start" not in item and "frame" not in item:
+                continue
+            if view["status"] != "same" or _status(target, verify_content=False)[0] != "same":
+                text = "No still: the audited file is not the file measured (changed or gone on disk)."
+            elif count + len(out) >= MAX_FILES:
+                text = f"No still: the report holds {MAX_FILES} files, and the files given come first."
+            elif cache is None:
+                text = f"No still: {cache_error}"
+            else:
+                try:
+                    with media_tools.content_keys({Path(target["path"]): target.get("sha256")}):
+                        made = _sheet(media_tools, cache, target["path"], item, measures)
+                    if total + made["bytes"] > MAX_MEDIA_BYTES:
+                        text = f"No still: the report's limit of {MAX_MEDIA_BYTES // 2**20} MB is reached."
+                    else:
+                        name = place(Path(made["path"]), count + len(out) + 1)
+                        out.append({"name": name, "path": made["path"], "label": made["label"], "pid": item["pid"], "bytes": made["bytes"]})
+                        total += made["bytes"]
+                        continue
+                except (ToolError, OSError) as error:
+                    text = f"No still: {error}"
+            notes.setdefault(item["pid"], []).append(text)
+    return out
+
+
+def _cache(bridge):
+    try:
+        return bridge.media_cache(), None
+    except ToolError as error:
+        return None, str(error)
+
+
+def _place(source, folder, index, cache):
+    """One file copied into the report as NN.ext. A cache entry is hard-linked when the volume allows: the link keeps it when the
+    cache prunes, and the copy of the link costs no bytes."""
+    name = f"{index:02d}{source.suffix.lower()}"
+    if cache is not None and inside_dir(source, cache):
+        try:
+            os.link(source, folder / name)
+            return name
+        except OSError:
+            pass
+    shutil.copyfile(source, folder / name)
+    return name
+
+
+def _finding_pairs(item):
+    unit = item.get("unit", "")
+    pairs = []
+    if "value" in item:
+        pairs.append(("Value", _plain(item["value"], unit)))
+    if "limit" in item:
+        pairs.append(("Limit", _plain(item["limit"], unit)))
+    if "count" in item:
+        pairs.append(("Count", _plain(item["count"])))
+    pairs.append(("File time", _span(item.get("start"), item.get("frame"), item.get("end"), item.get("end_frame")) or "no time given"))
+    if "timeline_start" in item or "timeline_frame" in item:
+        pairs.append(("Project time", _span(item.get("timeline_start"), item.get("timeline_frame"), item.get("timeline_end"), None)))
+    where = [f"track {item['track_index']}" if "track_index" in item else "", f"event {item['event_id']}" if "event_id" in item else ""]
+    if any(where):
+        pairs.append(("Track and event", _text(", ".join(part for part in where if part))))
+    pairs.append(("Source of the measure", _text(item.get("source", "not recorded"))))
+    if "evidence" in item:
+        pairs.append(("Evidence", _text(f"{item['evidence'].get('kind', '')}: {item['evidence'].get('ref', '')}")))
+    pairs.append(("Next step", _text(item.get("next", "not recorded"))))
+    return pairs
+
+
+def _finding_li(item, media_of, notes):
+    """One finding: its severity and certainty in words, its message, the measure, its times, and its evidence under it."""
+    pid = item["pid"]
+    word, css = SEVERITIES[item["severity"]]
+    head = (f'<p dir="auto"><span class="sev {css}"><i class="mark" aria-hidden="true"></i>{word}</span> '
+            f'<span class="meta">{_text(item["certainty"])}, rank {item["n"]}, finding {_text(pid)}</span></p>')
+    message = f'<p dir="auto"><strong>{_text(item["message"])}</strong></p>'
+    grid = f'<div class="pair-grid">{"".join(_figure(entry) for entry in media_of[pid])}</div>' if pid in media_of else ""
+    warnings = "".join(f'<p class="notice">{_text(text)}</p>' for text in notes.get(pid, []))
+    return f'<li id="{_text(pid)}">{head}{message}{_dl(_finding_pairs(item))}{grid}{warnings}</li>'
+
+
+def _findings_html(rows, media_of, notes):
+    """The findings of one domain in rank order. Incidents of one code are grouped under a details element with their count;
+    a group holding a blocker, or one of OPEN_UP_TO findings or fewer, starts open."""
+    if not rows:
+        return "<p>No finding in this domain.</p>"
+    groups = {}
+    for item in rows:
+        groups.setdefault(item["code"], []).append(item)
+    out = []
+    for code, group in groups.items():
+        if len(group) == 1:
+            out.append(_finding_li(group[0], media_of, notes))
+            continue
+        opened = any(item["severity"] == "blocker" for item in group) or len(group) <= OPEN_UP_TO
+        held = ", ".join(f"{sum(1 for item in group if item['severity'] == severity)} {SEVERITIES[severity][0].lower()}"
+                         for severity in SEVERITIES if any(item["severity"] == severity for item in group))
+        inner = "".join(_finding_li(item, media_of, notes) for item in group)
+        out.append(f'<li><details{" open" if opened else ""}><summary>{_text(code)}: {len(group)} findings, ranks {group[0]["n"]} to '
+                   f'{group[-1]["n"]} ({_text(held)})</summary><ol class="findings">{inner}</ol></details></li>')
+    return f'<ol class="findings">{"".join(out)}</ol>'
+
+
+def _tally(rows, checks):
+    """(blockers, warnings, information, checks not done, human checks left) of one domain."""
+    found = [sum(1 for item in rows if item["severity"] == severity) for severity in SEVERITIES]
+    not_done = sum(1 for item in checks if item["status"] not in DONE and item["status"] != "human_required")
+    human = sum(1 for item in checks if item["status"] == "human_required")
+    return (*found, not_done, human)
+
+
+def _state(tally, checks):
+    """A domain's state in words: a domain with no check says so, as plainly as a fault."""
+    labels = ("Blocker", "Warning", "Information", "Not done", "Human check left")
+    parts = [f"{label}: {number}" for label, number in zip(labels, tally) if number]
+    return "; ".join(parts) or ("No finding; every check here measured or not applicable" if checks else "No check recorded here")
+
+
+def _domain_table(view):
+    anchor, coverage, body = _text(view["id"]), view["document"].get("coverage", []), []
+    for key, label in DOMAINS:
+        rows = [item for item in view["rows"] if item["domain"] == key]
+        checks = [item for item in coverage if item["domain"] == key]
+        tally = _tally(rows, checks)
+        cells = "".join(f'<td class="counts"><a href="#{anchor}-{key}">{number}</a></td>' for number in tally)
+        body.append(f'<tr><th scope="row"><a href="#{anchor}-{key}">{_text(label)}</a></th><td>{_text(_state(tally, checks))}</td>{cells}</tr>')
+    head = ('<thead><tr><th scope="col">Domain</th><th scope="col">State</th><th scope="col">Blockers</th><th scope="col">Warnings</th>'
+            '<th scope="col">Information</th><th scope="col">Not done</th><th scope="col">Human left</th></tr></thead>')
+    return (f'<div class="scroll"><table><caption>Domains: state, and the number of each kind (each number links to its domain)</caption>'
+            f'{head}<tbody>{"".join(body)}</tbody></table></div>')
+
+
+def _domain_sections(view, media_of, notes):
+    anchor, coverage, out = _text(view["id"]), view["document"].get("coverage", []), []
+    for key, label in DOMAINS:
+        rows = [item for item in view["rows"] if item["domain"] == key]
+        checks = [item for item in coverage if item["domain"] == key]
+        out.append(f'<h5 id="{anchor}-{key}">{_text(label)}</h5>'
+                   f'<p class="meta">{_text(_state(_tally(rows, checks), checks))}. <a class="back" href="#quality-{anchor}">Back to the dashboard</a></p>'
+                   f"{_findings_html(rows, media_of, notes)}")
+    return "".join(out)
+
+
+def _checks_html(coverage):
+    names, not_done = dict(DOMAINS), [item for item in coverage if item["status"] not in DONE and item["status"] != "human_required"]
+    if not not_done:
+        return "<p>None. Every check was measured or does not apply to this file.</p>"
+    return "<ul>" + "".join(f"<li>{_text(item['check'])} ({_text(names[item['domain']])}): {_text(item['status'].replace('_', ' '))}, "
+                            f"{'required' if item['required'] else 'optional'}. {_text(item.get('detail', ''))}</li>" for item in not_done) + "</ul>"
+
+
+def _human_html(coverage):
+    names, human = dict(DOMAINS), [item for item in coverage if item["status"] == "human_required"]
+    if not human:
+        return "<p>None recorded in this audit.</p>"
+    return "<ul>" + "".join(f"<li>{_text(item['check'])} ({_text(names[item['domain']])}). {_text(item.get('detail', ''))}</li>"
+                            for item in human) + "</ul>"
+
+
+def _covers(document):
+    if document.get("scope") != "linked":
+        return "Render file only: no link to a VEGAS revision"
+    links = document.get("links")
+    return "Linked to a VEGAS revision and region" + (f": {_value(links)}" if links else ", no link details recorded")
+
+
+def _audit_html(view, media_of, notes):
+    """One audit: its verdict and file, the summary of its measures and findings, the domains, what was not done, then each domain."""
+    document, target = view["document"], view["document"]["target"]
+    anchor, counts, name = _text(view["id"]), view["counts"], Path(target["path"]).name
+    measures = document.get("measures") if isinstance(document.get("measures"), dict) else {}
+    recipe = document.get("recipe") if isinstance(document.get("recipe"), dict) else {}
+    coverage = document.get("coverage", [])
+    not_done = [item for item in coverage if item["status"] not in DONE and item["status"] != "human_required"]
+    human = [item for item in coverage if item["status"] == "human_required"]
+    notices = []
+    if view["status"] == "changed":
+        now = view["now"]
+        how = ("same size and date, other content (its SHA-256 differs)" if all(now[key] == target[key] for key in now) else
+               f"now {now['bytes']:,} bytes, modified {_when(now['modified_ns'])}. "
+               f"It was measured with {target['bytes']:,} bytes, modified {_when(target['modified_ns'])}")
+        notices.append(f"The file changed on disk since it was measured: {how}. Its findings describe the file as measured, not this one.")
+    elif view["status"] == "gone":
+        notices.append("The audited file is not on disk any more. Its findings describe the file as measured.")
+    for page_id, reason in view["missing"]:
+        if view["remaining"] is None:
+            held = "The number of findings it held is not recorded."
+        elif len(view["missing"]) == 1:
+            held = f"It held {view['remaining']} finding(s)."
+        else:
+            held = f"The pages not shown hold {view['remaining']} finding(s) together."
+        notices.append(f"Findings page {page_id} {reason}, so its findings are not shown. {held}")
+    shown = f"{len(view['rows'])} shown" + ("" if view["total"] is None else f" of {view['total']} held")
+    pairs = [
+        ("File", f'<strong dir="auto">{_text(name)}</strong><br><span dir="auto">{_text(target["path"])}</span>'),
+        ("Measured file", _text(f"{target['bytes']:,} bytes, modified {_when(target['modified_ns'])}")),
+        ("On disk now", _text({"same": "the file measured", "changed": "changed since it was measured", "gone": "not on disk"}[view["status"]])),
+        ("Measured on", _text(document.get("created_utc", "not recorded"))),
+        ("Check version", _text(recipe.get("check_version", "not recorded"))),
+        ("Covers", _covers(document)),
+        ("Duration", _plain(measures.get("duration"), "s")),
+        ("Picture", f"{_plain(measures.get('width'))} x {_plain(measures.get('height'))}, {_plain(measures.get('fps'), 'fps')}, "
+                    f"{_plain(measures.get('frames'), 'frames')}"),
+        ("Integrated loudness", _plain(measures.get("integrated_lufs"), "LUFS")),
+        ("True peak", _plain(measures.get("true_peak_dbfs"), "dBFS")),
+        ("Audio end difference", _plain(measures.get("av_end_delta_seconds"), "s")),
+        ("Findings", f"{_count(counts, 'blocker')} blocker(s), {_count(counts, 'warning')} warning(s), "
+                     f"{_count(counts, 'info')} information, {shown}"),
+        ("Checks not done", f'<a href="#{anchor}-not-done">{len(not_done)}</a>'),
+        ("Human checks left", f'<a href="#{anchor}-human-left">{len(human)}</a>'),
+    ]
+    domains = dict(DOMAINS)
+    blockers = [item for item in view["rows"] if item["severity"] == "blocker"]
+    listed = "".join(f'<li><a href="#{_text(item["pid"])}">{_text(item["message"])}</a> <span class="meta">rank {item["n"]}, '
+                     f'{_text(domains[item["domain"]])}, {_text(item["code"])}</span></li>' for item in blockers)
+    parts = [f'<section id="quality-{anchor}" aria-labelledby="qh-{anchor}"><h3 id="qh-{anchor}">Audit of {_text(name)}</h3>',
+             f'<p class="verdict"><strong>{_text(VERDICTS.get(document.get("verdict"), "Verdict not recorded."))}</strong></p>']
+    parts += [f'<p class="notice">{_text(text)}</p>' for text in notices]
+    # Blockers come straight after the verdict: a reader sees them without scrolling past the domains and the checks.
+    unseen = counts["blocker"] - len(blockers) if isinstance(counts.get("blocker"), int) else 0
+    parts.append(f"<h4>Blockers</h4><ol>{listed}</ol>" if blockers else "" if unseen > 0 else
+                 f'<p>No blocker was measured among the {len(view["rows"])} finding(s) shown.</p>')
+    if unseen > 0:
+        parts.append(f'<p class="notice">{unseen} blocker(s) are on findings pages that cannot be shown.</p>')
+    parts.append(f"<h4>Summary</h4>{_dl(pairs)}")
+    parts.append(f"<h4>Domains</h4>{_domain_table(view)}")
+    parts.append(f'<h4 id="{anchor}-not-done">Checks not done</h4>{_checks_html(coverage)}')
+    parts.append(f'<h4 id="{anchor}-human-left">Human checks left</h4>{_human_html(coverage)}')
+    parts.append(f"<h4>Findings by domain</h4>{_domain_sections(view, media_of, notes)}</section>")
+    return "".join(parts)
+
+
+def _history_html(history):
+    rows = []
+    for item in history:
+        doc_id, document, info = _text(item["id"]), item["document"], item["info"]
+        link = f'<a href="../../documents/{doc_id}.json">Document</a>' if DOCUMENT_NAME.fullmatch(item["id"]) else "not linked"
+        if document is None:
+            cells = ("not read: modified outside CutBridge or unreadable", "not recorded", "not recorded")
+        else:
+            target = document["target"]
+            when = _when(target["modified_ns"])
+            cells = (f"{_text(Path(target['path']).name)}, {target['bytes']:,} bytes, modified {when}"
+                     + (f", superseded by {_text(info['superseded_by'])}" if "superseded_by" in info else ""),
+                     VERDICT_SHORT.get(document.get("verdict"), "not recorded"), _text(document.get("created_utc", "not recorded")))
+        rows.append(f"<tr><td>{doc_id}</td><td>{cells[2]}</td><td>{cells[0]}</td><td>{cells[1]}</td><td>{link}</td></tr>")
+    return (f'<details id="quality-history"{" open" if len(history) <= OPEN_UP_TO else ""}><summary>History: {len(history)} audit(s) not shown above</summary>'
+            '<div class="scroll"><table><caption>Audits not shown above: older versions of a file, superseded audits, and audits that cannot be read</caption>'
+            '<thead><tr><th scope="col">Audit</th><th scope="col">Measured on</th><th scope="col">File</th><th scope="col">Verdict</th>'
+            '<th scope="col">Document</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table></div></details>")
+
+
+def _quality_html(quality, media):
+    """The Quality part of the page: the dashboard and findings of each shown audit, then the history of the others."""
+    media_of = {}
+    for item in media:
+        if "finding" in item:
+            media_of.setdefault(item["finding"], []).append(item)
+    parts = ['<h2 id="sec-quality">Quality</h2>',
+             '<p class="meta">Quality audits measure each file against its limits, and list what could not be checked. '
+             "Opening this page approves nothing: a pass is a technical result, and the human checks stay with the user.</p>"]
+    if not quality["shown"]:
+        parts.append('<p class="notice">No audit can be shown: every audit here is history, superseded, modified outside CutBridge or unreadable.</p>')
+    parts += [_audit_html(view, media_of, quality["notes"]) for view in quality["shown"]]
+    if quality["history"]:
+        parts.append(_history_html(quality["history"]))
+    return "".join(parts)
+
+
+def write(ws, bridge, files=(), ids=None, stills=False):
+    """Write <workspace>/reports/NNNN/report.html with copies of `files` ({path, label?, finding?}) beside it; returns their paths.
+    ids names the quality audits to show (default: the latest of each file version); stills adds the frames around each finding."""
     sources = [absolute_path(item["path"], file=True, label=f"arguments.files[{index}].path") for index, item in enumerate(files)]
     for index, source in enumerate(sources):
         if source.suffix.lower() not in IMAGES + VIDEOS:
@@ -530,10 +979,12 @@ def write(ws, bridge, files=()):
     size = sum(source.stat().st_size for source in sources)
     if size > MAX_MEDIA_BYTES:
         raise ToolError(f"arguments.files: {size / 1e6:.0f} MB to copy, more than {MAX_MEDIA_BYTES / 1e6:.0f} MB. Pass evidence clips instead of full renders.")
-    names = [f"{index:02d}{source.suffix.lower()}" for index, source in enumerate(sources, 1)]
-    media = [{"name": name, "id": f"m-{index:02d}", "path": str(source), "label": item.get("label") or source.name}
-             for index, (name, source, item) in enumerate(zip(names, sources, files), 1)]
-    page, documents = _page(ws, bridge, media)
+    quality = _quality(ws, bridge, ids)
+    for index, item in enumerate(files):
+        if item.get("finding") is not None and item["finding"] not in quality["finding_of"]:
+            raise ToolError(f"arguments.files[{index}].finding: {item['finding']} is not a finding of an audit this report shows "
+                            "(name its audit in ids).")
+    labels, pids = [item.get("label") or source.name for item, source in zip(files, sources)], [item.get("finding") for item in files]
     reports = ws.folder / "reports"
     reports.mkdir(exist_ok=True)
     number = max((int(path.name) for path in reports.iterdir() if re.fullmatch(r"\d{4,6}", path.name)), default=0) + 1
@@ -547,22 +998,20 @@ def write(ws, bridge, files=()):
         except FileExistsError:
             number += 1
     try:
-        try:
-            cache = bridge.media_cache()
-        except ToolError:
-            cache = None
-        for name, source in zip(names, sources):
-            destination = target / name
-            if cache is not None and inside_dir(source, cache):
-                try:
-                    os.link(source, destination)   # cache entries are immutable: zero extra bytes on the same volume, and safe across cache pruning
-                    continue
-                except OSError:
-                    pass
-            shutil.copyfile(source, destination)
+        cache, cache_error = _cache(bridge)
+        # Caller files are copied before any sheet is made: making a sheet may prune the cache, and a caller file can be a cache entry.
+        entries = [{"name": _place(source, target, index, cache), "path": str(source), "label": label, "pid": pid}
+                   for index, (source, label, pid) in enumerate(zip(sources, labels, pids), 1)]
+        if stills:
+            made = _stills(quality, len(sources), size, cache, cache_error, lambda sheet, index: _place(sheet, target, index, cache))
+            entries += [{"name": item["name"], "path": str(item["path"]), "label": item["label"], "pid": item["pid"]} for item in made]
+            size += sum(item["bytes"] for item in made)
+        media = [{"name": entry["name"], "id": f"m-{index:02d}", "path": entry["path"], "label": entry["label"],
+                  **({"finding": entry["pid"]} if entry["pid"] else {})} for index, entry in enumerate(entries, 1)]
+        page, documents = _page(ws, bridge, media, quality if quality["present"] else None)
         (target / "report.html").write_text(page, "utf-8", newline="\n")
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)   # this call created it
         raise
-    return {"path": str(target / "report.html"), "documents": documents, "media": [str(target / name) for name in names],
+    return {"path": str(target / "report.html"), "documents": documents, "media": [str(target / entry["name"]) for entry in entries],
             "bytes": size + len(page.encode("utf-8")), "next": "Give the user this path to open in a browser. It is their view of the workspace, not an approval."}

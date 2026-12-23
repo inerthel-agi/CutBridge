@@ -157,9 +157,10 @@ if (Test-Path -LiteralPath $destinationPath) {
     New-Item -ItemType Directory -Path $backupDirectory -Force | Out-Null
     $backupPath = Join-Path $backupDirectory ('connector-backup-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfff') + 'Z.dll')
     Copy-Item -LiteralPath $destinationPath -Destination $backupPath
-    # Keep the five most recent backups; older ones only accumulate.
+    # Keep the five most recent backups; older ones only accumulate. Names without a UTC time come from early versions: they are
+    # the oldest, whatever their letters (sorted by name alone, five of them deleted the backup just made).
     Get-ChildItem -LiteralPath $backupDirectory -Filter 'connector-backup-*.dll' -File |
-        Sort-Object Name -Descending | Select-Object -Skip 5 | Remove-Item
+        Sort-Object { $_.Name -match '^connector-backup-\d{8}T\d{9}Z\.dll$' }, Name -Descending | Select-Object -Skip 5 | Remove-Item
 }
 $temporaryPath = $destinationPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
 $installedDllHash = $null

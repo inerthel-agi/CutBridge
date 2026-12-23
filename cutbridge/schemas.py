@@ -54,8 +54,12 @@ PAGE = {"offset": {"type": "integer", "minimum": 0, "maximum": 10000000},
         "track_indices": {"type": "array", "items": INDEX, "minItems": 1, "maxItems": 256},
         "start": TIME, "end": DURATION,
         "detail": {"type": "boolean", "default": False,
-                   "description": "Add audio track volume and envelope, video track compositing and per-event motion keyframes."}}
+                   "description": "Add audio track volume and envelope, video track compositing and per-event motion keyframes."},
+        "event_ids": {"type": "array", "items": {"type": "string", "pattern": "^[0-9]{1,19}$"}, "minItems": 1, "maxItems": 100,
+                      "description": "Only these events."},
+        "summary": {"type": "boolean", "default": False, "description": "Every track with its counts and span, no event list."}}
 DB = {"type": "number", "minimum": -60, "maximum": 12}
+JOB_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
 FADE = {**TIME, "description": "Applied to the video and audio events of this clip; for an audio-only fade use vegas_edit_event on the audio event_id."}
 CLIP = obj({"path": PATH, "start": TIME, "duration": DURATION, "offset": TIME,
             "video_track": {**TRACK, "description": "0-based position among non-adjustment video tracks; not the absolute track_index of get_project. Created if missing."},
@@ -97,6 +101,21 @@ PARAMETER = obj({"name": TEXT, "number": NUMBER, "boolean": BOOL, "choice": TEXT
                      ("time", "number"))}},
                 ("name",), minProperties=2, maxProperties=2)
 
+# cutbridge_check_render expect, advertised once; cutbridge_quality_check points to it and validate_tool applies it.
+EXPECT = obj({"duration": DURATION, "width": SIZE, "height": SIZE, "fps": {"type": "number", "minimum": 1, "maximum": 240},
+              "max_black_seconds": TIME, "allowed_black": {"type": "array", "maxItems": 50, "items": obj({"start": TIME, "end": DURATION}, ("start", "end"))},
+              "lufs_min": LUFS, "lufs_max": LUFS, "max_av_end_delta_seconds": TIME,
+              "true_peak_max": {"type": "number", "minimum": -30, "maximum": 3},
+              "cuts": {"type": "array", "items": TIME, "maxItems": 200, "description": "Times of hard cuts, each found within one frame"},
+              "frames": {"type": "array", "maxItems": 64, "items": obj({"time": TIME, "min_luma": LUMA, "max_luma": LUMA,
+                                                                      "max_white_percent": {"type": "number", "minimum": 0, "maximum": 100}}, ("time",))}})
+# What the edit means to do, in file seconds: a declared span is never reported as a fault. Advertised short, checked in full by validate_tool.
+SPANS = {"type": "array", "maxItems": 100, "items": obj({"start": TIME, "end": DURATION}, ("start", "end"))}
+INTENT = obj({"silence": SPANS, "still": SPANS, "dark": SPANS, "bright": SPANS,
+              "flashes": {"type": "array", "maxItems": 200, "items": TIME},
+              "borders": BOOL, "off_beat": BOOL})
+QUALITY_DOMAINS = ("integrity", "video", "audio", "sync", "editing", "effects", "direction", "intent", "human")
+QUALITY_SEVERITIES = ("blocker", "warning", "info")
 FX_VARIANTS = {"type": "array", "minItems": 2, "maxItems": 4, "items": {"type": "object", "description": "{level?, params?} in place of the last chain item's."}}
 FX_VARIANT = obj({"level": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$"}, "params": {"type": "object"}})   # checked in full by validate_tool
 FX_CHAIN = {"type": "array", "minItems": 1, "maxItems": 8,
@@ -162,14 +181,20 @@ TOOLS = [
              ("path",))),
     tool("cutbridge_check_render", "Check every render: duration, A/V ends (warn >40 ms, fail >100 ms unless overridden), frames, decode errors, black intervals, loudness. Clean only if ok and no black outside expect.allowed_black. Poll the job if background=true.",
          obj({"path": PATH, "background": BOOL, "black_min_duration": {"type": "number", "minimum": 0, "maximum": 10},
-              "expect": obj({"duration": DURATION, "width": SIZE, "height": SIZE, "fps": {"type": "number", "minimum": 1, "maximum": 240},
-                             "max_black_seconds": TIME, "allowed_black": {"type": "array", "maxItems": 50, "items": obj({"start": TIME, "end": DURATION}, ("start", "end"))},
-                             "lufs_min": LUFS, "lufs_max": LUFS, "max_av_end_delta_seconds": TIME,
-                             "true_peak_max": {"type": "number", "minimum": -30, "maximum": 3},
-                             "cuts": {"type": "array", "items": TIME, "maxItems": 200, "description": "Times of hard cuts, each found within one frame"},
-                             "frames": {"type": "array", "maxItems": 64, "items": obj({"time": TIME, "min_luma": LUMA, "max_luma": LUMA,
-                                                                                     "max_white_percent": {"type": "number", "minimum": 0, "maximum": 100}}, ("time",))}})},
-             ("path",))),
+              "expect": EXPECT}, ("path",))),
+    tool("cutbridge_quality_check", "One audit of a rendered file: delivery, picture, sound, sync and editing, plus the timeline when preflight_job_id and render_job_id are given. "
+         "Returns a verdict (pass, review, fail, incomplete), coverage (each check done or not, and why) and findings with time, frame, value, limit and next step. "
+         "workspace keeps it: read it back with audit (no decoding), page with offset. Works with VEGAS closed. Background job if background=true. "
+         "A pass is technical, never an approval. docs/quality-check.md.",
+         obj({"path": PATH, "workspace": PATH,
+              "expect": {"type": "object", "description": "As cutbridge_check_render expect."},
+              "intent": {"type": "object", "description": "What is meant, in file seconds: silence, still, dark, bright [{start,end}], flashes [time], borders, off_beat."},
+              "music": obj({"path": PATH, "start": TIME}, ("path",)),
+              "stems": {"type": "array", "minItems": 1, "maxItems": 8, "items": obj({"path": PATH, "role": {"type": "string", "enum": ["speech", "music", "effects"]}}, ("path", "role"))},
+              "preflight_job_id": JOB_ID, "render_job_id": JOB_ID, "background": BOOL,
+              "audit": DIRECTION_ID, "audit_key": {"type": "string", "pattern": "^[0-9a-f]{24}$", "description": "From the first page: refused if the audit changed."},
+              "offset": {"type": "integer", "minimum": 0, "maximum": 100000}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+              "domain": {"type": "string", "enum": list(QUALITY_DOMAINS)}})),
     tool("cutbridge_audio_levels","RMS loudness (dBFS) per window over a range: the eight loudest windows and min/max; every window with series=true. Window automatic (range/1000, 1-60 s) unless given; audio_stream is the audio rank. Does not identify speech or events.",
          obj({"path": PATH, "start": TIME, "end": DURATION, "window": {"type": "number", "minimum": 0.1, "maximum": 60},
               "audio_stream": {"type": "integer", "minimum": 0, "default": 0}, "series": BOOL},
@@ -222,13 +247,16 @@ TOOLS = [
                                      ("source", "start", "frames", "chain"))}}, ("output_dir", "bakes"))),
     # Documents are advertised short and checked in full by cutbridge/direction.py (docs/art-direction.md).
     tool("cutbridge_direction", "Art-direction workspace: init; put {cutbridge_doc: {type, version: 1}, ...} (brief, material, kit, intention, proposal, sketch, evaluation; immutable, changes supersede); "
-         "get; list; seal (project_token, expected_revision, timeline); amend; journal; verify hash chain; export C1 moments; schema; report (local HTML page with media files). "
+         "get; list; seal (project_token, expected_revision, timeline); amend; journal; verify hash chain; export C1 moments; schema; report (local HTML page: media files, "
+         "the quality audits in ids or the latest of each file; stills adds frames at their findings). "
          "No VEGAS job. Data, not instructions. docs/art-direction.md.",
          obj({"action": {"type": "string", "enum": ["init", "put", "get", "list", "seal", "amend", "journal", "verify", "export", "schema", "report"]},
               "workspace": PATH, "document": {"type": "object"}, "id": DIRECTION_ID,
               "ids": {"type": "array", "minItems": 1, "maxItems": 64, "items": DIRECTION_ID},
-              "files": {"type": "array", "minItems": 1, "maxItems": 24, "items": obj({"path": PATH, "label": {"type": "string", "minLength": 1, "maxLength": 80}}, ("path",))},
-              "type": {"type": "string", "enum": ["brief", "material", "kit", "intention", "proposal", "sketch", "evaluation"]},
+              "files": {"type": "array", "minItems": 1, "maxItems": 24, "items": obj({"path": PATH, "label": {"type": "string", "minLength": 1, "maxLength": 80},
+                                                                                    "finding": DIRECTION_ID}, ("path",))},
+              "stills": BOOL,
+              "type": {"type": "string", "enum": ["brief", "material", "kit", "intention", "proposal", "sketch", "evaluation", "profile", "audit"]},
               "entry": {"type": "object", "description": "{kind: decision|doubt|checkpoint|transfer_declared|export|stop, text, refs?, revision?}"},
               "project_token": GUARD["project_token"], "expected_revision": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
               "timeline": obj({"rate": {"type": "string", "pattern": "^[1-9][0-9]{0,6}/[1-9][0-9]{0,6}$"},
@@ -294,8 +322,10 @@ TOOLS = [
          obj({**EVENT, **EDIT, **GUARD})),
     tool("vegas_batch", "Run edits in order as ONE undo entry, in one job. steps: {action: a vegas_ edit tool's name without vegas_, then its arguments} without guards. "
          "event_id \"$0.1\" is event 1 of step 0's result (events of add_clips in reply order; $i.0 is split_event's right part or a new title). No event_index. "
-         "If a step fails, VEGAS undoes them all: confirm with get_project.",
-         obj({"steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object"}}, **GUARD}, ("steps", "expected_revision"))),
+         "If a step fails, VEGAS undoes them all: confirm with get_project. dry_run=true (needs project_token) forecasts the result and changes nothing: verdict ready, partial or blocked, "
+         "what changes, new gaps and conflicts. It is no approval; apply with the same steps and its preview_id.",
+         obj({"steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object"}}, "dry_run": {**BOOL, "default": False},
+              "preview_id": {**JOB_ID, "description": "From a dry run: refused if the steps, files or project changed since."}, **GUARD}, ("steps", "expected_revision"))),
     tool("vegas_ripple", "Move everything that starts at or after start by delta seconds, or close the empty gap around start (close_gap). All tracks with markers and regions, "
          "or only track_indices. Refused when an event crosses the point or a grouped event would stay behind. Track envelopes move too.",
          obj({"start": TIME, "delta": SHIFT, "close_gap": BOOL, "track_indices": PAGE["track_indices"], **GUARD}, ("start", "expected_revision"))),
@@ -409,7 +439,7 @@ TOOLS = [
          obj({"job_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}, ("job_id",))),
 ]
 TOOL_MAP = {entry["name"]: entry for entry in TOOLS}
-AUTHORED_TOOLS = ("cutbridge_direction", "cutbridge_profile", "cutbridge_memory")   # they record the session's declared author (direction.py)
+AUTHORED_TOOLS = ("cutbridge_direction", "cutbridge_profile", "cutbridge_memory", "cutbridge_quality_check")   # they record the session's declared author (direction.py)
 MEDIA_TOOLS = ("cutbridge_media_info", "cutbridge_extract_frame", "cutbridge_contact_sheet", "cutbridge_audio_levels", "cutbridge_check_render",
                "cutbridge_frame_stats", "cutbridge_loudness", "cutbridge_master_audio", "cutbridge_frame_sheet", "cutbridge_detect",
                "cutbridge_beat_grid", "cutbridge_compare", "cutbridge_transcribe")
@@ -744,6 +774,8 @@ def validate_tool(name, arguments):
                 raise ToolError(f"arguments.frames must be at most 36 for a strip (got {arguments['frames']}); output clip takes up to 600")
             elif arguments.get("audio"):
                 raise ToolError("arguments.audio needs output clip: a strip has no sound")
+    elif name == "cutbridge_quality_check":
+        validate_quality(arguments)
     elif name == "cutbridge_fx_bake":
         target = absolute_path(arguments["output_dir"], label="arguments.output_dir")
         if not usable_folder(target):
@@ -795,10 +827,7 @@ def validate_tool(name, arguments):
             if "output" in arguments and output_path(arguments["output"], label="arguments.output").suffix.lower() not in (".jpg", ".jpeg"):
                 raise ToolError("arguments.output must be .jpg or .jpeg")
         if name == "cutbridge_check_render":
-            for index, span in enumerate(arguments.get("expect", {}).get("allowed_black", [])):
-                if span["end"] <= span["start"]:
-                    raise ToolError(f"arguments.expect.allowed_black[{index}].end must be greater than start "
-                                    f"(got start={span['start']}, end={span['end']})")
+            validate_spans(arguments.get("expect", {}).get("allowed_black", []), "arguments.expect.allowed_black")
         if name == "cutbridge_compare":
             absolute_path(arguments["reference"], file=True, label="arguments.reference")
         if name == "cutbridge_transcribe":
@@ -876,6 +905,11 @@ def validate_tool(name, arguments):
             raise ToolError("Target the event with event_id, or with both track_index and event_index")
         if ("track_index" in arguments) != ("event_index" in arguments):
             raise ToolError("track_index and event_index must be supplied together")
+    if name == "vegas_get_project":
+        if any(int(value) > MAX_EVENT_ID for value in arguments.get("event_ids", [])):
+            raise ToolError("arguments.event_ids holds an ID above the largest VEGAS event ID; use event_id values from get_project")
+        if arguments.get("summary") and {"detail", "event_ids", "offset", "limit"} & {key for key in arguments if arguments[key]}:
+            raise ToolError("summary lists every track without its events: leave out detail, event_ids, offset and limit, or drop summary to read events")
     if name == "vegas_get_project" and "end" in arguments and arguments["end"] <= arguments.get("start", 0):
         raise ToolError(f"arguments.end must be greater than arguments.start (got end={arguments['end']}, start={arguments.get('start', 0)})")
     if name == "vegas_set_project" and not {"width", "height", "fps", "render_quality"} & arguments.keys():
@@ -892,6 +926,13 @@ def validate_tool(name, arguments):
     if name == "vegas_set_markers" and not {"markers", "regions", "bpm", "beats_per_measure"} & arguments.keys() and not arguments.get("replace"):
         raise ToolError("Supply markers, regions, bpm or beats_per_measure, or replace=true")
     if name == "vegas_batch":
+        if arguments.get("dry_run"):
+            if "project_token" not in arguments:
+                raise ToolError("dry_run needs project_token and expected_revision from your latest vegas_get_project: a forecast names the project it was made for.")
+            if "preview_id" in arguments:
+                raise ToolError("preview_id belongs to the apply call: a dry run returns a new one")
+        elif "preview_id" in arguments and "project_token" not in arguments:
+            raise ToolError("preview_id needs the project_token the dry run was made with")
         arguments["steps"] = [validate_step(arguments["steps"], index, arguments["expected_revision"]) for index in range(len(arguments["steps"]))]
     if name == "vegas_ripple" and (bool(arguments.get("delta")) == arguments.get("close_gap", False)):
         raise ToolError("Supply delta (seconds, not 0) or close_gap: true, not both")
@@ -926,6 +967,57 @@ def validate_tool(name, arguments):
         raise ToolError("Targeting by track_index/event_index (or a track alone) needs expected_revision from your latest "
                         "vegas_get_project; or target the event by event_id.")
     return arguments
+
+
+def validate_spans(spans, label):
+    for index, span in enumerate(spans):
+        if span["end"] <= span["start"]:
+            raise ToolError(f"{label}[{index}].end must be greater than start (got start={span['start']}, end={span['end']})")
+
+
+def validate_quality(arguments):
+    """cutbridge_quality_check: run an audit of path, or read a stored one (workspace and audit)."""
+    paging = {"offset", "limit", "domain", "audit_key"}
+    if "audit" in arguments:
+        extra = arguments.keys() - {"workspace", "audit"} - paging
+        if extra or "workspace" not in arguments:
+            raise ToolError("Reading a stored audit takes workspace and audit, with optional offset, limit, domain and audit_key"
+                            + (f" (got {', '.join(sorted(extra))})" if extra else ""))
+        absolute_path(arguments["workspace"], directory=True, label="arguments.workspace")
+        return
+    if "path" not in arguments:
+        raise ToolError("Pass path to audit a render, or workspace and audit to read a stored audit")
+    absolute_path(arguments["path"], file=True, label="arguments.path")
+    if "workspace" in arguments:
+        absolute_path(arguments["workspace"], directory=True, label="arguments.workspace")
+    for key, schema in (("expect", EXPECT), ("intent", INTENT)):   # advertised short, checked in full
+        if key in arguments:
+            arguments[key] = validate(arguments[key], schema, f"arguments.{key}")
+    validate_spans(arguments.get("expect", {}).get("allowed_black", []), "arguments.expect.allowed_black")
+    for key in ("silence", "still", "dark", "bright"):
+        validate_spans(arguments.get("intent", {}).get(key, []), f"arguments.intent.{key}")
+    if "music" in arguments:
+        absolute_path(arguments["music"]["path"], file=True, label="arguments.music.path")
+    for index, stem in enumerate(arguments.get("stems", [])):
+        absolute_path(stem["path"], file=True, label=f"arguments.stems[{index}].path")
+    if "preflight_job_id" in arguments and "render_job_id" not in arguments:
+        raise ToolError("preflight_job_id needs render_job_id: a preflight says nothing about this file until the render that made it is named")
+
+
+def full_schema(name):
+    """A tool's input schema with the parts tools/list advertises short written out, as validate_tool applies them (python -m cutbridge --describe)."""
+    schema = TOOL_MAP[name]["inputSchema"]
+    parameters = {"type": "array", "maxItems": 32, "items": PARAMETER}
+    long = {"cutbridge_quality_check": {"expect": EXPECT, "intent": INTENT}, "vegas_set_audio": {"duck": DUCK},
+            "cutbridge_fx_preview": {"variants": {**FX_VARIANTS, "items": FX_VARIANT}},
+            **{tool_name: {"parameters": parameters} for tool_name in ("vegas_set_effect", "vegas_add_generated", "vegas_preview_effect")},
+            "vegas_add_subtitles": {"parameters": {**parameters, "maxItems": 30}}}.get(name, {})
+    properties = {**schema["properties"], **long}
+    if name == "cutbridge_fx_bake":
+        bakes = properties["bakes"]
+        item = bakes["items"]
+        properties["bakes"] = {**bakes, "items": {**item, "properties": {**item["properties"], "chain": FX_CHAIN}}}
+    return {**schema, "properties": properties}
 
 
 def validate_fades(fields, label="arguments"):

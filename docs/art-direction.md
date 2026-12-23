@@ -54,7 +54,7 @@ Every call passes `action` and `workspace`.
 | `journal` | `entry` | Appends `{kind, text, refs?, revision?}`; `kind` is `decision`, `doubt`, `checkpoint`, `transfer_declared`, `export` or `stop` |
 | `verify` | — | Checks the chain, the head copy and every document; reports, never repairs. Also gives `coherence` (Recipes and variants below) |
 | `export` | `ids` | C1 Moment forms for material items |
-| `report` | `files`? | Writes a local HTML page of the workspace, with copies of the pictures and clips given (Report below) |
+| `report` | `files`?, `ids`?, `stills`? | Writes a local HTML page of the workspace, with copies of the pictures and clips given (Report below) |
 | `schema` | `type` | The schema a document of that type is written with (`schema`), its `version`, and the `server_fields` the server adds; the workspace is checked as a path and never opened |
 
 ## Documents
@@ -352,6 +352,13 @@ A finding cites what an evaluator reads on screen: `{kind: "frame", ref:
 writes `reports/NNNN/report.html` in the workspace and copies `files` beside it
 (`[{path, label?}]`, at most 24 `.jpg`, `.png`, `.mp4`, `.m4v` or `.webm`, 512 MB in
 all): evidence packs are pruned from the cache, their copies are not. The page shows the media first, then the compared pairs side by side (each sketch's copy, its preference below), then the current documents: each finding links to its evidence (a copy by its `files` label, a measure by its profile id); each look kit shows its targets against the measures, under the name of the file measured; each profile names its file, with the size and date it had when measured, and shows its edit on one time axis (one block per shot with alternating tones and a title; above 400 shots, consecutive shots are grouped in equal counts; the intention's sequences; loudness on a fixed -40 to 0 LUFS scale, lower values at the floor; motion on a fixed 0 to 40 scale); then the checks of the conventions and the journal. Measures, Material and Journal are collapsible; a list of more than 12 items starts closed. Replaced versions stay in the workspace, not on the page. The page's only style values are heights and flex grows formatted by the server from numbers, and colours that pass a `#rrggbb` check: no script, no chart drawn from text.
+
+Quality audits kept in the workspace ([quality check](quality-check.md)) come first: the verdict, the file and whether it is still the one
+measured, a table of the domains, the checks that were not made, the human checks left, then the findings by domain with file and
+project times. More than one finding of a kind starts closed, except that every blocker is also listed at the top. The latest audit of
+each version of a file is shown; `ids` chooses others. A file entry can name the finding it illustrates (`finding: "<audit>_q3"`). `stills: true`
+adds the frames before, at and after a finding, taken from the file while it is still the one measured, within the same 24 files.
+Printing keeps closed groups closed and says so.
 
 The page holds no script and loads nothing from a network; text from documents
 and file names is shown as text. It returns a path, whatever `media_transfer`

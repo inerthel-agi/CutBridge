@@ -2,8 +2,8 @@
 param(
     # Empty = detect (CUTBRIDGE_VEGAS_APP, retail path, Steam libraries).
     [string]$VegasAppPath = '',
-    # Run only the checks that need no VEGAS installation (Protocol, Session and Rules); the
-    # mailbox checks are reported as SKIPPED.
+    # Run only the checks that need no VEGAS installation (Protocol, Session, Rules and Forecast);
+    # the mailbox checks are reported as SKIPPED.
     [switch]$OfflineOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -46,6 +46,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Rules test harness compilation failed.' }
 & $rulesExecutable
 if ($LASTEXITCODE -ne 0) { throw 'Rules checks failed.' }
 $results['Rules'] = 'PASS'
+
+# The vegas_batch forecast: plain values and the same step rules as the edits, no VEGAS DLL.
+$previewExecutable = Join-Path $testDirectory 'PreviewTests.exe'
+$previewSources = @('OutputRules.cs', 'Protocol.cs', 'StepRules.cs', 'Preview.cs', 'PreviewTests.cs') | ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
+& $compilerPath /nologo /target:exe /platform:x64 /reference:System.Web.Extensions.dll "/out:$previewExecutable" @previewSources
+if ($LASTEXITCODE -ne 0) { throw 'Forecast test harness compilation failed.' }
+& $previewExecutable
+if ($LASTEXITCODE -ne 0) { throw 'Forecast checks failed.' }
+$results['Forecast'] = 'PASS'
 
 if (-not $apiPath) {
     $results['Mailbox'] = 'SKIPPED'
@@ -101,7 +110,7 @@ print(target)
         }
         if (-not $fixturePath) { Write-Output 'NOTE: Python fixture not generated; the .NET filename check is not exercised.' }
         $mailboxExecutable = Join-Path $testDirectory 'MailboxTests.exe'
-        $mailboxSources = @('Actions.cs', 'OutputRules.cs', 'Bridge.cs', 'Protocol.cs', 'MailboxTests.cs') |
+        $mailboxSources = @('Actions.cs', 'OutputRules.cs', 'StepRules.cs', 'Preview.cs', 'Bridge.cs', 'Protocol.cs', 'MailboxTests.cs') |
             ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
         & $compilerPath /nologo /target:exe /platform:x64 /main:CutBridge.VegasConnector.MailboxTests "/reference:$apiPath" /reference:System.Web.Extensions.dll "/out:$mailboxExecutable" @mailboxSources
         if ($LASTEXITCODE -ne 0) { throw 'Mailbox test harness compilation failed.' }

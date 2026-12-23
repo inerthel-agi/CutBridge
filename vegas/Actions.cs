@@ -33,7 +33,16 @@ namespace CutBridge.VegasConnector
         private string checkedRevision;
         // Batch only: the IDs of the events the running step makes, in reply order (null outside a batch).
         private List<long> produced;
-        private void Produce(TrackEvent ev) { if (produced != null) produced.Add(ev.EventID); }
+        private void Produce(TrackEvent ev)
+        {
+            if (produced == null) return;
+            produced.Add(ev.EventID);
+            if (known != null) known[ev.EventID] = ev;
+        }
+        // Batch only: events by ID, so that 64 steps do not each walk a long timeline. An entry is checked before it is used.
+        private Dictionary<long, TrackEvent> known;
+        // One redraw per job: a batch does it once after its last step (measured with 64 steps on 1536 events: docs/verification.md).
+        private void Refresh() { if (openBlocks == 0) vegas.UpdateUI(); }
         private static double Seconds(Timecode value) { return value.ToMilliseconds() / 1000.0; }
         // Numbers in messages: invariant, so a French Windows does not print "0,71".
         private static string N(double value) { return OutputRules.N(value); }
@@ -64,7 +73,7 @@ namespace CutBridge.VegasConnector
             "split_event", "delete_event", "set_audio", "set_event_speed", "set_event_motion", "add_effect", "remove_effect", "set_effect",
             "set_markers", "add_generated", "snapshot", "preflight", "preview_effect", "new_project", "open_project", "replace_media",
             "set_event_velocity", "set_track_motion", "add_adjustment_track", "set_captions", "add_subtitles", "generate_proxies",
-            "set_transition", "undo_last", "save_project", "render", "batch", "ripple"
+            "set_transition", "undo_last", "save_project", "render", "batch", "ripple", "preview_batch"
         };
 
         private static double Linear(double db) { return OutputRules.Linear(db); }
@@ -119,6 +128,8 @@ namespace CutBridge.VegasConnector
             Protocol.EnsureFresh(expires);
             string token = Protocol.TakeOptional(p, "project_token");
             string expected = Protocol.TakeOptional(p, "expected_revision");
+            if (action == "preview_batch" && (token == null || expected == null))
+                throw new ArgumentException("preview_batch needs project_token and expected_revision: a forecast names the project it was made for. Nothing was changed.");
             if (token != null && token != session.ProjectToken)
                 throw new ArgumentException("The open project changed since this command was prepared (project_token mismatch). Nothing was changed; inspect get_project again.");
             if (Writes(action) && session.RequestCreatedUtc < session.ProjectChangedUtc)
@@ -148,6 +159,7 @@ namespace CutBridge.VegasConnector
                 case "add_generated": result = AddGenerated(p, expires); break;
                 case "snapshot": return Snapshot(p, expires);
                 case "preflight": return Preflight(p);
+                case "preview_batch": return PreviewBatch(p);
                 case "preview_effect": return PreviewEffect(p, expires);
                 case "new_project": return NewProject(p, expires);
                 case "open_project": return OpenProject(p, expires);
@@ -357,8 +369,14 @@ namespace CutBridge.VegasConnector
 
         private object GetProject(Dictionary<string, object> p)
         {
-            Protocol.Keys(p, "offset", "limit", "track_indices", "start", "end", "detail");
-            bool detail = Protocol.Boolean(p, "detail", false);
+            Protocol.Keys(p, "offset", "limit", "track_indices", "start", "end", "detail", "event_ids", "summary");
+            bool detail = Protocol.Boolean(p, "detail", false), summary = Protocol.Boolean(p, "summary", false);
+            HashSet<long> wanted = null;
+            if (p.ContainsKey("event_ids"))
+            {
+                wanted = new HashSet<long>();
+                foreach (object raw in Protocol.Array(p, "event_ids", 100)) wanted.Add(Protocol.EventId(new Dictionary<string, object> { { "event_ids", raw } }, "event_ids"));
+            }
             int offset = Protocol.Integer(p, "offset", 0, Int32.MaxValue, 0);
             int limit = Protocol.Integer(p, "limit", 1, 500, 500);
             HashSet<int> filter = p.ContainsKey("track_indices") ? Protocol.Indices(p, "track_indices", 256) : null;
@@ -374,9 +392,18 @@ namespace CutBridge.VegasConnector
                 if (filter != null && !filter.Contains(track.Index)) continue;
                 if (tracks.Count >= 256) { tracksTruncated = true; continue; }
                 List<object> events = new List<object>(); int eventIndex = 0, trackMatched = 0;
+                double first = Double.MaxValue, last = 0;
                 foreach (TrackEvent ev in track.Events)
                 {
                     int index = eventIndex++;
+                    if (summary)
+                    {
+                        double begin = Seconds(ev.Start), stop = begin + Seconds(ev.Length);
+                        if (!Protocol.Overlaps(begin, stop - begin, from, to)) continue;
+                        trackMatched++; matched++; first = Math.Min(first, begin); last = Math.Max(last, stop);
+                        continue;
+                    }
+                    if (wanted != null && !wanted.Contains(ev.EventID)) continue;
                     if (!Protocol.Overlaps(Seconds(ev.Start), Seconds(ev.Length), from, to)) continue;
                     trackMatched++;
                     if (matched++ < offset || returned >= limit) continue;
@@ -413,6 +440,11 @@ namespace CutBridge.VegasConnector
                     { "event_count", track.Events.Count }, { "matched_events", trackMatched },
                     { "events_truncated", events.Count < trackMatched }, { "events", events }
                 };
+                if (summary)
+                {
+                    trackItem.Remove("events"); trackItem.Remove("events_truncated");
+                    trackItem["start"] = trackMatched == 0 ? null : (object)first; trackItem["end"] = trackMatched == 0 ? null : (object)last;
+                }
                 AudioTrack audioTrack = track as AudioTrack;
                 if (detail && audioTrack != null)
                 {
@@ -429,9 +461,9 @@ namespace CutBridge.VegasConnector
                 }
                 tracks.Add(trackItem);
             }
-            object next = matched > offset + returned ? (object)(offset + returned) : null;
+            object next = !summary && matched > offset + returned ? (object)(offset + returned) : null;
             Dictionary<string, object> markers = MarkersInfo(detail);
-            return new Dictionary<string, object>
+            Dictionary<string, object> reply = new Dictionary<string, object>
             {
                 { "path", project.FilePath }, { "duration", Seconds(project.Length) },
                 { "video", new Dictionary<string, object> { { "width", project.Video.Width }, { "height", project.Video.Height }, { "fps", project.Video.FrameRate },
@@ -442,6 +474,9 @@ namespace CutBridge.VegasConnector
                 { "truncated", next != null || tracksTruncated }, { "tracks_truncated", tracksTruncated },
                 { "project_token", session.ProjectToken }, { "revision", checkedRevision ?? Revision() }
             };
+            if (summary) reply["summary"] = true;
+            if (wanted != null && matched < wanted.Count) reply["events_not_found"] = wanted.Count - matched;
+            return reply;
         }
 
         // Track gain and optional volume automation. Values are read back from VEGAS after writing.
@@ -457,28 +492,12 @@ namespace CutBridge.VegasConnector
                 for (int i = 0; i < project.Tracks.Count; i++) if (project.Tracks[i] is AudioTrack) audioTracks.Add(i);
                 throw new ArgumentException(OutputRules.AudioTrackMessage(audioTracks));
             }
-            if (!p.ContainsKey("volume_db") && !p.ContainsKey("envelope")) throw new ArgumentException("Supply volume_db and/or envelope.");
-            double gainDb = p.ContainsKey("volume_db") ? Protocol.Number(p, "volume_db", -60, 12) : 0;
-            int duckIntervals = 0;
-            List<double[]> points = null;
-            if (p.ContainsKey("envelope"))
-            {
-                points = new List<double[]>(); double previous = -1, length = Seconds(project.Length);
-                bool trim = Protocol.Boolean(p, "trim_to_project", false);   // a ducking release may pass the end of the project
-                foreach (object raw in Protocol.Array(p, "envelope", 500))
-                {
-                    Dictionary<string, object> point = Protocol.Object(raw, "envelope point");
-                    Protocol.Keys(point, "time", "volume_db");
-                    double time = Protocol.Number(point, "time", 0, 2592000);
-                    string timeProblem = OutputRules.EnvelopeTimeProblem(time, previous, trim ? double.MaxValue : length);
-                    if (timeProblem != null) throw new ArgumentException(timeProblem);
-                    points.Add(new double[] { time, Protocol.Number(point, "volume_db", -60, 12) }); previous = time;
-                }
-                if (trim) points = OutputRules.TrimDuck(points, length, out duckIntervals);
-            }
+            AudioStep step = AudioStep.Parse(p, Seconds(project.Length));
+            double gainDb = step.GainDb;
+            int duckIntervals = step.DuckIntervals;
+            List<double[]> points = step.Points;
             Envelope existing = track.Envelopes.FindByType(EnvelopeType.Volume);
-            if (points != null && existing != null && existing.Points.Count > 0 && !Protocol.Boolean(p, "replace_envelope", false))
-                throw new ArgumentException("The track already has volume automation; pass replace_envelope=true to replace it.");
+            if (points != null && existing != null && existing.Points.Count > 0 && !step.Replace) throw new ArgumentException(AudioStep.NeedsReplace);
             List<Timecode> savedTimes = null; List<double> savedValues = null; List<CurveType> savedCurves = null;
             if (points != null && existing != null)
             {
@@ -562,7 +581,7 @@ namespace CutBridge.VegasConnector
                     throw new InvalidOperationException(OutputRules.RollbackFailureMessage(error.Message, rollbackErrors), error);
                 throw;
             }
-            vegas.UpdateUI();
+            Refresh();
             var receipt = new Dictionary<string, object>
             {
                 { "track_index", index }, { "volume", track.Volume }, { "volume_db", Db(track.Volume) }, { "volume_envelope", EnvelopeInfo(track) }
@@ -592,6 +611,15 @@ namespace CutBridge.VegasConnector
                 new VideoMotionVertex((float)(x + width), (float)(y + height)), new VideoMotionVertex((float)x, (float)(y + height)));
         }
 
+        // Anything but one keyframe on the whole source frame.
+        private static bool PanCropSet(VideoEvent ev, VideoStream stream)
+        {
+            VideoMotionKeyframes keys = ev.VideoMotion.Keyframes;
+            return !(keys.Count == 1 && keys[0].Rotation == 0
+                && Math.Abs(keys[0].TopLeft.X) < 0.5 && Math.Abs(keys[0].TopLeft.Y) < 0.5
+                && Math.Abs(keys[0].BottomRight.X - stream.Width) < 0.5 && Math.Abs(keys[0].BottomRight.Y - stream.Height) < 0.5);
+        }
+
         // Pan/crop as a source-pixel rectangle per keyframe (origin top-left). A rectangle larger than the
         // source shrinks it inside the frame; a smaller one crops and zooms. Time is relative to the event start.
         private object SetEventMotion(Dictionary<string, object> p, DateTime expires)
@@ -603,26 +631,12 @@ namespace CutBridge.VegasConnector
             VideoStream stream = ev.ActiveTake == null ? null : ev.ActiveTake.MediaStream as VideoStream;
             if (stream == null) throw new ArgumentException("Event has no video source take.");
             double duration = Seconds(ev.Length);
-            List<double[]> keys = new List<double[]>(); List<VideoKeyframeType> types = new List<VideoKeyframeType>(); double previous = -1;
-            foreach (object raw in Protocol.Array(p, "keyframes", 16))
-            {
-                Dictionary<string, object> key = Protocol.Object(raw, "keyframe");
-                Protocol.Keys(key, "time", "x", "y", "width", "height", "interpolation");
-                double time = Protocol.Number(key, "time", 0, 2592000);
-                string timeProblem = OutputRules.KeyframeTimeProblem(keys.Count, time, previous, duration);
-                if (timeProblem != null) throw new ArgumentException(timeProblem);
-                double width = Protocol.Number(key, "width", 1, 100000), height = Protocol.Number(key, "height", 1, 100000);
-                keys.Add(new double[] { time, Protocol.Number(key, "x", -100000, 100000), Protocol.Number(key, "y", -100000, 100000), width, height });
-                string name = key.ContainsKey("interpolation") ? Protocol.String(key, "interpolation") : "linear"; VideoKeyframeType type;
-                if (!Interpolations.TryGetValue(name, out type)) throw new ArgumentException("interpolation must be linear, hold, slow, fast, smooth or sharp.");
-                types.Add(type); previous = time;
-            }
+            Protocol.Required(p, "keyframes");
+            BoxStep step = BoxStep.Parse(p, 16, duration);
+            List<double[]> keys = step.Keys;
+            List<VideoKeyframeType> types = step.Interpolations.ConvertAll(delegate (string name) { return Interpolations[name]; });
             VideoMotionKeyframes existing = ev.VideoMotion.Keyframes;
-            bool untouched = existing.Count == 1 && existing[0].Rotation == 0
-                && Math.Abs(existing[0].TopLeft.X) < 0.5 && Math.Abs(existing[0].TopLeft.Y) < 0.5
-                && Math.Abs(existing[0].BottomRight.X - stream.Width) < 0.5 && Math.Abs(existing[0].BottomRight.Y - stream.Height) < 0.5;
-            if (!untouched && !Protocol.Boolean(p, "replace", false))
-                throw new ArgumentException("The event already has pan/crop; pass replace=true to replace it.");
+            if (PanCropSet(ev, stream) && !step.Replace) throw new ArgumentException("The event already has pan/crop; pass replace=true to replace it.");
             List<SavedMotionKeyframe> saved = new List<SavedMotionKeyframe>();
             foreach (VideoMotionKeyframe key in existing)
                 saved.Add(new SavedMotionKeyframe
@@ -705,7 +719,7 @@ namespace CutBridge.VegasConnector
                     throw new InvalidOperationException(OutputRules.RollbackFailureMessage(error.Message, rollbackErrors), error);
                 throw;
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = EventReceipt(ev);
             receipt["source_size"] = new int[] { stream.Width, stream.Height };
             receipt["project_size"] = new int[] { project.Video.Width, project.Video.Height };
@@ -1142,21 +1156,30 @@ namespace CutBridge.VegasConnector
                 throw new ArgumentException("'" + plugIn.Name + "' is not an OFX plug-in: its parameters cannot be read or set. Pass a preset (list_effects names them). Nothing was changed.");
         }
 
+        // What can be checked of an effect or a transition before it exists: the plug-in, its preset, its weight, the shape of its parameters.
+        private PlugInNode PlannedEffect(string kind, string name, string preset, object[] parameters, double duration, bool allowHeavy, out List<ParsedParameter> parsed)
+        {
+            PlugInNode plugIn = FindPlugIn(kind, name);
+            string heavy = OutputRules.HeavyEffect(plugIn.Name, project.Video.Height);
+            if (heavy != null && !allowHeavy) throw new ArgumentException(heavy);
+            if (preset != null && !PresetNames(plugIn.Presets).Contains(preset))
+                throw new ArgumentException((kind == "transition" ? "Transition '" : "Plug-in '") + plugIn.Name + "' has no preset '" + preset + "'. Call list_effects with "
+                    + (kind == "transition" ? "kind transition." : "its name."));
+            RefuseParametersOn(plugIn, parameters.Length);
+            parsed = ParseParameters(parameters, duration);
+            return plugIn;
+        }
+
         // Adds one video effect at the end of the target's chain.
         private object AddEffect(Dictionary<string, object> p, DateTime expires)
         {
             Protocol.Keys(p, "event_id", "track_index", "event_index", "plugin", "preset", "parameters", "allow_heavy");
             double duration; Dictionary<string, object> receipt; string kind;
             Effects effects = EffectTarget(p, out duration, out receipt, out kind);
-            PlugInNode plugIn = FindPlugIn(kind, Protocol.String(p, "plugin"));
-            string heavy = OutputRules.HeavyEffect(plugIn.Name, project.Video.Height);
-            if (heavy != null && !Protocol.Boolean(p, "allow_heavy", false)) throw new ArgumentException(heavy);
             string preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
-            if (preset != null && !PresetNames(plugIn.Presets).Contains(preset))
-                throw new ArgumentException("Plug-in '" + plugIn.Name + "' has no preset '" + preset + "'. Call list_effects with its name.");
-            object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
-            RefuseParametersOn(plugIn, parameters.Length);
-            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
+            List<ParsedParameter> parsed;
+            PlugInNode plugIn = PlannedEffect(kind, Protocol.String(p, "plugin"), preset, StepRules.OptionalArray(p, "parameters", 32), duration,
+                Protocol.Boolean(p, "allow_heavy", false), out parsed);
             Protocol.EnsureFresh(expires);
             Effect fx = null;
             int before = effects.Count;
@@ -1186,7 +1209,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             receipt["added_index"] = before;
             receipt["effects"] = EffectsInfo(effects, false);
             try { receipt["parameters"] = ParametersInfo(fx); }
@@ -1216,7 +1239,7 @@ namespace CutBridge.VegasConnector
             }
             if (!removed || effects.Count != countBefore - 1)
                 throw new InvalidOperationException("VEGAS did not remove " + name + " (effect count " + countBefore + " -> " + effects.Count + ").");
-            vegas.UpdateUI();
+            Refresh();
             receipt["effects"] = EffectsInfo(effects, false);
             return receipt;
         }
@@ -1226,34 +1249,19 @@ namespace CutBridge.VegasConnector
         // validated before applying the preset or writing any value; a runtime VEGAS failure on a later write still reports revision_after.
         private object SetEffect(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "event_id", "track_index", "event_index", "index", "plugin", "preset", "parameters", "generator", "include_shared", "text", "font", "size");
             if (Protocol.Boolean(p, "generator", false)) return SetGenerator(p, expires);
-            if (p.ContainsKey("include_shared") || p.ContainsKey("text") || p.ContainsKey("font") || p.ContainsKey("size"))
-                throw new ArgumentException("include_shared, text, font and size apply to generator: true. Nothing was changed.");
-            double duration; Dictionary<string, object> receipt; string kind;
-            Effects effects = EffectTarget(p, out duration, out receipt, out kind);
-            int index = Protocol.Integer(p, "index", 0, 1000, -1);
-            if (index < 0 || index >= effects.Count) throw new ArgumentException("Effect index out of range. Inspect get_project detail=true.");
-            string name = Protocol.String(p, "plugin");
-            Effect fx = effects[index];
-            if (fx.PlugIn == null || fx.PlugIn.Name != name)
-                throw new ArgumentException("Effect " + index + " is " + (fx.PlugIn == null ? "unknown" : fx.PlugIn.Name) + ", not " + name + ". Nothing was changed.");
-            string preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
-            if (preset != null && !PresetNames(fx.PlugIn.Presets).Contains(preset))
-                throw new ArgumentException("Plug-in '" + name + "' has no preset '" + preset + "'. Call list_effects with its name.");
-            object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
-            if (preset == null && parameters.Length == 0) throw new ArgumentException("Supply preset and/or parameters. Nothing was changed.");
-            RefuseParametersOn(fx.PlugIn, parameters.Length);
-            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
-            ValidateParametersFor(fx, parsed, duration);
+            Dictionary<string, object> receipt; Effects effects; string preset; List<ParsedParameter> parsed;
+            Effect fx = PlannedSetting(p, out receipt, out effects, out preset, out parsed);
+            int index = fx.Index;
             Protocol.EnsureFresh(expires);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge set effect"))
             {
-                if (preset != null) Step("applying preset " + preset, delegate { fx.Preset = preset; });
+                string chosen = preset;      // C# 5: a delegate cannot capture an out argument
+                if (chosen != null) Step("applying preset " + chosen, delegate { fx.Preset = chosen; });
                 ApplyParameters(fx, parsed);
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             receipt["index"] = index;
             receipt["effects"] = EffectsInfo(effects, false);
             try { receipt["parameters"] = ParametersInfo(fx); }
@@ -1261,14 +1269,64 @@ namespace CutBridge.VegasConnector
             return receipt;
         }
 
+        // set_effect up to its first write: only reads, shared with the forecast.
+        private Effect PlannedSetting(Dictionary<string, object> p, out Dictionary<string, object> receipt, out Effects effects, out string preset, out List<ParsedParameter> parsed)
+        {
+            Protocol.Keys(p, "event_id", "track_index", "event_index", "index", "plugin", "preset", "parameters", "generator", "include_shared", "text", "font", "size");
+            if (p.ContainsKey("include_shared") || p.ContainsKey("text") || p.ContainsKey("font") || p.ContainsKey("size"))
+                throw new ArgumentException("include_shared, text, font and size apply to generator: true. Nothing was changed.");
+            double duration; string kind;
+            effects = EffectTarget(p, out duration, out receipt, out kind);
+            int index = Protocol.Integer(p, "index", 0, 1000, -1);
+            if (index < 0 || index >= effects.Count) throw new ArgumentException("Effect index out of range. Inspect get_project detail=true.");
+            string name = Protocol.String(p, "plugin");
+            Effect fx = effects[index];
+            if (fx.PlugIn == null || fx.PlugIn.Name != name)
+                throw new ArgumentException("Effect " + index + " is " + (fx.PlugIn == null ? "unknown" : fx.PlugIn.Name) + ", not " + name + ". Nothing was changed.");
+            preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
+            if (preset != null && !PresetNames(fx.PlugIn.Presets).Contains(preset))
+                throw new ArgumentException("Plug-in '" + name + "' has no preset '" + preset + "'. Call list_effects with its name.");
+            object[] parameters = StepRules.OptionalArray(p, "parameters", 32);
+            if (preset == null && parameters.Length == 0) throw new ArgumentException("Supply preset and/or parameters. Nothing was changed.");
+            RefuseParametersOn(fx.PlugIn, parameters.Length);
+            parsed = ParseParameters(parameters, duration);
+            ValidateParametersFor(fx, parsed, duration);
+            return fx;
+        }
+
         // Changes an event's generated media in place (a title's text and style, a solid colour): its length, fades, effects,
         // pan/crop and the parameters not named stay. A media several events show is refused unless include_shared, since the
         // change shows on all of them. All parameters are validated before applying the preset, text or any parameter.
         private object SetGenerator(Dictionary<string, object> p, DateTime expires)
         {
+            VideoEvent ev; string preset, rtf; List<string> shared; List<ParsedParameter> parsed;
+            Effect generator = PlannedGenerator(p, out ev, out preset, out rtf, out shared, out parsed);
+            string name = generator.PlugIn.Name;
+            Protocol.EnsureFresh(expires);
+            using (UndoGuard undo = new UndoGuard(this, "CutBridge set generator"))
+            {
+                // In add_generated's order: the preset, then the text, then the named parameters.
+                string chosen = preset;
+                if (chosen != null) Step("applying preset " + chosen, delegate { generator.Preset = chosen; });
+                if (rtf != null) ApplyParameter(generator, TextParameter(rtf));
+                ApplyParameters(generator, parsed);
+                undo.Commit();
+            }
+            Refresh();
+            Dictionary<string, object> receipt = EventReceipt(ev);
+            receipt["generator"] = name; receipt["shared_by"] = shared; receipt["shared_events"] = shared.Count;
+            try { receipt["parameters"] = ParametersInfo(generator); }
+            catch (Exception error) { receipt["parameters_error"] = error.Message; }
+            return receipt;
+        }
+
+        // set_effect generator:true up to its first write: only reads, shared with the forecast.
+        private Effect PlannedGenerator(Dictionary<string, object> p, out VideoEvent ev, out string preset, out string rtf, out List<string> shared, out List<ParsedParameter> parsed)
+        {
+            Protocol.Keys(p, "event_id", "track_index", "event_index", "index", "plugin", "preset", "parameters", "generator", "include_shared", "text", "font", "size");
             if (p.ContainsKey("index")) throw new ArgumentException("Pass index (an effect in the chain) or generator: true, not both. Nothing was changed.");
             if (!p.ContainsKey("event_id") && !p.ContainsKey("event_index")) throw new ArgumentException("generator: true targets an event (event_id or indices), not a track.");
-            VideoEvent ev = Event(p) as VideoEvent;
+            ev = Event(p) as VideoEvent;
             if (ev == null) throw new ArgumentException("Selected event is not a video event.");
             if (ev.Locked) throw new ArgumentException("Selected event is locked.");
             Media media = ev.ActiveTake == null ? null : ev.ActiveTake.Media;
@@ -1278,11 +1336,11 @@ namespace CutBridge.VegasConnector
             string name = Protocol.String(p, "plugin");
             if (generator.PlugIn == null || generator.PlugIn.Name != name)
                 throw new ArgumentException("The event's generator is " + (generator.PlugIn == null ? "unknown" : generator.PlugIn.Name) + ", not " + name + ". Nothing was changed.");
-            List<string> shared = EventsUsing(media);
+            shared = EventsUsing(media);
             if (shared.Count > 1 && !Protocol.Boolean(p, "include_shared", false))
                 throw new ArgumentException("This generated media is shown by " + shared.Count + " events (" + String.Join(", ", shared.ToArray())
                     + "); a change shows on all of them. Pass include_shared: true to accept that. Nothing was changed.");
-            string preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
+            preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
             if (preset != null && !PresetNames(generator.PlugIn.Presets).Contains(preset))
                 throw new ArgumentException("Generator '" + name + "' has no preset '" + preset + "'. Nothing was changed.");
             object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
@@ -1293,7 +1351,7 @@ namespace CutBridge.VegasConnector
                 if (spec.ContainsKey("name") && Protocol.String(spec, "name") == "Text" && spec.ContainsKey("text") && !Protocol.String(spec, "text").StartsWith("{\\rtf", StringComparison.Ordinal))
                     throw new ArgumentException("The Text parameter is RTF; pass text (with font and size) instead. Nothing was changed.");
             }
-            string rtf = null;
+            rtf = null;
             if (p.ContainsKey("text"))
             {
                 // Only a title has a Text parameter; say so first rather than asking for a font a solid colour cannot take.
@@ -1316,23 +1374,9 @@ namespace CutBridge.VegasConnector
             if (preset == null && parameters.Length == 0 && rtf == null) throw new ArgumentException("Supply preset, parameters and/or text. Nothing was changed.");
             RefuseParametersOn(generator.PlugIn, parameters.Length + (rtf == null ? 0 : 1));
             double duration = Seconds(ev.Length);
-            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
+            parsed = ParseParameters(parameters, duration);
             ValidateParametersFor(generator, parsed, duration);
-            Protocol.EnsureFresh(expires);
-            using (UndoGuard undo = new UndoGuard(this, "CutBridge set generator"))
-            {
-                // In add_generated's order: the preset, then the text, then the named parameters.
-                if (preset != null) Step("applying preset " + preset, delegate { generator.Preset = preset; });
-                if (rtf != null) ApplyParameter(generator, TextParameter(rtf));
-                ApplyParameters(generator, parsed);
-                undo.Commit();
-            }
-            vegas.UpdateUI();
-            Dictionary<string, object> receipt = EventReceipt(ev);
-            receipt["generator"] = name; receipt["shared_by"] = shared; receipt["shared_events"] = shared.Count;
-            try { receipt["parameters"] = ParametersInfo(generator); }
-            catch (Exception error) { receipt["parameters_error"] = error.Message; }
-            return receipt;
+            return generator;
         }
 
         // A transition on an event's fade-in or fade-out. Without an overlapping neighbour it blends with the tracks below.
@@ -1346,10 +1390,9 @@ namespace CutBridge.VegasConnector
             if (side != "in" && side != "out") throw new ArgumentException("side must be in or out.");
             double length = Protocol.Number(p, "duration", 0.001, 3600);
             if (length > Seconds(ev.Length)) throw new ArgumentException("duration " + N(length) + " s exceeds the event length (" + N(Seconds(ev.Length)) + " s).");
-            PlugInNode plugIn = FindPlugIn("transition", Protocol.String(p, "plugin"));
             string preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
-            if (preset != null && !PresetNames(plugIn.Presets).Contains(preset))
-                throw new ArgumentException("Transition '" + plugIn.Name + "' has no preset '" + preset + "'. Call list_effects with kind transition.");
+            List<ParsedParameter> none;
+            PlugInNode plugIn = PlannedEffect("transition", Protocol.String(p, "plugin"), preset, new object[0], length, true, out none);
             Fade fade = side == "in" ? ev.FadeIn : ev.FadeOut;
             Timecode previousLength = fade.Length;
             bool hadTransition = fade.Transition != null;
@@ -1371,7 +1414,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = EventReceipt(ev);
             receipt["transition_in"] = TransitionInfo(ev.FadeIn);
             receipt["transition_out"] = TransitionInfo(ev.FadeOut);
@@ -1442,7 +1485,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = EventReceipt(ev);
             receipt["rate"] = ev.PlaybackRate; receipt["previous_rate"] = before[0].PreviousRate;
             receipt["start"] = Seconds(ev.Start); receipt["duration"] = Seconds(ev.Length);
@@ -1520,26 +1563,16 @@ namespace CutBridge.VegasConnector
         // Project.Undo() hung VEGAS), so the reply takes no revision_after and Bridge skips its own read (SkipRevisionRead).
         private object Batch(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "steps");
-            object[] raw = Protocol.Array(p, "steps", 64);
-            List<string> actions = new List<string>();
-            List<Dictionary<string, object>> parameters = new List<Dictionary<string, object>>();
-            for (int i = 0; i < raw.Length; i++)
-            {
-                Dictionary<string, object> step = Protocol.Object(raw[i], "steps[" + i + "]");
-                Protocol.Keys(step, "action", "params");
-                string action = Protocol.String(step, "action");
-                if (!BatchRules.Allowed(action)) throw new ArgumentException("steps[" + i + "]: " + action + " cannot run in a batch. Nothing was changed.");
-                Dictionary<string, object> fields = Protocol.Object(Protocol.Required(step, "params"), "steps[" + i + "].params");
-                if (fields.ContainsKey("event_index") || fields.ContainsKey("project_token") || fields.ContainsKey("expected_revision"))
-                    throw new ArgumentException("steps[" + i + "]: event_index, project_token and expected_revision are not step fields; target events by event_id. Nothing was changed.");
-                actions.Add(action); parameters.Add(fields);
-            }
+            Protocol.Keys(p, "steps", "file_guards");
+            List<string> actions; List<Dictionary<string, object>> parameters;
+            ReadSteps(p, out actions, out parameters);
             Protocol.EnsureFresh(expires);
             string before = session.RevisionBefore;
             List<List<long>> made = new List<List<long>>();
             List<object> receipts = new List<object>();
             int current = 0;
+            known = EventIndex();
+            Protocol.CheckPreviewFiles(p);
             UndoBlock block = new UndoBlock(project, "CutBridge batch");
             openBlocks++;
             try
@@ -1571,7 +1604,9 @@ namespace CutBridge.VegasConnector
                 if (decision == "undo")
                 {
                     // Only a block that closed put the batch's entry on top of the undo history: else Undo would take another one.
+                    // Redrawn first: undoing a title VEGAS had never drawn hung it (2026-12-23), its own preview thread waiting for this one.
                     rollback = "failed";
+                    try { vegas.UpdateUI(); } catch (Exception) { }
                     if (closed) try { project.Undo(); rollback = "requested"; } catch (Exception undoFailure) { undoError = undoFailure.Message; }
                     try { vegas.UpdateUI(); } catch (Exception) { }
                 }
@@ -1595,6 +1630,36 @@ namespace CutBridge.VegasConnector
             openBlocks--; block.Dispose();
             vegas.UpdateUI();
             return new Dictionary<string, object> { { "steps", receipts }, { "step_count", receipts.Count } };
+        }
+
+        // Every event by ID, or null when an ID is not unique (each step then looks for its event itself, and refuses that ID).
+        private Dictionary<long, TrackEvent> EventIndex()
+        {
+            Dictionary<long, TrackEvent> index = new Dictionary<long, TrackEvent>();
+            foreach (Track track in project.Tracks)
+                foreach (TrackEvent ev in track.Events)
+                {
+                    if (index.ContainsKey(ev.EventID)) return null;
+                    index[ev.EventID] = ev;
+                }
+            return index;
+        }
+
+        private static void ReadSteps(Dictionary<string, object> p, out List<string> actions, out List<Dictionary<string, object>> parameters)
+        {
+            object[] raw = Protocol.Array(p, "steps", 64);
+            actions = new List<string>(); parameters = new List<Dictionary<string, object>>();
+            for (int i = 0; i < raw.Length; i++)
+            {
+                Dictionary<string, object> step = Protocol.Object(raw[i], "steps[" + i + "]");
+                Protocol.Keys(step, "action", "params");
+                string action = Protocol.String(step, "action");
+                if (!BatchRules.Allowed(action)) throw new ArgumentException("steps[" + i + "]: " + action + " cannot run in a batch. Nothing was changed.");
+                Dictionary<string, object> fields = Protocol.Object(Protocol.Required(step, "params"), "steps[" + i + "].params");
+                if (fields.ContainsKey("event_index") || fields.ContainsKey("project_token") || fields.ContainsKey("expected_revision"))
+                    throw new ArgumentException("steps[" + i + "]: event_index, project_token and expected_revision are not step fields; target events by event_id. Nothing was changed.");
+                actions.Add(action); parameters.Add(fields);
+            }
         }
 
         // "$step.n" in event_id (and in replace_media items): event n of an earlier step's result, resolved when this step runs.
@@ -1668,14 +1733,10 @@ namespace CutBridge.VegasConnector
         // The plan is pure (OutputRules.RipplePlanner); a refused plan changes nothing. One undo entry (or the batch's).
         private object Ripple(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "start", "delta", "close_gap", "track_indices");
-            bool closeGap = Protocol.Boolean(p, "close_gap", false);
-            if (closeGap && p.ContainsKey("delta")) throw new ArgumentException("Pass delta or close_gap, not both.");
-            long start = (long)Math.Round(Protocol.Number(p, "start", 0, 2592000) * RipplePlanner.PerSecond);
-            long delta = closeGap ? 0 : (long)Math.Round(Protocol.Number(p, "delta", -2592000, 2592000) * RipplePlanner.PerSecond);
-            if (!closeGap && delta == 0) throw new ArgumentException("delta must not be zero; or pass close_gap: true.");
-            bool allTracks = !p.ContainsKey("track_indices");
-            HashSet<int> chosen = allTracks ? null : Protocol.Indices(p, "track_indices", 256);
+            RippleStep step = RippleStep.Parse(p);
+            bool closeGap = step.CloseGap, allTracks = step.Tracks == null;
+            long start = step.Start, delta = step.Delta;
+            HashSet<int> chosen = step.Tracks;
             List<RippleEvent> events = new List<RippleEvent>();
             List<RippleTrack> tracks = new List<RippleTrack>();
             Dictionary<long, TrackEvent> byId = new Dictionary<long, TrackEvent>();
@@ -1769,7 +1830,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = new Dictionary<string, object>
             {
                 { "moved", plan.Moves.Count }, { "point_seconds", plan.Point / RipplePlanner.PerSecond }, { "shift_seconds", plan.Shift / RipplePlanner.PerSecond },
@@ -1779,6 +1840,207 @@ namespace CutBridge.VegasConnector
                 receipt["closed_gap"] = new Dictionary<string, object> { { "start", plan.GapStart / RipplePlanner.PerSecond }, { "end", plan.GapEnd / RipplePlanner.PerSecond } };
             if (warnings.Count > 0) receipt["warnings"] = warnings;
             return receipt;
+        }
+
+        // preview_batch: what the batch would do, from a copy of the timeline (Preview.cs). It reads, and nothing else: no undo entry, no
+        // media opened (MediaPool.Find only looks), no UpdateUI, no selection or cursor. The copy is read inside one cancelled undo block,
+        // because VEGAS gives track motion only there; the revision is read again at the end, so every forecast proves that nothing moved.
+        private object PreviewBatch(Dictionary<string, object> p)
+        {
+            Protocol.Keys(p, "steps", "media", "preview_id", "file_guards");
+            Protocol.CheckPreviewFiles(p);
+            List<string> actions; List<Dictionary<string, object>> parameters;
+            ReadSteps(p, out actions, out parameters);
+            Stopwatch clock = Stopwatch.StartNew();
+            PreviewProject copy = InUndoBlock<PreviewProject>(ReadPreview);
+            long read = clock.ElapsedMilliseconds;
+            Dictionary<string, object> result = new Projection(copy, new LiveFacts(this, p.ContainsKey("media") ? p["media"] as object[] : null)).Run(actions, parameters);
+            long forecast = clock.ElapsedMilliseconds - read;
+            string revision = Revision();
+            result["project_token"] = session.ProjectToken; result["revision"] = checkedRevision;
+            result["timeline_unchanged"] = revision == checkedRevision;
+            if (revision != checkedRevision)
+                throw new InvalidOperationException("The timeline changed while its forecast was made (revision " + checkedRevision + " became " + revision + "). The forecast is void; read get_project again.");
+            if ((string)result["verdict"] != "blocked" && p.ContainsKey("preview_id")) result["preview_id"] = Protocol.String(p, "preview_id");
+            result["timing_ms"] = new Dictionary<string, object> { { "read", read }, { "forecast", forecast } };
+            return result;
+        }
+
+        private PreviewProject ReadPreview()
+        {
+            PreviewProject copy = new PreviewProject
+            {
+                Fps = Convert.ToDouble(project.Video.FrameRate), Width = project.Video.Width, Height = project.Video.Height, Length = project.Length.Nanos,
+                AutoCrossfade = vegas.GetPreference(TPreferenceBOOLType.TPT_fAutoCrossfade),
+                QuickFade = vegas.GetPreference(TPreferenceBOOLType.TPT_fQuickfadeAudio) ? vegas.GetPreference(TPreferenceLongLongType.TPT_ntQuickfadeAudioSize) : 0,
+                NewPointCurve = vegas.GetPreference(TPreferenceIntType.TPT_eDefaultAudioEnvelopeFadeType)
+            };
+            // Each group once: asking every event for its group walks a large group as often as it has members.
+            Dictionary<long, long> groups = new Dictionary<long, long>(); long number = 0;
+            foreach (TrackEventGroup group in project.TrackEventGroups) { number++; foreach (TrackEvent ev in group) groups[ev.EventID] = number; }
+            foreach (Track track in project.Tracks)
+            {
+                VideoTrack video = track as VideoTrack; AudioTrack audio = track as AudioTrack;
+                PreviewTrack item = new PreviewTrack { Live = track.Index, Name = track.Name, Video = video != null, Adjustment = video != null && video.IsAdjustmentTrack, Mute = track.Mute };
+                if (video != null) { item.Level = Convert.ToDouble(video.CompositeLevel); item.Blends = !OutputRules.CoversBackdrop(video.CompositeMode.ToString()); }
+                if (audio != null) item.Volume = audio.Volume;
+                foreach (Envelope envelope in track.Envelopes)
+                {
+                    PreviewEnvelope points = new PreviewEnvelope { Volume = audio != null && envelope.Type == EnvelopeType.Volume };
+                    if (points.Volume) { points.Neutral = envelope.Neutral; points.Min = envelope.Min; points.Max = envelope.Max; }
+                    foreach (EnvelopePoint point in envelope.Points) points.Points.Add(new PreviewPoint { X = point.X.Nanos, Y = point.Y, Curve = (int)point.Curve });
+                    item.Envelopes.Add(points);
+                }
+                if (video != null)
+                    try
+                    {
+                        TrackMotion motion = video.TrackMotion;
+                        foreach (TrackMotionKeyframe key in motion.MotionKeyframes) item.MotionKeys.Add(key.Position.Nanos);
+                        item.HasMotion = item.MotionKeys.Count > 1 || motion.HasMotionData;
+                    }
+                    catch (Exception) { item.MotionReadable = false; }
+                foreach (TrackEvent ev in track.Events)
+                {
+                    Take take = ev.ActiveTake; long group;
+                    item.Events.Add(new PreviewEvent
+                    {
+                        Id = ev.EventID, Name = ev.Name, Video = video != null, Start = ev.Start.Nanos, Length = ev.Length.Nanos, Rate = ev.PlaybackRate, Mute = ev.Mute, Locked = ev.Locked,
+                        HasTake = take != null, Offset = take == null ? 0 : take.Offset.Nanos, FadeIn = ev.FadeIn.Length.Nanos, FadeOut = ev.FadeOut.Length.Nanos,
+                        TransitionIn = video != null && ev.FadeIn.Transition != null, TransitionOut = video != null && ev.FadeOut.Transition != null,
+                        Group = groups.TryGetValue(ev.EventID, out group) ? group : 0
+                    });
+                }
+                copy.Tracks.Add(item);
+            }
+            foreach (Marker marker in project.Markers) copy.Markers.Add(marker.Position.Nanos);
+            foreach (CommandMarker marker in project.CommandMarkers) copy.Captions.Add(marker.Position.Nanos);
+            foreach (Region region in project.Regions) copy.Regions.Add(new long[] { region.Position.Nanos, region.Length.Nanos });
+            return copy;
+        }
+
+        // What the forecast reads from VEGAS as it goes: only for the events, files and plug-ins the steps name.
+        private sealed class LiveFacts : PreviewFacts
+        {
+            private readonly Actions owner;
+            private readonly Dictionary<string, Dictionary<string, object>> probed = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+            private Dictionary<long, TrackEvent> events;
+
+            internal LiveFacts(Actions actions, object[] media)
+            {
+                owner = actions;
+                foreach (object raw in media ?? new object[0])
+                {
+                    Dictionary<string, object> item = Protocol.Object(raw, "media"); Protocol.Keys(item, "path", "video", "audio");
+                    probed[Path.GetFullPath(Protocol.String(item, "path"))] = item;
+                }
+            }
+
+            private TrackEvent Find(long id)
+            {
+                if (events == null) events = owner.EventIndex() ?? new Dictionary<long, TrackEvent>();
+                TrackEvent ev;
+                if (!events.TryGetValue(id, out ev)) throw new InvalidOperationException("Event " + id + " left the timeline while its forecast was made.");
+                return ev;
+            }
+
+            private static string Refusal(Action check)
+            {
+                try { check(); return null; }
+                catch (ArgumentException error) { return error.Message; }
+            }
+
+            private static PreviewSource Stream(MediaStream stream, bool image, string path)
+            {
+                if (stream == null) return null;
+                VideoStream video = stream as VideoStream;
+                return new PreviewSource { Image = image, Video = video != null, Seconds = Seconds(stream.Length), Path = path, Width = video == null ? 0 : video.Width, Height = video == null ? 0 : video.Height };
+            }
+
+            internal override PreviewSource Source(long eventId)
+            {
+                Take take = Find(eventId).ActiveTake;
+                return take == null || take.Media == null ? null : Stream(take.MediaStream, IsImage(take.Media), take.Media.FilePath);
+            }
+
+            internal override PreviewMedia Media(string path)
+            {
+                string full = InputPath(path);
+                Media media = owner.project.MediaPool.Find(full);       // looks; OpenMedia would add the file to the pool
+                if (media != null)
+                {
+                    bool valid = media.IsValid(), offline = valid && media.IsOffline();
+                    string refusal = OutputRules.MediaRefusal(full, true, valid, offline, offline ? CloseMediaOnFocusLoss(owner.vegas) : null);
+                    if (refusal != null) throw new ArgumentException(refusal);
+                    bool still = IsImage(media);
+                    return new PreviewMedia { Pooled = true, Video = Stream(media.GetVideoStreamByIndex(0), still, full), Audio = Stream(media.GetAudioStreamByIndex(0), false, full) };
+                }
+                Dictionary<string, object> facts;
+                if (!probed.TryGetValue(full, out facts)) return new PreviewMedia { Read = false };
+                PreviewMedia read = new PreviewMedia { Video = Probed(facts, "video", full), Audio = Probed(facts, "audio", full) };
+                if (read.Video != null) read.Video.Image = read.Audio == null && ImageExtensions.Contains(Path.GetExtension(full));
+                return read;
+            }
+
+            private static PreviewSource Probed(Dictionary<string, object> facts, string kind, string path)
+            {
+                if (!facts.ContainsKey(kind)) return null;
+                Dictionary<string, object> stream = Protocol.Object(facts[kind], kind); Protocol.Keys(stream, "seconds", "width", "height");
+                return new PreviewSource { Video = kind == "video", Seconds = Protocol.Number(stream, "seconds", 0, Double.MaxValue), Path = path,
+                    Width = Protocol.Integer(stream, "width", 0, 1000000, 0), Height = Protocol.Integer(stream, "height", 0, 1000000, 0) };
+            }
+
+            internal override string ClosingMedia(string action) { return OutputRules.CloseMediaRefusal(action, CloseMediaOnFocusLoss(owner.vegas)); }
+
+            internal override string PlugIn(string kind, string name, string preset, object[] parameters, double duration, bool allowHeavy)
+            {
+                List<ParsedParameter> parsed;
+                return Refusal(delegate { owner.PlannedEffect(kind, name, preset, parameters, duration, allowHeavy, out parsed); });
+            }
+
+            internal override string Generator(string name, string preset, object[] parameters, double duration)
+            {
+                List<ParsedParameter> parsed;
+                return Refusal(delegate { owner.PlannedGenerated(name, preset, parameters, duration, out parsed); });
+            }
+
+            private static List<string> Names(Effects effects)
+            {
+                List<string> names = new List<string>();
+                foreach (Effect fx in effects) names.Add(fx.PlugIn == null ? null : fx.PlugIn.Name);
+                return names;
+            }
+
+            internal override List<string> EventChain(long eventId)
+            {
+                TrackEvent ev = Find(eventId); VideoEvent video = ev as VideoEvent;
+                return Names(video != null ? video.Effects : ((AudioEvent)ev).Effects);
+            }
+
+            internal override List<string> TrackChain(int liveIndex) { return Names(owner.project.Tracks[liveIndex].Effects); }
+
+            internal override string SetEffect(Dictionary<string, object> p, long eventId, int liveTrack, int liveIndex)
+            {
+                Dictionary<string, object> request = new Dictionary<string, object>(p);
+                if (eventId == 0) request["track_index"] = liveTrack;       // an earlier step may have shifted the track or the chain
+                request["index"] = liveIndex;
+                Dictionary<string, object> receipt; Effects effects; string preset; List<ParsedParameter> parsed;
+                return Refusal(delegate { owner.PlannedSetting(request, out receipt, out effects, out preset, out parsed); });
+            }
+
+            internal override string SetGenerator(Dictionary<string, object> p, long eventId)
+            {
+                VideoEvent ev; string preset, rtf; List<string> shared; List<ParsedParameter> parsed;
+                return Refusal(delegate { owner.PlannedGenerator(new Dictionary<string, object>(p), out ev, out preset, out rtf, out shared, out parsed); });
+            }
+
+            internal override bool PanCropSet(long eventId)
+            {
+                VideoEvent ev = (VideoEvent)Find(eventId);
+                VideoStream stream = ev.ActiveTake == null ? null : ev.ActiveTake.MediaStream as VideoStream;
+                return stream != null && Actions.PanCropSet(ev, stream);
+            }
+
+            internal override bool RampSet(long eventId) { return Velocity((VideoEvent)Find(eventId)) != null; }
         }
 
         private RippleTrack ReadRippleTrack(Track track)
@@ -1936,13 +2198,8 @@ namespace CutBridge.VegasConnector
             { "draft", VideoRenderQuality.Draft }, { "preview", VideoRenderQuality.Preview }, { "good", VideoRenderQuality.Good }, { "best", VideoRenderQuality.Best }
         };
 
-        private sealed class ClipPlan
+        private sealed class ClipPlan : ClipStep
         {
-            internal string Path, Name;
-            internal double Start, Duration, Offset, FadeIn, FadeOut;
-            internal int VideoTrack, AudioTrack;
-            internal bool IncludeAudio;
-            internal string Alpha;
             internal Media Media;
             internal MediaStream Video, Audio;
         }
@@ -1956,7 +2213,7 @@ namespace CutBridge.VegasConnector
         private object AddClips(Dictionary<string, object> p, DateTime expires)
         {
             Protocol.Keys(p, "clips", "insert_video_track");
-            int? insertVideoTrack = p.ContainsKey("insert_video_track") ? (int?)Protocol.Integer(p, "insert_video_track", 0, 100000, 0) : null;
+            int? insertVideoTrack = StepRules.OptionalIndex(p, "insert_video_track");
             if (insertVideoTrack.HasValue)
             {
                 string insertProblem = OutputRules.TrackInsertProblem(insertVideoTrack.Value, project.Tracks.Count);
@@ -1965,21 +2222,8 @@ namespace CutBridge.VegasConnector
             List<ClipPlan> plans = new List<ClipPlan>();
             foreach (object raw in Protocol.Array(p, "clips", 256))
             {
-                Dictionary<string, object> clip = Protocol.Object(raw, "clip");
-                Protocol.Keys(clip, "path", "start", "duration", "offset", "video_track", "audio_track", "include_audio", "name", "fade_in", "fade_out", "alpha");
-                if (insertVideoTrack.HasValue && clip.ContainsKey("video_track"))
-                    throw new ArgumentException("Pass insert_video_track or per-clip video_track, not both.");
-                ClipPlan plan = new ClipPlan
-                {
-                    Path = InputPath(Protocol.String(clip, "path")),
-                    Start = Protocol.Number(clip, "start", 0, 2592000), Duration = Protocol.Number(clip, "duration", 0.000001, 2592000),
-                    Offset = Protocol.Seconds(clip, "offset", 0), FadeIn = Protocol.Seconds(clip, "fade_in", 0), FadeOut = Protocol.Seconds(clip, "fade_out", 0),
-                    VideoTrack = Protocol.Integer(clip, "video_track", 0, 31, 0), AudioTrack = Protocol.Integer(clip, "audio_track", 0, 31, 0),
-                    IncludeAudio = Protocol.Boolean(clip, "include_audio", true), Name = clip.ContainsKey("name") ? Protocol.String(clip, "name") : null,
-                    Alpha = clip.ContainsKey("alpha") ? Protocol.String(clip, "alpha") : null
-                };
-                if (plan.Alpha != null && !AlphaModes.ContainsKey(plan.Alpha)) throw new ArgumentException("alpha must be none, straight or premultiplied.");
-                Protocol.Fades(plan.Duration, plan.FadeIn, plan.FadeOut); plans.Add(plan);
+                ClipPlan plan = new ClipPlan(); plan.Read(raw, insertVideoTrack.HasValue);
+                plan.Path = InputPath(plan.Path); plans.Add(plan);
             }
             // Open every source and validate all source ranges before adding any tracks or events.
             foreach (ClipPlan plan in plans)
@@ -2058,7 +2302,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = new Dictionary<string, object> { { "added_clips", plans.Count }, { "added_events", added } };
             if (insertedVideo != null)
             {
@@ -2533,16 +2777,8 @@ namespace CutBridge.VegasConnector
 
         private static void ValidateSource(Media media, MediaStream stream, double offset, double duration, double rate)
         {
-            if (IsImage(media))
-            {
-                // VEGAS stores a still's offset as -1e-7 s; anything under half a millisecond is zero.
-                if (Math.Abs(offset) > 0.0005) throw new ArgumentException("Still images require source offset zero.");
-                return;
-            }
-            double length = Seconds(stream.Length);
-            if (length <= 0) throw new ArgumentException("Cannot determine source duration: " + media.FilePath);
-            if (OutputRules.SourceRangeExceeded(offset, duration, rate, length))
-                throw new ArgumentException(OutputRules.SourceRangeMessage(stream is VideoStream ? "video" : "audio", offset, duration, rate, length, media.FilePath));
+            string problem = StepRules.SourceProblem(IsImage(media), stream is VideoStream, Seconds(stream.Length), media.FilePath, offset, duration, rate);
+            if (problem != null) throw new ArgumentException(problem);
         }
 
         // event_id is stable across insertions and deletions; indices are accepted for older clients.
@@ -2553,6 +2789,8 @@ namespace CutBridge.VegasConnector
             if (p.ContainsKey("event_id"))
             {
                 long id = Protocol.EventId(p, "event_id");
+                if (known != null && known.TryGetValue(id, out byId) && !(byId.IsValid() && byId.EventID == id)) byId = null;
+                if (byId == null)
                 foreach (Track track in project.Tracks)
                     foreach (TrackEvent candidate in track.Events)
                         if (candidate.EventID == id)
@@ -2581,34 +2819,12 @@ namespace CutBridge.VegasConnector
 
         private object EditEvent(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "event_id", "track_index", "event_index", "start", "duration", "offset", "mute", "fade_in", "fade_out",
-                "fade_in_curve", "fade_out_curve", "resample_mode", "gain_db", "normalize");
             TrackEvent ev = Event(p);
             if (ev.Locked) throw new ArgumentException("Selected event is locked.");
-            CurveType curveIn = ev.FadeIn.Curve, curveOut = ev.FadeOut.Curve;
-            if (p.ContainsKey("fade_in_curve") && !Curves.TryGetValue(Protocol.String(p, "fade_in_curve"), out curveIn)) throw new ArgumentException("fade_in_curve must be linear, fast, slow, smooth or sharp.");
-            if (p.ContainsKey("fade_out_curve") && !Curves.TryGetValue(Protocol.String(p, "fade_out_curve"), out curveOut)) throw new ArgumentException("fade_out_curve must be linear, fast, slow, smooth or sharp.");
             VideoEvent videoEvent = ev as VideoEvent; AudioEvent audioEvent = ev as AudioEvent;
-            VideoResampleMode resample = videoEvent == null ? VideoResampleMode.ProjectLevel : videoEvent.ResampleMode;
-            if (p.ContainsKey("resample_mode"))
-            {
-                if (videoEvent == null) throw new ArgumentException("resample_mode applies to video events only.");
-                if (!ResampleModes.TryGetValue(Protocol.String(p, "resample_mode"), out resample))
-                    throw new ArgumentException("resample_mode must be project, smart, force, disable or optical_flow.");
-            }
-            if ((p.ContainsKey("gain_db") || p.ContainsKey("normalize")) && audioEvent == null)
-                throw new ArgumentException("gain_db and normalize apply to audio events only.");
-            // VEGAS refuses a positive event gain (measured 2026-10-22: +12 dB failed): the event gain only attenuates.
-            // Raise a quiet clip with normalize, then attenuate.
-            double gain = p.ContainsKey("gain_db") ? Protocol.Number(p, "gain_db", -60, 0) : 0;
-            bool normalize = Protocol.Boolean(p, "normalize", audioEvent != null && audioEvent.Normalize);
-            double start = Protocol.Seconds(p, "start", Seconds(ev.Start));
-            double duration = Protocol.Seconds(p, "duration", Seconds(ev.Length));
-            double offset = Protocol.Seconds(p, "offset", SourceOffset(ev));
-            double fadeIn = Protocol.Seconds(p, "fade_in", Seconds(ev.FadeIn.Length));
-            double fadeOut = Protocol.Seconds(p, "fade_out", Seconds(ev.FadeOut.Length));
-            bool mute = Protocol.Boolean(p, "mute", ev.Mute);
-            Protocol.Fades(duration, fadeIn, fadeOut);
+            EditStep step = EditStep.Parse(p, videoEvent != null, audioEvent != null, Seconds(ev.Start), Seconds(ev.Length), SourceOffset(ev),
+                Seconds(ev.FadeIn.Length), Seconds(ev.FadeOut.Length), ev.Mute, audioEvent != null && audioEvent.Normalize);
+            double offset = step.Offset, duration = step.Duration;
             if (p.ContainsKey("offset") || p.ContainsKey("duration"))
             {
                 if (ev.ActiveTake == null) throw new ArgumentException("Event has no active source take to edit.");
@@ -2618,21 +2834,21 @@ namespace CutBridge.VegasConnector
             Protocol.EnsureFresh(expires);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge edit event"))
             {
-                if (p.ContainsKey("start")) ev.Start = Time(start);
-                if (p.ContainsKey("duration")) ev.Length = Time(duration);
-                if (p.ContainsKey("offset")) ev.ActiveTake.Offset = TakeOffset(offset, ev.PlaybackRate);
-                if (p.ContainsKey("mute")) ev.Mute = mute;
-                if (p.ContainsKey("fade_in")) ev.FadeIn.Length = Time(fadeIn);
-                if (p.ContainsKey("fade_out")) ev.FadeOut.Length = Time(fadeOut);
-                if (p.ContainsKey("fade_in_curve")) Step("setting the fade-in curve", delegate { ev.FadeIn.Curve = curveIn; });
-                if (p.ContainsKey("fade_out_curve")) Step("setting the fade-out curve", delegate { ev.FadeOut.Curve = curveOut; });
-                if (p.ContainsKey("resample_mode")) Step("setting the resample mode", delegate { videoEvent.ResampleMode = resample; });
+                if (step.Has("start")) ev.Start = Time(step.Start);
+                if (step.Has("duration")) ev.Length = Time(duration);
+                if (step.Has("offset")) ev.ActiveTake.Offset = TakeOffset(offset, ev.PlaybackRate);
+                if (step.Has("mute")) ev.Mute = step.Mute;
+                if (step.Has("fade_in")) ev.FadeIn.Length = Time(step.FadeIn);
+                if (step.Has("fade_out")) ev.FadeOut.Length = Time(step.FadeOut);
+                if (step.CurveIn != null) Step("setting the fade-in curve", delegate { ev.FadeIn.Curve = Curves[step.CurveIn]; });
+                if (step.CurveOut != null) Step("setting the fade-out curve", delegate { ev.FadeOut.Curve = Curves[step.CurveOut]; });
+                if (step.Resample != null) Step("setting the resample mode", delegate { videoEvent.ResampleMode = ResampleModes[step.Resample]; });
                 // Measured: an audio event's FadeIn.Gain and FadeOut.Gain are one value, the event's gain.
-                if (p.ContainsKey("gain_db")) Step("setting the event gain", delegate { ev.FadeIn.Gain = (float)Linear(gain); });
-                if (p.ContainsKey("normalize")) Step("setting normalize", delegate { audioEvent.Normalize = normalize; });
+                if (step.Has("gain_db")) Step("setting the event gain", delegate { ev.FadeIn.Gain = (float)Linear(step.GainDb); });
+                if (step.Has("normalize")) Step("setting normalize", delegate { audioEvent.Normalize = step.Normalize; });
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = EventReceipt(ev);
             receipt["fade_in_curve"] = ev.FadeIn.Curve.ToString().ToLowerInvariant(); receipt["fade_out_curve"] = ev.FadeOut.Curve.ToString().ToLowerInvariant();
             if (videoEvent != null) receipt["resample_mode"] = ResampleName(videoEvent.ResampleMode);
@@ -2666,42 +2882,23 @@ namespace CutBridge.VegasConnector
         // Markers and regions on the timeline, and the ruler tempo: the plan's beats and sequences become visible in VEGAS.
         private object SetMarkers(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "markers", "regions", "replace", "bpm", "beats_per_measure");
-            object[] markers = p.ContainsKey("markers") ? Protocol.Array(p, "markers", 500) : new object[0];
-            object[] regions = p.ContainsKey("regions") ? Protocol.Array(p, "regions", 500) : new object[0];
-            bool replace = Protocol.Boolean(p, "replace", false);
-            if (markers.Length == 0 && regions.Length == 0 && !replace && !p.ContainsKey("bpm") && !p.ContainsKey("beats_per_measure"))
-                throw new ArgumentException("Supply markers, regions, bpm or beats_per_measure, or replace=true to clear them.");
-            List<KeyValuePair<double, string>> marks = new List<KeyValuePair<double, string>>();
-            foreach (object raw in markers)
-            {
-                Dictionary<string, object> m = Protocol.Object(raw, "marker"); Protocol.Keys(m, "time", "label");
-                marks.Add(new KeyValuePair<double, string>(Protocol.Number(m, "time", 0, 2592000), m.ContainsKey("label") ? Protocol.String(m, "label") : ""));
-            }
-            List<double[]> spans = new List<double[]>(); List<string> labels = new List<string>();
-            foreach (object raw in regions)
-            {
-                Dictionary<string, object> r = Protocol.Object(raw, "region"); Protocol.Keys(r, "start", "duration", "label");
-                spans.Add(new double[] { Protocol.Number(r, "start", 0, 2592000), Protocol.Number(r, "duration", 0.001, 2592000) });
-                labels.Add(r.ContainsKey("label") ? Protocol.String(r, "label") : "");
-            }
-            double bpm = p.ContainsKey("bpm") ? Protocol.Number(p, "bpm", 20, 400) : project.Ruler.BeatsPerMinute;
-            int measure = Protocol.Integer(p, "beats_per_measure", 1, 32, (int)project.Ruler.BeatsPerMeasure);
+            MarkerStep step = MarkerStep.Parse(p);
+            List<double[]> spans = step.Regions;
             Protocol.EnsureFresh(expires);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge markers"))
             {
-                if (replace) { Step("clearing the markers", delegate { project.Markers.Clear(); }); Step("clearing the regions", delegate { project.Regions.Clear(); }); }
-                foreach (KeyValuePair<double, string> m in marks) Step("adding a marker at " + N(m.Key) + " s", delegate { project.Markers.Add(new Marker(Time(m.Key), m.Value)); });
+                if (step.Replace) { Step("clearing the markers", delegate { project.Markers.Clear(); }); Step("clearing the regions", delegate { project.Regions.Clear(); }); }
+                foreach (KeyValuePair<double, string> m in step.Markers) Step("adding a marker at " + N(m.Key) + " s", delegate { project.Markers.Add(new Marker(Time(m.Key), m.Value)); });
                 for (int i = 0; i < spans.Count; i++)
                 {
-                    double[] span = spans[i]; string label = labels[i];
+                    double[] span = spans[i]; string label = step.RegionLabels[i];
                     Step("adding a region at " + N(span[0]) + " s", delegate { project.Regions.Add(new Region(Time(span[0]), Time(span[1]), label)); });
                 }
-                if (p.ContainsKey("bpm")) Step("setting the tempo", delegate { project.Ruler.BeatsPerMinute = bpm; });
-                if (p.ContainsKey("beats_per_measure")) Step("setting the beats per measure", delegate { project.Ruler.BeatsPerMeasure = (uint)measure; });
+                if (step.Bpm.HasValue) Step("setting the tempo", delegate { project.Ruler.BeatsPerMinute = step.Bpm.Value; });
+                if (step.BeatsPerMeasure.HasValue) Step("setting the beats per measure", delegate { project.Ruler.BeatsPerMeasure = (uint)step.BeatsPerMeasure.Value; });
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             return MarkersInfo(true);
         }
 
@@ -2709,31 +2906,17 @@ namespace CutBridge.VegasConnector
         // The text is written as RTF (plain text renders nothing); preset and OFX parameters style it.
         private object AddGenerated(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "kind", "start", "duration", "video_track", "insert_at", "name", "text", "font", "size", "preset", "parameters");
             RefuseWhileMediaCloses("add_generated");
-            string kind = Protocol.String(p, "kind");
-            if (kind != "text" && kind != "solid") throw new ArgumentException("kind must be text or solid.");
-            if (p.ContainsKey("video_track") && p.ContainsKey("insert_at"))
-                throw new ArgumentException("Pass video_track or insert_at, not both.");
-            PlugInNode generator = FindGenerator(kind == "text" ? "Titles & Text" : "Solid Color");
-            double start = Protocol.Number(p, "start", 0, 2592000), duration = Protocol.Number(p, "duration", 0.001, 86400);
-            int trackIndex = Protocol.Integer(p, "video_track", 0, 31, 0);
-            int? insertAt = p.ContainsKey("insert_at") ? (int?)Protocol.Integer(p, "insert_at", 0, 100000, 0) : null;
+            GeneratedStep step = GeneratedStep.Parse(p);
+            int? insertAt = step.InsertAt;
             if (insertAt.HasValue)
             {
                 string insertProblem = OutputRules.TrackInsertProblem(insertAt.Value, project.Tracks.Count);
                 if (insertProblem != null) throw new ArgumentException(insertProblem);
             }
-            string preset = p.ContainsKey("preset") ? Protocol.String(p, "preset") : null;
-            if (preset != null && !PresetNames(generator.Presets).Contains(preset))
-                throw new ArgumentException("Generator '" + generator.Name + "' has no preset '" + preset + "'.");
-            string rtf = null;
-            if (kind == "text")
-                rtf = OutputRules.TitleRtf(Protocol.String(p, "text"), p.ContainsKey("font") ? Protocol.String(p, "font") : null, p.ContainsKey("size") ? Protocol.Number(p, "size", 4, 500) : 48);
-            else if (p.ContainsKey("text") || p.ContainsKey("font") || p.ContainsKey("size")) throw new ArgumentException("text, font and size apply to kind text only.");
-            object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
-            List<ParsedParameter> parsed = ParseParameters(parameters, duration);
-            string name = p.ContainsKey("name") ? Protocol.String(p, "name") : (kind == "text" ? "Title" : "Solid");
+            List<ParsedParameter> parsed;
+            string preset = step.Preset;
+            PlugInNode generator = PlannedGenerated(step.Generator, preset, step.Parameters, step.Duration, out parsed);
             Protocol.EnsureFresh(expires);
             Media media = null; List<VideoEvent> added = new List<VideoEvent>(); List<Media> createdMedia = new List<Media>();
             int tracksBefore = project.Tracks.Count;
@@ -2753,8 +2936,8 @@ namespace CutBridge.VegasConnector
                         });
                         target = insertedTrack;
                     }
-                    else target = GetTrack(true, trackIndex);
-                    media = AddGeneratedEvent(generator, preset, target, start, duration, name, rtf, parsed, added, createdMedia);
+                    else target = GetTrack(true, step.Track);
+                    media = AddGeneratedEvent(generator, preset, target, step.Start, step.Duration, step.Name, step.Rtf, parsed, added, createdMedia);
                 }
                 catch (Exception)
                 {
@@ -2767,7 +2950,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = EventReceipt(added[0]);
             receipt["generator"] = generator.Name; receipt["preset"] = preset;
             if (insertedTrack != null)
@@ -2778,6 +2961,16 @@ namespace CutBridge.VegasConnector
             try { receipt["parameters"] = ParametersInfo(media.Generator); }
             catch (Exception error) { receipt["parameters_error"] = error.Message; }
             return receipt;
+        }
+
+        // What can be checked of a generated media before it exists.
+        private PlugInNode PlannedGenerated(string name, string preset, object[] parameters, double duration, out List<ParsedParameter> parsed)
+        {
+            PlugInNode generator = FindGenerator(name);
+            if (preset != null && !PresetNames(generator.Presets).Contains(preset))
+                throw new ArgumentException("Generator '" + generator.Name + "' has no preset '" + preset + "'.");
+            parsed = ParseParameters(parameters, duration);
+            return generator;
         }
 
         // One generated media and its event on track. Both are recorded before later steps so the caller's catch can clean up.
@@ -2858,24 +3051,19 @@ namespace CutBridge.VegasConnector
 
         private object AddSubtitles(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "cues", "video_track", "insert_at", "font", "size", "parameters", "name");
             RefuseWhileMediaCloses("add_subtitles");
-            if (p.ContainsKey("video_track") && p.ContainsKey("insert_at"))
-                throw new ArgumentException("Pass video_track (existing) or insert_at (new track position), not both.");
-            int? insertAt = p.ContainsKey("insert_at") ? (int?)Protocol.Integer(p, "insert_at", 0, 100000, 0) : null;
+            SubtitleStep step = SubtitleStep.Parse(p);
+            int? insertAt = step.InsertAt;
             if (insertAt.HasValue)
             {
                 string insertProblem = OutputRules.TrackInsertProblem(insertAt.Value, project.Tracks.Count);
                 if (insertProblem != null) throw new ArgumentException(insertProblem);
             }
             PlugInNode generator = FindGenerator("Titles & Text");
-            object[] raw = Protocol.Array(p, "cues", 500);
-            if (raw.Length == 0) throw new ArgumentException("cues needs at least one {start, duration, text}.");
-            string font = p.ContainsKey("font") ? Protocol.String(p, "font") : null;
-            double size = p.ContainsKey("size") ? Protocol.Number(p, "size", 4, 500) : 48;
-            object[] parameters = p.ContainsKey("parameters") ? Protocol.Array(p, "parameters", 32) : new object[0];
-            string name = p.ContainsKey("name") ? Protocol.String(p, "name") : "Subtitle";
-            List<double[]> spans = new List<double[]>(); List<string> rtfs = new List<string>();
+            string font = step.Font, name = step.Name;
+            double size = step.Size;
+            object[] parameters = step.Parameters;
+            List<double[]> spans = step.Spans; List<string> rtfs = new List<string>();
             int refitted = 0, moved = 0;
             List<object[]> cueParameters = new List<object[]>();
             // A title's size follows the frame's height, so on a portrait frame the same size drew lines wider than the frame (measured:
@@ -2898,12 +3086,9 @@ namespace CutBridge.VegasConnector
                     return System.Windows.Forms.TextRenderer.MeasureText(block, measure, System.Drawing.Size.Empty,
                         System.Windows.Forms.TextFormatFlags.NoPadding).Height * scale / frameHeight / 2.0;
                 };
-                foreach (object item in raw)
+                foreach (string text in step.Texts)
                 {
-                    Dictionary<string, object> cue = Protocol.Object(item, "cue"); Protocol.Keys(cue, "start", "duration", "text");
-                    double start = Protocol.Number(cue, "start", 0, 2592000);
-                    spans.Add(new double[] { start, start + Protocol.Number(cue, "duration", 0.001, 86400) });
-                    string text = Protocol.String(cue, "text"), fitted = OutputRules.FitLines(text, width, maxWidth);
+                    string fitted = OutputRules.FitLines(text, width, maxWidth);
                     if (fitted != text) refitted++;
                     rtfs.Add(OutputRules.TitleRtf(fitted, font, drawn));
                     cueParameters.Add(Placed(parameters, halfHeight(fitted), ref moved));
@@ -2911,9 +3096,9 @@ namespace CutBridge.VegasConnector
             }
             Track existing = null;
             List<double[]> occupied = new List<double[]>();
-            if (p.ContainsKey("video_track"))
+            if (step.Track.HasValue)
             {
-                int typed = Protocol.Integer(p, "video_track", 0, 31, 0);
+                int typed = step.Track.Value;
                 List<Track> tracks = TypedTracks(true);
                 if (typed >= tracks.Count) throw new ArgumentException("video_track " + typed + " does not exist; omit it for a new track at the top.");
                 existing = tracks[typed];
@@ -2958,7 +3143,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             List<object> events = new List<object>();
             foreach (VideoEvent ev in added) events.Add(new Dictionary<string, object> { { "event_id", Id(ev) }, { "start", Seconds(ev.Start) }, { "duration", Seconds(ev.Length) } });
             Dictionary<string, object> receipt = new Dictionary<string, object>
@@ -3210,7 +3395,10 @@ namespace CutBridge.VegasConnector
                 templateWidth = Convert.ToInt32(Read(() => selected.VideoWidth) ?? 0);
                 templateHeight = Convert.ToInt32(Read(() => selected.VideoHeight) ?? 0);
             }
-            return PreflightCore(templateWidth, templateHeight);
+            Dictionary<string, object> result = PreflightCore(templateWidth, templateHeight);
+            result["action"] = "preflight"; result["project_fps"] = project.Video.FrameRate;
+            result["renderer"] = p.ContainsKey("renderer") ? p["renderer"] : null; result["template"] = p.ContainsKey("template") ? p["template"] : null;
+            return result;
         }
 
         private Dictionary<string, object> PreflightCore(int templateWidth, int templateHeight)
@@ -3564,7 +3752,7 @@ namespace CutBridge.VegasConnector
                         catch (Exception error) { kept.Add(Id(events[i]) + ": " + error.Message); }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             return new Dictionary<string, object>
             {
                 { "replaced", results }, { "old_takes_kept", kept },
@@ -3622,24 +3810,15 @@ namespace CutBridge.VegasConnector
             VideoEvent ev = Event(p) as VideoEvent;
             if (ev == null) throw new ArgumentException("Selected event is not a video event.");
             if (ev.Locked) throw new ArgumentException("Selected event is locked.");
-            if (Math.Abs(ev.PlaybackRate - 1) > 1e-9) throw new ArgumentException("The event plays at " + N(ev.PlaybackRate) + "x: set its speed to 1 with set_event_speed before adding a ramp.");
+            string rateProblem = VelocityStep.RateProblem(ev.PlaybackRate);
+            if (rateProblem != null) throw new ArgumentException(rateProblem);
             Take take = ev.ActiveTake;
-            if (take == null || take.MediaStream == null || IsImage(take.Media)) throw new ArgumentException("A speed ramp needs a video file under the event.");
-            double duration = Seconds(ev.Length), previous = -1;
-            List<double[]> points = new List<double[]>(); List<CurveType> curves = new List<CurveType>();
-            foreach (object raw in Protocol.Array(p, "points", 64))
-            {
-                Dictionary<string, object> point = Protocol.Object(raw, "point"); Protocol.Keys(point, "time", "speed", "curve");
-                double time = Protocol.Number(point, "time", 0, 2592000);
-                string timeProblem = OutputRules.KeyframeTimeProblem(points.Count, time, previous, duration);
-                if (timeProblem != null) throw new ArgumentException(timeProblem.Replace("keyframe", "point").Replace("Keyframe", "Point"));
-                CurveType curve;
-                if (!Curves.TryGetValue(point.ContainsKey("curve") ? Protocol.String(point, "curve") : "linear", out curve)) throw new ArgumentException("curve must be linear, fast, slow, smooth or sharp.");
-                points.Add(new double[] { time, Protocol.Number(point, "speed", -1, 10) }); curves.Add(curve); previous = time;
-            }
-            if (points.Count == 0) throw new ArgumentException("points needs at least one {time: 0, speed}.");
+            if (take == null || take.MediaStream == null || IsImage(take.Media)) throw new ArgumentException(VelocityStep.NeedsVideoFile);
+            VelocityStep step = VelocityStep.Parse(p, Seconds(ev.Length));
+            List<double[]> points = step.Points;
+            List<CurveType> curves = step.Curves.ConvertAll(delegate (string name) { return Curves[name]; });
             Envelope existing = Velocity(ev);
-            if (existing != null && !Protocol.Boolean(p, "replace", false)) throw new ArgumentException("The event already has a speed ramp; pass replace=true to replace it.");
+            if (existing != null && !step.Replace) throw new ArgumentException(VelocityStep.NeedsReplace);
             List<double[]> saved = new List<double[]>(); List<CurveType> savedCurves = new List<CurveType>();
             if (existing != null) foreach (EnvelopePoint point in existing.Points) { saved.Add(new double[] { Seconds(point.X), point.Y }); savedCurves.Add(point.Curve); }
             Protocol.EnsureFresh(expires);
@@ -3662,7 +3841,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = EventReceipt(ev);
             receipt["velocity"] = VelocityInfo(ev);
             receipt["source_start"] = SourceOffset(ev); receipt["source_end"] = Math.Round(SourceOffset(ev) + reach[2], 4);
@@ -3717,25 +3896,12 @@ namespace CutBridge.VegasConnector
             VideoTrack track = index >= 0 && index < project.Tracks.Count ? project.Tracks[index] as VideoTrack : null;
             if (track == null) throw new ArgumentException("track_index must be a video track (absolute index from get_project).");
             if (track.IsAdjustmentTrack && p.ContainsKey("keyframes")) throw new ArgumentException("An adjustment track has no picture to move.");
-            CompositeMode mode = track.CompositeMode;
-            if (p.ContainsKey("composite_mode") && !CompositeModes.TryGetValue(Protocol.String(p, "composite_mode"), out mode))
-                throw new ArgumentException("composite_mode must be one of: " + string.Join(", ", new List<string>(CompositeModes.Keys).ToArray()) + ".");
+            string modeName = StepRules.Choice(p, "composite_mode", OutputRules.CompositeNames, null, "composite_mode must be one of: " + String.Join(", ", OutputRules.CompositeNames) + ".");
+            CompositeMode mode = modeName == null ? track.CompositeMode : CompositeModes[modeName];
             double level = p.ContainsKey("composite_level") ? Protocol.Number(p, "composite_level", 0, 1) : track.CompositeLevel;
-            double length = Seconds(project.Length), previous = -1;
-            List<double[]> keys = new List<double[]>(); List<VideoKeyframeType> types = new List<VideoKeyframeType>();
-            foreach (object raw in p.ContainsKey("keyframes") ? Protocol.Array(p, "keyframes", 64) : new object[0])
-            {
-                Dictionary<string, object> key = Protocol.Object(raw, "keyframe"); Protocol.Keys(key, "time", "x", "y", "width", "height", "interpolation");
-                double time = Protocol.Number(key, "time", 0, 2592000);
-                string timeProblem = OutputRules.KeyframeTimeProblem(keys.Count, time, previous, length);
-                if (timeProblem != null) throw new ArgumentException(timeProblem);
-                VideoKeyframeType type;
-                if (!Interpolations.TryGetValue(key.ContainsKey("interpolation") ? Protocol.String(key, "interpolation") : "linear", out type))
-                    throw new ArgumentException("interpolation must be linear, hold, slow, fast, smooth or sharp.");
-                keys.Add(new double[] { time, Protocol.Number(key, "x", -100000, 100000), Protocol.Number(key, "y", -100000, 100000),
-                    Protocol.Number(key, "width", 1, 100000), Protocol.Number(key, "height", 1, 100000) });
-                types.Add(type); previous = time;
-            }
+            BoxStep step = BoxStep.Parse(p, 64, Seconds(project.Length));
+            List<double[]> keys = step.Keys;
+            List<VideoKeyframeType> types = step.Interpolations.ConvertAll(delegate (string name) { return Interpolations[name]; });
             if (keys.Count == 0 && !p.ContainsKey("composite_mode") && !p.ContainsKey("composite_level"))
                 throw new ArgumentException("Supply keyframes, composite_mode and/or composite_level.");
             Protocol.EnsureFresh(expires);
@@ -3744,7 +3910,7 @@ namespace CutBridge.VegasConnector
                 // Inside the guard: TrackMotion needs an open undo block (see InUndoBlock). A refusal here changes nothing.
                 TrackMotion motion = null; TrackMotionKeyframeList existing = null; bool hasMotion = false;
                 Step("reading the track motion", delegate { motion = track.TrackMotion; existing = motion.MotionKeyframes; hasMotion = existing.Count > 1 || motion.HasMotionData; });
-                if (keys.Count > 0 && hasMotion && !Protocol.Boolean(p, "replace", false))
+                if (keys.Count > 0 && hasMotion && !step.Replace)
                     throw new ArgumentException("The track already has track motion; pass replace=true to replace it.");
                 if (keys.Count > 0)
                 {
@@ -3763,7 +3929,7 @@ namespace CutBridge.VegasConnector
                 if (p.ContainsKey("composite_level")) Step("setting the composite level", delegate { track.CompositeLevel = (float)level; });
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             return new Dictionary<string, object>
             {
                 { "track_index", index }, { "track_motion", TrackMotionInfo(track) }, { "composite_mode", track.CompositeMode.ToString() },
@@ -3797,7 +3963,7 @@ namespace CutBridge.VegasConnector
                 }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             return new Dictionary<string, object>
             {
                 { "track_index", track.Index }, { "adjustment", track.IsAdjustmentTrack }, { "name", track.Name },
@@ -3820,27 +3986,18 @@ namespace CutBridge.VegasConnector
         // read back). They travel in formats that carry captions; they are not drawn into the picture (use add_generated for that).
         private object SetCaptions(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "captions", "replace");
-            bool replace = Protocol.Boolean(p, "replace", false);
+            CaptionStep step = CaptionStep.Parse(p);
             // A marker not yet in the project throws "Invalid marker." on any read (measured), so its time is kept beside it.
-            List<CommandMarker> markers = new List<CommandMarker>(); List<double> times = new List<double>();
-            foreach (object raw in p.ContainsKey("captions") ? Protocol.Array(p, "captions", 2000) : new object[0])
-            {
-                Dictionary<string, object> caption = Protocol.Object(raw, "caption"); Protocol.Keys(caption, "time", "text", "kind");
-                MarkerCommandType kind;
-                if (!CaptionKinds.TryGetValue(caption.ContainsKey("kind") ? Protocol.String(caption, "kind") : "cea608", out kind)) throw new ArgumentException("kind must be cea608, windows_media or text.");
-                double time = Protocol.Number(caption, "time", 0, 2592000);
-                markers.Add(new CommandMarker(Time(time), kind, Protocol.String(caption, "text"))); times.Add(time);
-            }
-            if (markers.Count == 0 && !replace) throw new ArgumentException("Supply captions, or replace=true to clear them.");
+            List<CommandMarker> markers = new List<CommandMarker>(); List<double> times = step.Times;
+            for (int i = 0; i < times.Count; i++) markers.Add(new CommandMarker(Time(times[i]), CaptionKinds[step.Kinds[i]], step.Texts[i]));
             Protocol.EnsureFresh(expires);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge captions"))
             {
-                if (replace) Step("clearing the command markers", delegate { project.CommandMarkers.Clear(); });
+                if (step.Replace) Step("clearing the command markers", delegate { project.CommandMarkers.Clear(); });
                 for (int i = 0; i < markers.Count; i++) { CommandMarker added = markers[i]; Step("adding a caption at " + N(times[i]) + " s", delegate { project.CommandMarkers.Add(added); }); }
                 undo.Commit();
             }
-            vegas.UpdateUI();
+            Refresh();
             return MarkersInfo(true);
         }
 
@@ -3927,13 +4084,13 @@ namespace CutBridge.VegasConnector
             TrackEvent ev = Event(p);
             if (ev.Locked) throw new ArgumentException("Selected event is locked.");
             double position = Protocol.Number(p, "position", 0, 2592000);
+            string problem = StepRules.SplitProblem(position, Seconds(ev.Start), Seconds(ev.Length));
+            if (problem != null) throw new ArgumentException(problem);
             double offset = position - Seconds(ev.Start);
-            if (offset <= 0 || offset >= Seconds(ev.Length))
-                throw new ArgumentException("Split position " + N(position) + " s must be strictly inside the selected event (" + N(Seconds(ev.Start)) + " to " + N(Seconds(ev.Start) + Seconds(ev.Length)) + " s).");
             Protocol.EnsureFresh(expires);
             TrackEvent right;
             using (UndoGuard undo = new UndoGuard(this, "CutBridge split event")) { right = ev.Split(Time(offset)); Produce(right); undo.Commit(); }
-            vegas.UpdateUI();
+            Refresh();
             Dictionary<string, object> receipt = EventReceipt(ev);
             receipt["right_event_index"] = right.Index; receipt["right_event_id"] = Id(right);
             return receipt;
@@ -3946,7 +4103,7 @@ namespace CutBridge.VegasConnector
             Protocol.EnsureFresh(expires);
             Dictionary<string, object> receipt = EventReceipt(ev);
             using (UndoGuard undo = new UndoGuard(this, "CutBridge delete event")) { ev.Track.Events.Remove(ev); undo.Commit(); }
-            vegas.UpdateUI(); receipt["deleted"] = true; return receipt;
+            Refresh(); receipt["deleted"] = true; return receipt;
         }
 
         private string OutputPath(Dictionary<string, object> p, bool projectFile)
@@ -4135,10 +4292,25 @@ namespace CutBridge.VegasConnector
             }
             return new Dictionary<string, object>
             {
+                { "action", "render" }, { "renderer", rendererName }, { "project_fps", project.Video.FrameRate }, { "file", FileIdentity(path) },
                 { "path", path }, { "status", status.ToString() }, { "start", Math.Round(start, 6) }, { "duration", Math.Round(duration, 6) },
                 { "template", TemplateInfo(selected) }, { "warnings", warnings }, { "replaced_existing", replaced },
                 { "elapsed_seconds", Math.Round(elapsed, 2) }, { "realtime_factor", OutputRules.RealtimeFactor(duration, elapsed) }
             };
+        }
+
+        // Size and date of the finished file, as Python's os.stat gives them (nanoseconds since 1970, a decimal string): a later audit
+        // can tell this export from another one that took its name.
+        private static object FileIdentity(string path)
+        {
+            try
+            {
+                FileInfo file = new FileInfo(path);
+                return new Dictionary<string, object> { { "bytes", file.Length },
+                    { "modified_ns", ((file.LastWriteTimeUtc.Ticks - 621355968000000000L) * 100L).ToString(System.Globalization.CultureInfo.InvariantCulture) } };
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
         }
 
         private static object Read(Func<object> getter)

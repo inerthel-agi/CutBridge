@@ -93,3 +93,21 @@ exists but was not executed. Re-check after a VEGAS update.
 - `UndoBlock.Cancel` suppresses the undo entry only: a cancelled block left the tracks it created (2026-10-18). Cancel is never
   used to roll back; the connector cancels only when the timeline fingerprint is unchanged.
 - Behaviour with a modal VEGAS dialog open (the connector reports `uncertain`).
+
+## What VEGAS does around an edit (measured 2026-12-23, build 302)
+
+The forecast of `vegas_batch` follows these. `scripts/verify-preview.py` compares it with VEGAS, value by value.
+
+- `Timecode.FromSeconds(s)` is `(long)(s * 1e7 + 0.5)`; reading back divides the ticks by 1e7.
+- `Project.Length` is the latest of the event ends, the markers, the region ends and the caption markers.
+- Automatic crossfade: an event that starts inside an earlier one shows a fade-in as long as the overlap (the longest, with several).
+  Its own fade is hidden and comes back when the two part. An event that lies wholly inside another gets none.
+- Split: the left part keeps the fade-in, the right part the fade-out. The new edges get 0 for a picture and 0.01 s for a sound.
+  Both keep the group, effects, transitions, mute and name. Pan/crop keyframes and speed ramps are cut in two.
+- Quick fade: when the source offset of a sound changes (`edit_event` `offset`, a speed with an offset, `replace_media`), its fades
+  shorter than 10 ms grow to 10 ms, unless the same call gives them.
+- New typed tracks go at the end; `insert_video_track`, `insert_at`, an adjustment track and subtitles shift the tracks below them.
+- A rewritten volume envelope keeps its point at 0 s, with its level.
+- `Project.Undo()` of a batch that had just made a title hung VEGAS once: its main thread waited for a thread of its own that never
+  ended. The batch had not been redrawn since the title was made. The connector now calls `UpdateUI()` before that undo; the same
+  batch then failed and was undone 12 times out of 12. One hang and one fix: the cause inside VEGAS is not proven.

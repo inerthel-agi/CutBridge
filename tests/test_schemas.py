@@ -176,13 +176,13 @@ class SchemaTests(unittest.TestCase):
         listing = TOOL_MAP["vegas_list_effects"]["description"]
         for promise in ("current value", "OFX", "choices"):  # the connector returns parameters: null here
             self.assertNotIn(promise, listing)
-        source = (ROOT / "vegas" / "Actions.cs").read_text("utf-8")
+        source = (ROOT / "vegas" / "StepRules.cs").read_text("utf-8")
         fallback = re.search(r'"include_audio",\s*(true|false)', source).group(1) == "true"
         self.assertIs(clip["include_audio"]["default"], fallback)
 
     # PROTO-06
     def test_python_bounds_stay_inside_the_connector_literal_bounds(self):
-        source = (ROOT / "vegas" / "Actions.cs").read_text("utf-8") + (ROOT / "vegas" / "Protocol.cs").read_text("utf-8")
+        source = "".join((ROOT / "vegas" / name).read_text("utf-8") for name in ("Actions.cs", "Protocol.cs", "StepRules.cs"))
         connector = {}
         for name, low, high in re.findall(r'Protocol\.Number\(\w+, "(\w+)", ([-\d.]+), ([-\d.]+)\)', source):
             connector.setdefault(name, []).append((float(low), float(high)))
@@ -668,7 +668,11 @@ class SchemaTests(unittest.TestCase):
         # 64732 with cutbridge_profile and score picture (about 0.13 kB).
         # 64687 with vegas_batch and vegas_ripple (about 1.6 kB), duck, variants, grid, transients, kits and memory keywords (about
         # 1.3 kB), paid for by leaving out readOnlyHint false (the MCP default), empty required lists and repeated descriptions.
-        self.assertLess(len(json.dumps(TOOLS, separators=(",", ":"))), 64800)
+        # 1.4.0: the ceiling is 81920 (80 KiB) by the user's decision; it is a limit, not room to fill. 67822 with cutbridge_quality_check
+        # (2.6 kB), vegas_batch dry_run and preview_id, get_project event_ids and summary.
+        size = lambda value: len(json.dumps(value, separators=(",", ":")))
+        largest = sorted(((size(tool), tool["name"]) for tool in TOOLS), reverse=True)[:5]
+        self.assertLess(size(TOOLS), 81920, f"{size(TOOLS)} bytes; the largest: " + ", ".join(f"{name} {bytes_}" for bytes_, name in largest))
 
 
 if __name__ == "__main__":

@@ -90,8 +90,11 @@ What an agent connected to CutBridge can do, and what to approve by hand.
   rights, an agent with shell access included, can rewrite it and its head copy
   together. `report` writes an HTML page and copies of the files it is given into
   a new folder of the workspace: no script, no network, text escaped.
-  `cutbridge_evidence` and `cutbridge_profile` write to the media
-  cache only (a profile is also stored in a workspace when one is given).
+  `cutbridge_evidence`, `cutbridge_profile` and `cutbridge_quality_check` write to the media
+  cache only (a profile or an audit is also stored in a workspace when one is given).
+- **A forecast changes nothing.** `vegas_batch` with `dry_run: true` is sent to VEGAS as a separate read-only action. A connector
+  without it refuses; the edit is never sent instead. The `preview_id` it returns guards against a changed project, file or
+  step. It is not your approval, and neither is a quality check that says `pass`.
 - **Your memory.** `cutbridge_memory` keeps your feedback in
   `CUTBRIDGE_MEMORY`, else `memory` beside the mailbox folder. Its `delete`
   removes a case file: approve it by hand. Cases are not journaled.

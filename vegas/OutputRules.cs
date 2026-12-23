@@ -1237,6 +1237,9 @@ namespace CutBridge.VegasConnector
                 + (String.IsNullOrEmpty(error) ? "" : " (" + error + ")") + ": inspect this track in VEGAS.";
         }
 
+        internal static readonly string[] CompositeNames = { "normal", "add", "subtract", "multiply", "screen", "overlay", "hard_light", "dodge", "burn", "darken",
+            "lighten", "difference", "cut" };
+
         // Only normal source-alpha tracks cover a black backdrop on their own (B2); Multiply and other blend/mask modes do not hide gaps beneath them.
         internal static bool CoversBackdrop(string compositeMode)
         {
@@ -1367,7 +1370,7 @@ namespace CutBridge.VegasConnector
         internal long Id, Start, End, Group;
         internal int Track;
         internal bool Locked, InScope;
-        internal string Name;
+        internal string Name, Label;      // Label: how to name an event that has no ID yet (a forecast's "$0.0"); null for the ID
     }
 
     // The envelope point times and track motion keyframe times of one track in scope.
@@ -1506,7 +1509,7 @@ namespace CutBridge.VegasConnector
 
         private static string Describe(RippleEvent ev)
         {
-            return ev.Id + (string.IsNullOrEmpty(ev.Name) ? "" : " (" + ev.Name + ")") + " on track " + ev.Track;
+            return (ev.Label ?? ev.Id.ToString(CultureInfo.InvariantCulture)) + (string.IsNullOrEmpty(ev.Name) ? "" : " (" + ev.Name + ")") + " on track " + ev.Track;
         }
     }
 

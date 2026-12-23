@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.4.0 (2026-12-23)
+
+To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
+and restart the CutBridge MCP connection. The server expects connector 1.4.0.
+With connector 1.3.1, a dry run and `event_ids` are refused before anything
+is queued. A summary request falls back to a full project read.
+
+- `vegas_batch` accepts `dry_run: true` for all 20 step types. The forecast
+  runs on a copy of the timeline and preserves undo history. It reports
+  moves, gaps, overlaps, blocked steps and anything it cannot verify.
+  Pass the returned `preview_id` when applying the batch to check the
+  project, revision, steps and media metadata again.
+- `cutbridge_quality_check` audits a finished render in one call: delivery,
+  picture, sound, sync and cuts, with a verdict, the checks that were not made and
+  findings placed by frame. With the preflight and render jobs, findings also
+  give the project time. A direction workspace keeps the audits; reading one
+  back decodes nothing.
+- The local HTML report groups findings by domain, lists checks still due
+  and includes frames on request. It flags changed content even when the
+  file size and modification time match an earlier audit.
+- From the command line: `--list-tools` and `--describe` read the tool
+  catalog offline, `--summary` prints a compact reply, and `--return-on-approval`
+  stops waiting when a render needs the user.
+- `vegas_get_project` accepts `summary: true` (tracks without events) and
+  `event_ids`. Receipts of `vegas_preflight` and `vegas_render` name their
+  renderer and project rate, and a render names the size and date of its file.
+- `vegas_batch` redraws VEGAS once instead of after each step: 64 steps on
+  1,536 events took 0.4 s instead of 5.5 s.
+- With `--wait`, a job's reply keeps its `job_id` and the warnings of its receipt.
+  Queue and summary messages direct callers to the original job for details.
+- Quality and render checks distinguish files with identical sizes and timestamps by SHA-256.
+  Concurrent saves of an identical audit share one record. Requested stem checks on silent video
+  without an audio stream report missing coverage.
+- Previewed batches recheck the size and modification time of imported media after waiting
+  for VEGAS and again in the connector before editing.
+- `Install-Vegas.ps1` preserves the newest connector backup even when
+  `work` already contains five backups with legacy names.
+
 ## 1.3.1 (2026-12-23)
 
 Close VEGAS, run `scripts/Install-Vegas.ps1` and restart the CutBridge MCP

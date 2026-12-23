@@ -288,10 +288,15 @@ class ScriptHarness(unittest.TestCase):
         self.prepare_build()
         self.assertEqual(self.install().returncode, 0)
         self.prepare_build(b"connector-2", "digest-2")
+        old = [self.project / "work" / f"connector-backup-{letter * 32}.dll" for letter in "3458b"]   # early versions named them at random
+        for path in old:
+            path.write_bytes(b"older")
         done = self.install()
         self.assertEqual(done.returncode, 0, done.text)
         self.assertEqual((self.documents / "CutBridge.Vegas.dll").read_bytes(), b"connector-2")
-        backups = self.backups()
+        kept = self.backups()
+        self.assertEqual((len(kept), old[0].exists()), (5, False), "the oldest name goes, never the backup just made")
+        backups = [path for path in kept if path not in old]
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), b"connector-1")
         self.assertRegex(backups[0].name, r"^connector-backup-\d{8}T\d{9}Z\.dll$")
@@ -456,7 +461,7 @@ class ScriptHarness(unittest.TestCase):
         done = self.ps("Test-Vegas.ps1", "-OfflineOnly", timeout=600)
         self.assertEqual(done.returncode, 0, done.text)
         self.assertIn("SKIPPED: mailbox checks", done.text)
-        self.assertRegex(done.text, r"RESULT: Protocol PASS, Session PASS, Rules PASS, Mailbox SKIPPED")
+        self.assertRegex(done.text, r"RESULT: Protocol PASS, Session PASS, Rules PASS, Forecast PASS, Mailbox SKIPPED")
 
     @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
     def test_test_vegas_skips_windowsapps_python_alias_and_fails_without_usable_python(self):

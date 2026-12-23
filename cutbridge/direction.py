@@ -20,7 +20,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from .bridge import SERVER_ROOT, file_lock, media_transfer, read_json, timestamp, utc_now, write_json
-from .schemas import FX_CHAIN, MAX_SECONDS, TEXT, TOOLS, ToolError, absolute_path, inside_dir, obj, validate, validate_crop, within_output_root
+from .schemas import FX_CHAIN, MAX_SECONDS, QUALITY_DOMAINS, QUALITY_SEVERITIES, TEXT, TOOLS, ToolError, absolute_path, inside_dir, obj, validate, validate_crop, within_output_root
 
 ID_PATTERN = "^[a-z0-9][a-z0-9_]{0,39}$"   # a subset of the effects engine's names ([a-z0-9_]{1,40})
 MAX_DOCUMENT = 262144
@@ -97,7 +97,21 @@ KIT = {"name": TEXT,
                                 "by": strings("user", "agent"), "case": ID}, ("name", "value", "by"))},
        "by": strings("user", "agent"), "case": ID}
 
-# Version 1 of every type: (fields, required). profile is written by the server (D1); case lives in memory (D3).
+# A quality audit, written by quality.py: what was measured, on which file, and what could not be checked.
+NUMBER = {"type": "number", "minimum": -2**53, "maximum": 2**53}
+AUDITED = obj({**FILE["properties"], "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}, ("path", "bytes", "modified_ns"))
+AUDIT_FINDING = obj({"id": ID, "n": {"type": "integer", "minimum": 1, "maximum": 1000000}, "domain": strings(*QUALITY_DOMAINS), "code": ID,
+                     "severity": strings(*QUALITY_SEVERITIES), "certainty": strings("measured", "likely", "possible"), "message": TEXT,
+                     "start": NUMBER, "end": NUMBER, "frame": FRAME, "end_frame": FRAME,                     # the file's own time and frames
+                     "timeline_start": NUMBER, "timeline_end": NUMBER, "timeline_frame": FRAME,             # the project's, when a render receipt places the file
+                     "track_index": FRAME, "event_id": TEXT, "value": NUMBER, "limit": NUMBER, "unit": TEXT, "count": FRAME,
+                     "source": TEXT, "evidence": EVIDENCE, "next": TEXT},
+                    ("n", "domain", "code", "severity", "certainty", "message", "source"))
+COVERAGE = obj({"check": ID, "domain": strings(*QUALITY_DOMAINS), "required": BOOL, "detail": TEXT, "findings": FRAME,
+                "status": strings("measured", "not_applicable", "unavailable", "incomplete", "stale", "truncated", "human_required")},
+               ("check", "domain", "status", "required"))
+AUDIT_KEY = {"type": "string", "pattern": "^[0-9a-f]{24}$"}
+# Version 1 of every type: (fields, required). profile and audit are written by the server (D1, 1.4.0); case lives in memory (D3).
 FIELDS = {
     "brief": ({"mode": strings("autonomous", "collaborative", "guided"), "request": TEXT,
                "references": {"type": "array", "maxItems": 32, "items": obj({"text": TEXT, "source": FILE}, ("text",))},
@@ -125,6 +139,14 @@ FIELDS = {
                     "appraisals": {"type": "array", "maxItems": 50, "items": APPRAISAL}, "compared": IDS},
                    ("level", "evaluator")),
     "profile": ({"target": FILE, "rate": RATE, "tracks": OPAQUE, "summaries": OPAQUE, "measures": OPAQUE, "intention": ID}, ("target", "rate")),
+    "audit": ({"target": AUDITED, "audit_key": AUDIT_KEY, "verdict": strings("pass", "review", "fail", "incomplete"),
+               "scope": strings("render", "linked"), "counts": OPAQUE, "measures": OPAQUE, "recipe": OPAQUE, "links": OPAQUE,
+               "coverage": {"type": "array", "maxItems": 100, "items": COVERAGE},
+               "findings": {"type": "array", "maxItems": 2000, "items": AUDIT_FINDING}, "pages": IDS},
+              ("target", "audit_key", "verdict", "scope", "counts", "coverage", "findings")),
+    # The findings an audit does not hold itself, written before it: the audit names its pages.
+    "audit_page": ({"audit_key": AUDIT_KEY, "page": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "findings": {"type": "array", "minItems": 1, "maxItems": 2000, "items": AUDIT_FINDING}}, ("audit_key", "page", "findings")),
     "case": ({"scope": strings("sequence", "edit", "effect_item"),
               "shown": obj({"ids": IDS, "files": {"type": "array", "maxItems": 16, "items": FILE}}),
               "user_words": TEXT, "context": TEXT, "applies_to": strings("this_video", "similar_context", "always"),
@@ -134,7 +156,7 @@ FIELDS = {
 VERSIONS = {name: (1,) for name in FIELDS}   # versions read, oldest first; the last one is the one written
 PUT_TYPES = ("brief", "material", "intention", "proposal", "sketch", "evaluation", "kit")
 SUB_ITEMS = {"material": {"items": "i"}, "intention": {"sequences": "s", "declared_choices": "c"},
-             "evaluation": {"findings": "f", "appraisals": "a"}}
+             "evaluation": {"findings": "f", "appraisals": "a"}, "audit": {"findings": "q"}}
 HEADER = obj({"type": strings(*FIELDS), "version": {"type": "integer", "minimum": 1, "maximum": 1000}}, ("type", "version"))
 SERVER_FIELDS = ("id", "workspace", "created_utc", "author", "media_transfer")
 AGENT_KINDS = ("decision", "doubt", "checkpoint", "transfer_declared", "export", "stop")
@@ -148,7 +170,7 @@ ACTIONS = {"init": ((), ()), "put": (("document",), ()), "get": (("id",), ()), "
            "seal": (("id",), ("project_token", "expected_revision", "timeline")),
            "amend": (("document",), ("project_token", "expected_revision", "timeline")),
            "journal": (("entry",), ()), "verify": ((), ()), "export": (("ids",), ()), "schema": (("type",), ()),
-           "report": ((), ("files",))}
+           "report": ((), ("files", "ids", "stills"))}
 
 
 def canonical(value):
@@ -528,7 +550,7 @@ def _check_references(doc_type, document, docs, items, amending):
     for index, value in enumerate(document.get("compared", [])):
         need(value, f"{label}.compared[{index}]", ("proposal", "sketch"))
     timeline = _current_timeline(docs)
-    for index, finding in enumerate(document.get("findings", [])):
+    for index, finding in enumerate(document.get("findings", []) if doc_type == "evaluation" else []):   # an audit's findings refer to no document
         where = f"{label}.findings[{index}]"
         for key, collection in (("sequence", "sequences"), ("declared_choice", "declared_choices")):
             if key in finding:
@@ -1099,6 +1121,21 @@ def export(ws, ids):
     return {"moments": moments}
 
 
+def current_intention(ws):
+    """(id, intention, kit id, kit) of the intention in force: the latest that is neither superseded nor modified outside
+    CutBridge; kit is None when it adopts none that can be read. None without an intention."""
+    docs = ws.index()
+    for doc_id, info in sorted(docs.items(), key=lambda pair: -pair[1]["seq"]):
+        if info.get("type") == "intention" and "superseded_by" not in info:
+            document, modified = ws.read(doc_id, info)
+            if document is None or modified:
+                continue
+            kit_id = document.get("kit")
+            kit, altered = ws.read(kit_id, docs[kit_id]) if kit_id in docs else (None, True)
+            return doc_id, document, kit_id, None if altered else kit
+    return None
+
+
 def identity(path):
     metadata = Path(path).stat()
     return {"path": str(path), "bytes": metadata.st_size, "modified_ns": str(metadata.st_mtime_ns)}
@@ -1106,10 +1143,15 @@ def identity(path):
 
 def put_server(ws, doc_type, fields, author):
     """Store a document CutBridge itself wrote (profile), under the same checks as put."""
+    with ws.lock():
+        return put_server_locked(ws, doc_type, fields, author)
+
+
+def put_server_locked(ws, doc_type, fields, author):
+    """Caller owns the workspace lock across lookup and publication of related documents."""
     document = validate({"cutbridge_doc": {"type": doc_type, "version": VERSIONS[doc_type][-1]}, **fields}, schema(doc_type), "document")
     canonical(document)
-    with ws.lock():
-        result = _store(ws, doc_type, document, author)
+    result = _store(ws, doc_type, document, author)
     result.pop("docs")
     return result
 
@@ -1321,5 +1363,5 @@ def call(bridge, name, arguments, author=None):
         return verify(ws, bridge)
     if action == "report":
         from . import report
-        return report.write(ws, bridge, arguments.get("files", ()))
+        return report.write(ws, bridge, arguments.get("files", ()), arguments.get("ids"), arguments.get("stills", False))
     return export(ws, arguments["ids"])

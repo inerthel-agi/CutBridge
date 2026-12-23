@@ -19,6 +19,8 @@ import stat
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -69,8 +71,31 @@ def _run(cmd, timeout, cwd=None):
     return done
 
 
+_CONTENT = ContextVar("media_content", default={})
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+@contextmanager
+def content_keys(digests):
+    """Share one fingerprint per input across the nested probes and measurements of a check."""
+    token = _CONTENT.set(digests)
+    try:
+        yield
+    finally:
+        _CONTENT.reset(token)
+
+
 def _key(path, op, **params):
     stat = Path(path).stat()
+    if digest := _CONTENT.get().get(Path(path)):
+        params["content_sha256"] = digest
     blob = json.dumps([CACHE_VERSION, str(path), stat.st_size, stat.st_mtime_ns, op, params], sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:24]
 
@@ -1450,47 +1475,59 @@ def _outside(intervals, allowed):
 
 
 def _expect_problems(expect, result, scene_changes=(), frames=(), unexpected=()):
+    """The expectation's problems, each {code, severity: problem, message, value?, limit?, unit?, start?}: the message is the
+    text render_check has always reported; the other keys are the measured numbers (never parsed back out of the text)."""
     problems = []
+
+    def fail(code, message, **fields):
+        problems.append({"code": code, "severity": "problem", "message": message, **{k: v for k, v in fields.items() if v is not None}})
+
     fps = result["fps"] or 0
     seconds = result["decoded_seconds"] if result["decoded_seconds"] is not None else result["container_duration"]
     if "width" in expect and result["width"] != expect["width"]:
-        problems.append(f"width is {result['width']}, expected {expect['width']}")
+        fail("width_mismatch", f"width is {result['width']}, expected {expect['width']}", value=result["width"], limit=expect["width"], unit="px")
     if "height" in expect and result["height"] != expect["height"]:
-        problems.append(f"height is {result['height']}, expected {expect['height']}")
+        fail("height_mismatch", f"height is {result['height']}, expected {expect['height']}", value=result["height"], limit=expect["height"], unit="px")
     if "fps" in expect and (not fps or abs(fps - expect["fps"]) > 0.01):
-        problems.append(f"frame rate is {fps}, expected {expect['fps']}")
+        fail("rate_mismatch", f"frame rate is {fps}, expected {expect['fps']}", value=fps or None, limit=expect["fps"], unit="fps")
     if "duration" in expect and (seconds is None or abs(seconds - expect["duration"]) > max(0.1, 2 / fps if fps else 0)):
-        problems.append(f"duration is {seconds}, expected {expect['duration']}")
+        fail("duration_mismatch", f"duration is {seconds}, expected {expect['duration']}", value=seconds, limit=expect["duration"], unit="s")
     if unexpected:   # every fragment, not only the listed ones
         first, last = unexpected[0], unexpected[-1]
-        problems.append(f"{len(unexpected)} black interval(s) outside allowed_black, first {first['start']}-{first['end']} s"
-                        + (f", last {last['start']}-{last['end']} s" if len(unexpected) > 1 else ""))
+        fail("black_outside_allowed", f"{len(unexpected)} black interval(s) outside allowed_black, first {first['start']}-{first['end']} s"
+             + (f", last {last['start']}-{last['end']} s" if len(unexpected) > 1 else ""), value=len(unexpected), unit="intervals",
+             start=first["start"], end=first["end"])
     if "max_black_seconds" in expect and (result["black_seconds"] or 0) > expect["max_black_seconds"]:
-        problems.append(f"black for {result['black_seconds']} s, more than the allowed {expect['max_black_seconds']} s")
+        fail("black_too_long", f"black for {result['black_seconds']} s, more than the allowed {expect['max_black_seconds']} s",
+             value=result["black_seconds"], limit=expect["max_black_seconds"], unit="s")
     lufs, peak = result["integrated_lufs"], result["true_peak_dbfs"]
     if "lufs_min" in expect and (lufs is None or lufs < expect["lufs_min"]):
-        problems.append(f"integrated loudness is {lufs} LUFS, below {expect['lufs_min']}")
+        fail("loudness_below", f"integrated loudness is {lufs} LUFS, below {expect['lufs_min']}", value=lufs, limit=expect["lufs_min"], unit="LUFS")
     if "lufs_max" in expect and (lufs is None or lufs > expect["lufs_max"]):
-        problems.append(f"integrated loudness is {lufs} LUFS, above {expect['lufs_max']}")
+        fail("loudness_above", f"integrated loudness is {lufs} LUFS, above {expect['lufs_max']}", value=lufs, limit=expect["lufs_max"], unit="LUFS")
     if "true_peak_max" in expect and (peak is None or peak > expect["true_peak_max"]):
-        problems.append(f"true peak is {peak} dBFS, above {expect['true_peak_max']}")
+        fail("true_peak_above", f"true peak is {peak} dBFS, above {expect['true_peak_max']}", value=peak, limit=expect["true_peak_max"], unit="dBFS")
     # One frame either way: VEGAS snaps cuts to frames, and scdet reports the first frame of the new shot.
     tolerance = (1 / fps if fps else 0.04) + 0.001
     missing = [at for at in expect.get("cuts", []) if not any(abs(change["time"] - at) <= tolerance for change in scene_changes)]
     if missing:
-        problems.append(f"no hard cut within one frame of {len(missing)} expected time(s): {missing[:10]}")
+        fail("cut_missing", f"no hard cut within one frame of {len(missing)} expected time(s): {missing[:10]}", value=len(missing), unit="cuts",
+             start=missing[0])
     for check, measured in zip(expect.get("frames", []), frames):
         at = check["time"]
         if "min_luma" in check and measured["luma_mean"] < check["min_luma"]:
-            problems.append(f"frame at {at} s has mean luma {measured['luma_mean']}, below {check['min_luma']}")
+            fail("frame_luma_low", f"frame at {at} s has mean luma {measured['luma_mean']}, below {check['min_luma']}",
+                 value=measured["luma_mean"], limit=check["min_luma"], unit="luma", start=at)
         if "max_luma" in check and measured["luma_mean"] > check["max_luma"]:
-            problems.append(f"frame at {at} s has mean luma {measured['luma_mean']}, above {check['max_luma']}")
+            fail("frame_luma_high", f"frame at {at} s has mean luma {measured['luma_mean']}, above {check['max_luma']}",
+                 value=measured["luma_mean"], limit=check["max_luma"], unit="luma", start=at)
         if "max_white_percent" in check and measured["white_percent"] > check["max_white_percent"]:
-            problems.append(f"frame at {at} s is {measured['white_percent']} % near-white, above {check['max_white_percent']} %")
+            fail("frame_white_high", f"frame at {at} s is {measured['white_percent']} % near-white, above {check['max_white_percent']} %",
+                 value=measured["white_percent"], limit=check["max_white_percent"], unit="percent", start=at)
     return problems
 
 
-def render_check(path, cache, black_min_duration=None, expect=None):
+def _render_check(path, cache, black_min_duration=None, expect=None):
     """One decoding pass over a render: black intervals, decode errors, and with audio EBU R128 loudness and true peak."""
     meta = info(path, cache)
     video = next((stream for stream in meta["streams"] if stream["type"] == "video"), None)
@@ -1527,33 +1564,47 @@ def render_check(path, cache, black_min_duration=None, expect=None):
         decode_errors = len(ERROR_LINE.findall(log))
         reference = next((stream["duration"] for stream in ([video] if video else []) + audio[:1] if stream.get("duration")), None) or meta["duration"]
         tolerance = max(0.25, 4 / fps if fps else 0)
-        problems, warnings = [], []
+        problems, warnings, findings = [], [], []
+
+        def add(severity, code, message, **fields):
+            # The text goes to problems or warnings as it always did; the structured twin keeps the numbers.
+            findings.append({"code": code, "severity": severity, "message": message,
+                             **{key: value for key, value in fields.items() if value is not None}})
+            (problems if severity == "problem" else warnings).append(message)
+
         end_delta = None
         end_limit = expect.get("max_av_end_delta_seconds", 0.1)
         end_warning = None if "max_av_end_delta_seconds" in expect else 0.04
         if video and audio and all(stream.get(key) is not None for stream in (video, audio[0]) for key in ("start_time", "duration")):
             end_delta = round((audio[0]["start_time"] + audio[0]["duration"]) - (video["start_time"] + video["duration"]), 6)
             message = f"Audio ends {abs(end_delta)} s {'before' if end_delta < 0 else 'after'} video"
+            code = "audio_ends_early" if end_delta < 0 else "audio_ends_late"
             if abs(end_delta) > end_limit:
-                problems.append(f"{message} (limit {end_limit} s)")
+                add("problem", code, f"{message} (limit {end_limit} s)", value=abs(end_delta), limit=end_limit, unit="s")
             elif end_warning is not None and abs(end_delta) > end_warning:
-                warnings.append(f"{message} (warning above {end_warning} s)")
+                add("warning", code, f"{message} (warning above {end_warning} s)", value=abs(end_delta), limit=end_warning, unit="s")
         elif "max_av_end_delta_seconds" in expect:
-            problems.append("Cannot compare endpoints: both video and audio need a start time and duration")
+            add("problem", "endpoints_unknown", "Cannot compare endpoints: both video and audio need a start time and duration")
         elif video and audio:
-            warnings.append("Cannot compare audio and video endpoints: missing stream start time or duration")
+            add("warning", "endpoints_unknown", "Cannot compare audio and video endpoints: missing stream start time or duration")
         if decode_errors:
-            problems.append(f"FFmpeg reported {decode_errors} decoding error line(s); the file may be corrupt or truncated")
+            add("problem", "decode_errors", f"FFmpeg reported {decode_errors} decoding error line(s); the file may be corrupt or truncated",
+                value=decode_errors, unit="lines")
         if reference and decoded is not None and abs(decoded - reference) > tolerance:
-            problems.append(f"Only {decoded} s were decoded but the file declares {reference} s")
+            add("problem", "decoded_short", f"Only {decoded} s were decoded but the file declares {reference} s", value=decoded, limit=reference, unit="s")
         if video is not None and fps and minimum > 1 / fps:
-            warnings.append(f"black_min_duration {minimum} s is longer than one frame ({round(1 / fps, 4)} s): shorter black flashes are not reported")
+            add("warning", "black_min_duration_long", f"black_min_duration {minimum} s is longer than one frame ({round(1 / fps, 4)} s): "
+                "shorter black flashes are not reported", value=minimum, limit=round(1 / fps, 4), unit="s")
         if max(len(black), len(mostly), len(unexpected)) > MAX_BLACK_LISTED:
-            warnings.append(f"Only the first {MAX_BLACK_LISTED} intervals are listed; the totals count all of them")
+            add("warning", "listing_truncated", f"Only the first {MAX_BLACK_LISTED} intervals are listed; the totals count all of them",
+                value=max(len(black), len(mostly), len(unexpected)), limit=MAX_BLACK_LISTED, unit="intervals")
         if len(audio) > 1:
-            warnings.append(f"The file has {len(audio)} audio streams; only the first was measured. Use cutbridge_audio_levels with audio_stream for the others.")
-        if any(not any(item["start"] < other["end"] and other["start"] < item["end"] for other in black) for item in mostly):
-            warnings.append("mostly_black_intervals (at least 80 % of pixels black) can be a dark scene or a missing layer: look at those frames")
+            add("warning", "audio_streams_multiple", f"The file has {len(audio)} audio streams; only the first was measured. "
+                "Use cutbridge_audio_levels with audio_stream for the others.", value=len(audio), unit="streams")
+        orphans = [item for item in mostly if not any(item["start"] < other["end"] and other["start"] < item["end"] for other in black)]
+        if orphans:
+            add("warning", "mostly_black", "mostly_black_intervals (at least 80 % of pixels black) can be a dark scene or a missing layer: look at those frames",
+                value=len(orphans), unit="intervals", start=orphans[0]["start"], end=orphans[0]["end"])
         result = {"kind": "check", "path": str(path), "container_duration": meta["duration"], "decoded_seconds": decoded,
                   "decoded_frames": int(frames[-1]) if frames else None, "decode_errors": decode_errors,
                   "width": (video or {}).get("width"), "height": (video or {}).get("height"), "fps": fps,
@@ -1579,9 +1630,27 @@ def render_check(path, cache, black_min_duration=None, expect=None):
             result["frames"] = [{"time": check["time"], **{key: measured[key] for key in ("luma_mean", "black_percent", "white_percent")}}
                                 for check, measured in zip(expect["frames"], frames)]
         if expect:
-            problems += _expect_problems(expect, result, changes, frames, unexpected)
-        return {**result, "problems": problems, "warnings": warnings, "ok": not problems}
-    return _cached(cache, _key(path, "check", shape=4, black_min_duration=minimum, expect=expect or None), build)
+            expected = _expect_problems(expect, result, changes, frames, unexpected)
+            problems += [item["message"] for item in expected]
+            findings += expected
+        if expect.get("cuts"):   # the scene changes themselves: a quality audit finds the cuts that were not expected
+            result.update(scene_changes=[{"time": round(item["time"], 3), "score": item["score"]} for item in changes[:MAX_DETECTED]],
+                          scene_changes_total=len(changes))
+        return {**result, "problems": problems, "warnings": warnings, "ok": not problems, "findings": findings}
+    return _cached(cache, _key(path, "check", shape=6, black_min_duration=minimum, expect=expect or None), build)
+
+
+def render_check(path, cache, black_min_duration=None, expect=None, structured=False):
+    """The check of one render. The reply keeps its shape; structured=True adds `findings` (every problem and warning as
+    {code, severity, message, value?, limit?, unit?, start?, end?}) and `scene_changes` (quality.py reads both; the reply does not carry them)."""
+    if Path(path) in _CONTENT.get():
+        result = _render_check(path, cache, black_min_duration, expect)
+    else:
+        with content_keys({Path(path): file_sha256(path)}):
+            result = _render_check(path, cache, black_min_duration, expect)
+    if structured:
+        return result
+    return {key: value for key, value in result.items() if key not in ("findings", "scene_changes", "scene_changes_total")}
 
 
 SSIM = re.compile(r"Parsed_ssim_\d+ @ \w+\] SSIM .*?All:([\d.]+)")

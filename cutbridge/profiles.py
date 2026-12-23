@@ -36,7 +36,10 @@ PICTURE_MEASURE = {"version": 1, "method": "FFmpeg signalstats at 320 pixels wid
                                            "10th and 90th percentiles; palette: the colours of every half second's picture, or of every k-th one when "
                                            "more than 1200 remain (k the smallest that leaves at most 1200)"}
 PALETTE_SIZE, PALETTE_FRAMES, PALETTE_COLOURS = (32, 18), 1200, 6
-PICTURE_SHAPE = 2   # shape=2: one pass with the scenes and the count; per-frame motion, cuts applied when read; palette thinned after the pass
+# shape=2: one pass with the scenes and the count; per-frame motion, cuts applied when read; palette thinned after the pass
+# shape=3: per-frame luma and the box of the picture (luma_frames, box), for the quality check
+PICTURE_SHAPE = 3
+BOX = ("x1", "y1", "x2", "y2")   # cropdetect over the whole file: the edges of what is ever brighter than a black bar (line average above 2 of 255)
 SAME_COLOUR = 48   # RGB distance under which two groups of pixels count as one colour of the palette
 
 
@@ -199,7 +202,7 @@ def _decode(path, base, rate, scenes_duration=None, threshold=None, rgb="scale",
     else:
         graph = "[0:v:0]split=3[s][a][b];[s]trim=end=" + f"{float(scenes_duration):.6f}" + f",scdet=threshold={10 if threshold is None else threshold}[sc];"
         loglevel = ["-loglevel", "level+info", "-nostats"]   # scdet reports at info level
-    graph += (f"[a]scale=320:-2:out_range=pc,format=yuv420p,signalstats,metadata=mode=print:file={stats.name}[c];"
+    graph += (f"[a]scale=320:-2:out_range=pc,format=yuv420p,signalstats,cropdetect=limit=2:round=2:reset=0,metadata=mode=print:file={stats.name}[c];"
               f"[b]select='not(mod(n,{sample}))',scale={PALETTE_SIZE[0]}:{PALETTE_SIZE[1]},{rgb},format=rgb24[d]")
     command = [media._tool("ffmpeg"), "-nostdin", "-hide_banner", *loglevel, "-y", "-i", str(path), "-filter_complex", graph,
                "-map", "[c]", "-fps_mode", "passthrough", "-f", "null", "-"]
@@ -208,7 +211,7 @@ def _decode(path, base, rate, scenes_duration=None, threshold=None, rgb="scale",
     command += ["-map", "[d]", "-fps_mode", "passthrough", "-f", "rawvideo", colours.name]
     done = media._run(command, 1800, cwd=base.parent)
     names = {f"lavfi.signalstats.{key}": name for name, key in PICTURE.items()}
-    motion, per_step, frame, step = {}, {name: {} for name in PICTURE if name != "motion"}, -1, 0
+    motion, light, box, per_step, frame, step = {}, {}, {}, {name: {} for name in PICTURE if name != "motion"}, -1, 0
     with stats.open(encoding="ascii", errors="replace") as lines:
         for line in lines:
             if line.startswith("frame:"):
@@ -222,6 +225,10 @@ def _decode(path, base, rate, scenes_duration=None, threshold=None, rgb="scale",
                     motion[frame] = float(value)
                 else:
                     per_step[name].setdefault(step, []).append(float(value))
+                    if name == "luma":
+                        light[frame] = float(value)
+            elif key.startswith("lavfi.cropdetect."):
+                box[key[17:]] = value   # reset=0 only ever widens the box: the last value is the whole file's
     if frame < 0:
         raise ToolError("FFmpeg measured no frame of this file.")
     frames = frame + 1
@@ -229,7 +236,8 @@ def _decode(path, base, rate, scenes_duration=None, threshold=None, rgb="scale",
     # null: no frame of the step could be measured. Motion is kept per frame: the first frames of shots leave it out when read.
     series = {name: [round(sum(values) / len(values), 1) if (values := per_step[name].get(k)) else None for k in range(steps)]
               for name in per_step}
-    series = {"motion_frames": [motion.get(k) for k in range(frames)], **series}
+    series = {"motion_frames": [motion.get(k) for k in range(frames)], "luma_frames": [light.get(k) for k in range(frames)],
+              "box": [int(float(box[key])) for key in BOX] if all(key in box for key in BOX) else None, **series}
     data = colours.read_bytes()
     count = len(data) // (PALETTE_SIZE[0] * PALETTE_SIZE[1] * 3)
     keep = 1
@@ -269,13 +277,18 @@ def _seed(path, cache, meta, video, rate, threshold):
         media._cached(cache, count_key, lambda _: {"kind": "video_frames", "frames": found["frames"]})
 
 
-def _picture(path, cache, rate, total, cuts):
-    """({step_seconds, motion, luma, ...: one value per 0.5 s}, palette): cached apart from the profile. The motion of a step
-    leaves out the first frames of shots (cuts), which is why the per-frame motion is kept and the cuts are applied here."""
+def picture_frames(path, cache):
+    """What the picture pass keeps, cached apart from the profile: per frame the motion and the luma, per 0.5 s the other measures."""
     from .evidence import _reads_as
     video = _video(media.info(path, cache))
-    found = media._cached(cache, _picture_key(path), lambda base: {"kind": "profile_picture", **_decode(
-        path, base, rate, rgb=_reads_as(path, video)[0])["picture"]})
+    return media._cached(cache, _picture_key(path), lambda base: {"kind": "profile_picture", **_decode(
+        path, base, nominal_rate(video), rgb=_reads_as(path, video)[0])["picture"]})
+
+
+def _picture(path, cache, rate, total, cuts):
+    """({step_seconds, motion, luma, ...: one value per 0.5 s}, palette). The motion of a step leaves out the first frames of shots
+    (cuts), which is why the per-frame motion is kept and the cuts are applied here."""
+    found = picture_frames(path, cache)
     steps = math.ceil(Fraction(total) / rate / STEP)
     first_frames, sums, counts = {0, *cuts}, [0.0] * steps, [0] * steps
     for frame, value in enumerate(found["motion_frames"]):

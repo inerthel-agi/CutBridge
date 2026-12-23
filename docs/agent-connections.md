@@ -9,6 +9,10 @@ An open session does not prove that a model is generating, subscribed, or
 available from its provider. No account, credentials, chat history, or global
 model configuration is inspected.
 
+An agent that can run commands does not need this connection:
+[the command line](command-line.md) reaches the same tools and sends no tool
+catalog to the model. A client that stays connected still loads its catalog.
+
 ## Client identity
 
 CutBridge records the `clientInfo` name, title and version received during the

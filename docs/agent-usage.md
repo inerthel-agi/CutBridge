@@ -31,7 +31,9 @@ when unknown. Never guess a model from an application name or subscription.
    Inspection is paged (500 events per call): while `next_offset` is not null,
    call again with that `offset` and the `revision` you received as
    `expected_revision`. Filter with `track_indices` and `start`/`end` for large
-   projects. Never infer missing events. Media probes may add references to the
+   projects. On a large project start with `summary: true` (tracks, counts and
+   spans, no events), then read the window or the `event_ids` you need.
+   Never infer missing events. Media probes may add references to the
    media pool, but no events.
 4. Plan cuts, audio tracks, fades, and the output format. Use `vegas_set_project`
    if the brief specifies resolution or frame rate. Do not erase existing work.
@@ -65,6 +67,13 @@ when unknown. Never guess a model from an application name or subscription.
    batch), `not_needed` (nothing had changed), `failed` or `unknown` (one Ctrl+Z
    in VEGAS reverts it). In every case read the project, check that `revision`
    is the reply's `expected_revision`, then decide; never resend it unread.
+   Send a long, destructive or uncertain batch with `dry_run: true` first (it
+   needs `project_token` and `expected_revision`). Nothing changes. Read `verdict`:
+   `blocked` names the step that would fail and why; `partial` lists under
+   `unverified` what VEGAS alone will decide; `ready` is a full forecast. Look at
+   `issues.introduced` (a new gap or overlap), then send the same steps with
+   the `preview_id`: it is refused if the steps, the files, the project or its
+   revision changed since. A forecast is not the user's approval.
    `vegas_ripple` moves everything after a point by `delta` seconds or closes
    an empty gap (`close_gap: true`), on all tracks with their markers or only
    on `track_indices`. It refuses to part grouped picture and sound or merge incompatible envelope points.
@@ -176,6 +185,13 @@ when unknown. Never guess a model from an application name or subscription.
    measurements, not a viewing you did not do. It decodes the whole file, so a
    long render can take minutes: pass `background: true` to get a job and poll
    `cutbridge_job_status` (one check at a time) instead of holding the session.
+   For a delivery, `cutbridge_quality_check` makes these checks and more in one
+   call: stills, flashes, repeated frames, bars, silences, clicks, and the
+   timeline when you pass `preflight_job_id` and `render_job_id`. Give it the
+   same `expect`, declare what is meant in `intent`, and pass `workspace` to keep
+   the audit. Report the verdict together with `coverage`, the checks it did
+   not make. `pass` is technical: it is not the user's approval, and a warning
+   is a place to look, not a proven fault. See [quality check](quality-check.md).
 10. Audit the render against the plan before calling it done:
    - Cuts: `cutbridge_detect kind=scenes` on the render. Every planned cut should
      appear within a frame; `short_shots` are flash frames to fix.
@@ -559,7 +575,7 @@ and render, plus:
 
 - `vegas_set_audio`: track gain and volume envelope (range read from VEGAS,
   +6 dB maximum in VEGAS 23). `duck` lowers music under speech from cues.
-- `vegas_batch`: up to 64 edits as one job and one undo entry.
+- `vegas_batch`: up to 64 edits as one job and one undo entry; `dry_run` forecasts them.
 - `vegas_ripple`: move everything after a point, or close a gap.
 - `vegas_set_event_motion`: crop, zoom, pan and placement as source-pixel
   rectangles with keyframes. For a 1080x1920 project, a 16:9 clip is fitted with
@@ -599,8 +615,8 @@ project. For track effects and transitions, use snapshots or a short render
 under the current export approval setting. Heavy effects above 1080p cannot
 be previewed with `vegas_preview_effect`.
 
-It does not provide a finished-montage quality assessment. Check each result on a rendered file with
-`cutbridge_extract_frame` and `cutbridge_audio_levels`.
+No tool judges a finished montage. `cutbridge_quality_check` measures technical faults; look at frames with
+`cutbridge_extract_frame` and leave the taste to the user.
 
 ## Sources
 

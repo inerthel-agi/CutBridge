@@ -37,6 +37,8 @@ namespace CutBridge.VegasConnector
             string home = Path.Combine(Path.GetTempPath(), "CutBridge-mailbox-tests-" + Guid.NewGuid().ToString("N"));
             Environment.SetEnvironmentVariable("CUTBRIDGE_HOME", home);
             Assert(Actions.Changes("merge_project") && Actions.Writes("merge_project"), "merge_project is a recorded, guarded mutation");
+            Assert(Array.IndexOf(Actions.Supported, "preview_batch") >= 0 && !Actions.Changes("preview_batch") && !Actions.Writes("preview_batch"),
+                "a forecast is published, and is neither an edit nor a write");
             Session merged = new Session(); merged.MergedSources.Add("D:\\Out\\b.veg"); merged.ProjectChanged();
             Assert(merged.MergedSources.Count == 0, "opening another project forgets the merged sources");
             Bridge first = new Bridge(null, delegate { });

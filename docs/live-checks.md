@@ -51,6 +51,8 @@ Fixtures (in `live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
 | 17 | Modal-dialog format (PROTO-05) | Do this last. Ask for `add_clips` with `png_in_mov.mov`. | The server refuses it before import. If you force it through, VEGAS opens a modal dialog: click it away and note what happened. |
 | 18 | Live scripts | `python scripts/smoke-vegas.py --edit-empty-project`, then `verify-render.py`, `verify-targets.py`, `verify-creative.py --rush <a clip> --sections audio` | `connection: passed`; no section skipped without a `SKIPPED:` line. With `export_mode: approval` (default), each script prints a notice at startup and prompts when a render waits for Export in the CutBridge panel. |
 | 19 | GPU encoder (REL-22) | Render the same project with an NVENC template and a CPU one. | NVENC is clearly faster; record both durations and the real-time factor. |
+| 20 | Forecast (1.4.0) | `python scripts/verify-preview.py --edit-empty-project` on an empty project (about 4 minutes). | Every case passes: the forecast changes nothing, and VEGAS holds the values it gave. The JSON record names the connector build. |
+| 21 | Audit (1.4.0) | Preflight, render a region that holds a planned hole, then `cutbridge_quality_check` with both job ids and `expect.allowed_black: []`. | `scope: linked`; the black and the `gap` finding give the same frame and the same project time. Replace the file and audit again: the receipt is `stale`. |
 
 ## Re-check session (after the Lot 3b fixes)
 

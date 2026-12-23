@@ -2,9 +2,9 @@
 
 ![CutBridge for VEGAS Pro, with an illustrated editing timeline](assets/cutbridge-banner.jpg)
 
-CutBridge connects MCP-compatible agents to VEGAS Pro 23 on Windows.
-Codex, Claude Code, and Gemini CLI can inspect media, edit a timeline, save a
-project, and render through a local VEGAS extension.
+CutBridge lets editors and agents inspect media, preview edits, control
+VEGAS Pro 23 on Windows and audit renders. Use the command line directly
+or connect an MCP client such as Codex, Claude Code or Gemini CLI.
 
 ## Requirements
 
@@ -13,11 +13,9 @@ project, and render through a local VEGAS extension.
   library only. A Microsoft Store `python` alias is not accepted.
 - The Windows .NET Framework C# compiler at
   `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`.
-- At least one installed MCP client: Codex, Claude Code, or Gemini CLI.
-- FFmpeg and FFprobe on `PATH` (tested with 8.1). Only the media tools need
-  them: `cutbridge_media_info`, `_extract_frame`, `_contact_sheet`,
-  `_audio_levels` and `_check_render`. Restart your agent client after
-  installing FFmpeg.
+- FFmpeg and FFprobe on `PATH` for media analysis and render checks (tested
+  with 8.1). Restart any connected agent client after installing FFmpeg.
+- An MCP client only if you use the MCP interface.
 
 ## Install
 
@@ -29,6 +27,11 @@ Windows blocks unsigned scripts by default, so each command passes
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-Vegas.ps1
+```
+
+For MCP clients, also register the server from the checkout.
+
+```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Connect-Agents.ps1 -Apply
 ```
 
@@ -53,6 +56,13 @@ Without `-Apply`, the script prints the commands. Re-running it keeps matching
 entries and refuses to replace a different server named `cutbridge`.
 
 ## Usage
+
+List tools and inspect their arguments offline from the checkout.
+
+```powershell
+python -m cutbridge --list-tools
+python -m cutbridge --describe vegas_batch cutbridge_quality_check
+```
 
 Open VEGAS and select **Tools > Extensions > CutBridge**. The window starts
 accepting local jobs. Stop it with **Stop** or by closing it. To start VEGAS and
@@ -90,7 +100,9 @@ See [agent instructions](docs/agent-usage.md),
 [editing playbooks](docs/editing/ROUTER.md),
 [the safety model](docs/safety-model.md),
 [troubleshooting, upgrade and removal](docs/troubleshooting.md),
-[the effects engine](docs/effects.md) and
+[the effects engine](docs/effects.md),
+[the command line](docs/command-line.md),
+[the quality check](docs/quality-check.md) and
 [the local protocol](docs/protocol.md). Contributors: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Run the automated checks and compile against the installed VEGAS API:
@@ -125,6 +137,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 | `--call` | Tool name | None | Call one tool from the command line. |
 | `--arguments`, `--arguments-file` | JSON object, file | `{}` | Arguments for `--call`. |
 | `--wait`, `--timeout` | Boolean, seconds | Off | With `--call`, poll the job; exit 0 completed, 1 failed, 2 unresolved. |
+| `--return-on-approval` | Boolean | Off | With `--wait`, return as soon as a render waits for the user's approval (exit 2). |
+| `--summary` | Boolean | Off | With `--call`, print a compact reply that keeps the state, errors, guards, totals and blockers. |
+| `--list-tools` | Text, optional | All | Print the tool names, filtered by the text in the name or description. |
+| `--describe` | Tool names | None | Print what the tools need for a correct call. |
 | `--model` | String | None | Declare a model label for this MCP process; it does not select the model. |
 | `--wait-default` | Seconds, 0 to 50 | 20 | MCP server: how long a VEGAS tool waits for its job before answering. 0 returns the receipt at once. |
 | `-VegasAppPath` | Path | Detected | VEGAS application folder for the install, build, test and start scripts. |
@@ -136,10 +152,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
 
 ## Limitations
 
-- Requires an open VEGAS instance and its active CutBridge window. This is an
-  editor connector, not a video-editing model or a desktop chat application.
-  Check a completed `vegas_get_project` job to verify command exchange, rather
-  than status alone.
+- Timeline operations require VEGAS and the CutBridge window. Confirm the
+  connection with `python -m cutbridge --call vegas_get_project --summary --wait`.
+  You can audit a finished file with VEGAS closed.
+- A partial forecast lists checks that require VEGAS or a plug-in. Preview
+  guards compare media size and modification time. A technical audit cannot
+  establish lip sync or replace watching and listening to the export.
 - Supports timing, cuts, audio gain and envelopes, fades, speed, pan/crop
   keyframes, video effects with parameters and keyframes, transitions, video
   dimensions/frame rate, save, render, render cancellation and render checks.

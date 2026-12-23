@@ -23,11 +23,12 @@ from . import __version__
 from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, SERVER_ROOT, ToolError, absolute_path, create_project_folder, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
-EXPECTED_CONNECTOR = "1.3.1"
+EXPECTED_CONNECTOR = "1.4.0"
 # Oldest connector allowed to run mutations, saves and renders. Not an equality check: a documentation
 # bump of EXPECTED_CONNECTOR must not lock everyone out. One place for every action (cancel_render too).
 MIN_CONNECTOR = (0, 5, 0)
-READ_ACTIONS = frozenset(("get_project", "list_renderers", "list_effects", "probe_media", "snapshot", "preflight"))
+READ_ACTIONS = frozenset(("get_project", "list_renderers", "list_effects", "probe_media", "snapshot", "preflight", "preview_batch"))
+FILTERED_READS = (1, 4, 0)  # first connector that knows get_project summary and event_ids
 MAX_JSON_BYTES = 262144  # one request file in the mailbox
 MAX_LINE_BYTES = 1048576  # one JSON-RPC line on stdin (the connector reads up to 1 MiB too)
 MAX_FILE_JSON_BYTES = 16777216
@@ -140,7 +141,7 @@ def write_json(path, value, *, replace=True, max_bytes=MAX_FILE_JSON_BYTES):
     """Write UTF-8 then publish atomically in the same directory."""
     payload = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(payload) > max_bytes:
-        raise ToolError("Bridge JSON exceeds the size limit")
+        raise ToolError(f"Bridge JSON exceeds the size limit ({len(payload)} bytes, at most {max_bytes}). Nothing was written.")
     descriptor, name = tempfile.mkstemp(prefix=".cutbridge-", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     try:
@@ -296,6 +297,7 @@ class Bridge:
         self._bakes = {}
         self._checks = {}
         self._profiles = {}
+        self._audits = {}
         self._progress = {}      # job id -> latest {stage, fraction} of a running interpolation or bake (in this process only)
 
     def _ensure_dirs(self):
@@ -671,12 +673,17 @@ class Bridge:
             if isinstance(supported, list) and action not in supported:
                 raise ToolError(f"This VEGAS connector build does not have {action}. Close VEGAS, run {install_command()}, "
                                 "and restart the extension. Nothing was queued.")
-            if action in ("batch", "ripple") and not isinstance(supported, list):
+            if action in ("batch", "ripple", "preview_batch") and not isinstance(supported, list):
                 raise ToolError(f"This VEGAS connector build does not publish its actions, so {action} cannot be checked. "
                                 f"Close VEGAS, run {install_command()}, and restart the extension. Nothing was queued.")
             if "trim_to_project" in params and "batch" not in (supported or ()):   # before 1.3.0 the connector does not know this field
                 params = {key: value for key, value in params.items() if key != "trim_to_project"}
-            if action == "batch":
+            if action == "get_project" and version_tuple(version) < FILTERED_READS:
+                if "event_ids" in params:
+                    raise ToolError(f"event_ids needs VEGAS connector {'.'.join(map(str, FILTERED_READS))} or later (this one is {version}). "
+                                    "Read the event's track and time window instead (track_indices, start, end). Nothing was queued.")
+                params = {key: value for key, value in params.items() if key != "summary"}   # the older reply holds more, never less
+            if action in ("batch", "preview_batch"):
                 missing = sorted({step["action"] for step in params["steps"]} - set(supported))
                 if missing:
                     raise ToolError(f"This VEGAS connector build cannot run {', '.join(missing)} in a batch. Close VEGAS, run {install_command()}, "
@@ -696,6 +703,10 @@ class Bridge:
             active = self._active_vegas_job()
             if active:
                 raise ToolError(f"VEGAS job {active} is still active. Poll it before submitting another.")
+            if action in ("batch", "preview_batch") and "file_guards" in params:
+                files = params["file_guards"]
+                if files != self._file_guards([item["path"] for item in files]):
+                    raise ToolError("A preview media file changed while waiting for VEGAS. Nothing was queued. Inspect the files and preview again.")
             if busy_wait > 0 and time.monotonic() >= deadline:
                 raise ToolError("VEGAS became free only as the wait for it ended. Nothing was queued; submit again.")
             if action in ("save_project", "render"):
@@ -826,12 +837,21 @@ class Bridge:
         if not isinstance(response, dict) or response.get("id") != job_id or response.get("state") not in ("running", "completed", "failed"):
             raise ToolError("Invalid connector response")
         from .assets import download_job_state
-        thread = (self._downloads.get(job_id) or self._interpolations.get(job_id) or self._bakes.get(job_id) or self._checks.get(job_id)
-                  or self._profiles.get(job_id))
-        response = download_job_state(response, thread, self.home / "responses" / f"{job_id}.json")
+        response = download_job_state(response, self._thread(job_id), self.home / "responses" / f"{job_id}.json")
         if response.get("state") == "running" and job_id in self._progress:
             response = {**response, "progress": self._progress[job_id]}
         return response
+
+    def _thread(self, job_id):
+        for jobs in (self._downloads, self._interpolations, self._bakes, self._checks, self._profiles, self._audits):
+            if job_id in jobs:
+                return jobs[job_id]
+        return None
+
+    def owns(self, job_id):
+        """True while a thread of this process runs the job: it ends with the process, unlike a VEGAS job."""
+        thread = self._thread(job_id)
+        return thread is not None and thread.is_alive()
 
     def list_media(self, directory, recursive=False, projects=False, **page):
         from .media import list_media
@@ -973,19 +993,26 @@ class Bridge:
                 "next": "Poll cutbridge_job_status for the clips and their receipts. Do not start another graphics-card job meanwhile."}
 
     def profile_job(self, measure, store, seconds):
-        """cutbridge_profile background: true, as a job of this process; the arguments were checked before it exists.
+        """cutbridge_profile background: true, as a job of this process; the arguments were checked before it exists."""
+        return self._measured_job("profile", "Profile", "_profiles", measure, store, seconds)
 
-        measure() runs first; store(measured) writes the profile document and returns the result. It runs under the reply's lock
+    def quality_job(self, measure, store, seconds):
+        """cutbridge_quality_check background: true, likewise."""
+        return self._measured_job("quality_check", "Quality check", "_audits", measure, store, seconds)
+
+    def _measured_job(self, kind, label, registry, measure, store, seconds):
+        """measure() runs first; store(measured) writes the document and returns the result. It runs under the reply's lock
         and its completed reply is stored before the lock is released: a failure a poller served first refuses it, so no
         document appears after a served failure, and none without its completed reply."""
-        self._profiles = {key: thread for key, thread in self._profiles.items() if thread.is_alive()}
-        if self._profiles:
-            raise ToolError("A profile is already being measured. Poll it before starting another.")
+        running = {key: thread for key, thread in getattr(self, registry).items() if thread.is_alive()}
+        setattr(self, registry, running)
+        if running:
+            raise ToolError(f"A {label.lower()} is already running. Poll it before starting another.")
         self._ensure_dirs()
         job_id = uuid.uuid4().hex
         response = self.home / "responses" / f"{job_id}.json"
         started = utc_now()
-        write_json(response, {"id": job_id, "state": "running", "kind": "profile", "owner_pid": os.getpid(), "started_utc": timestamp(started),
+        write_json(response, {"id": job_id, "state": "running", "kind": kind, "owner_pid": os.getpid(), "started_utc": timestamp(started),
                               "expires_utc": timestamp(started + timedelta(seconds=seconds))}, replace=False)
 
         def run():
@@ -993,20 +1020,20 @@ class Bridge:
             try:
                 measured = measure()
                 with unsettled(response):
-                    reply = {"id": job_id, "state": "completed", "kind": "profile", "result": store(measured)}
+                    reply = {"id": job_id, "state": "completed", "kind": kind, "result": store(measured)}
                     try:
                         _store(response, reply)
                     except OSError:
                         pass   # stored by finish_download below; the LOST text says to list the workspace if that fails too
             except Exception as error:
-                reply = {"id": job_id, "state": "failed", "kind": "profile",
-                         "error": str(error) if isinstance(error, ToolError) else f"Profile failed ({type(error).__name__})."}
+                reply = {"id": job_id, "state": "failed", "kind": kind,
+                         "error": str(error) if isinstance(error, ToolError) else f"{label} failed ({type(error).__name__})."}
             finish_download(response, reply)
 
-        thread = threading.Thread(target=run, name=f"cutbridge-profile-{job_id}", daemon=False)
-        self._profiles[job_id] = thread
+        thread = threading.Thread(target=run, name=f"cutbridge-{kind}-{job_id}", daemon=False)
+        running[job_id] = thread
         thread.start()
-        return {"job_id": job_id, "state": "running", "next": "Poll cutbridge_job_status (wait_seconds up to 50) for the profile."}
+        return {"job_id": job_id, "state": "running", "next": f"Poll cutbridge_job_status (wait_seconds up to 50) for the {label.lower()}."}
 
     def render_check_job(self, arguments):
         """cutbridge_check_render as a job of this process, so a long decode does not hold the MCP session."""
@@ -1097,6 +1124,9 @@ class Bridge:
         own. Nothing is ever resubmitted. author is the MCP session's declared identity, recorded by cutbridge_direction.
         """
         arguments = validate_tool(name, arguments)
+        if name == "cutbridge_quality_check":
+            from . import quality  # FFmpeg and receipts only: no VEGAS job, no image
+            return quality.call(self, arguments, author)
         if name in AUTHORED_TOOLS:
             from . import direction  # documents and measurements only: no VEGAS job, no image
             return direction.call(self, name, arguments, author)
@@ -1117,7 +1147,12 @@ class Bridge:
         except (ToolError, OSError, ValueError, TypeError) as error:
             # The job is queued: an unreadable reply must not cost the agent its job_id.
             return {**receipt, "wait_error": str(error) if isinstance(error, ToolError) else type(error).__name__}
-        extra = {key: receipt[key] for key in ("warnings", "cues", "duck", "version_mismatch") if key in receipt}
+        return self.merged(receipt, status)
+
+    @staticmethod
+    def merged(receipt, status):
+        """A job's reply with what only its receipt said: its job_id, and what the server noticed while preparing the request."""
+        extra = {key: receipt[key] for key in ("warnings", "step_notes", "cues", "duck", "version_mismatch") if key in receipt}
         return {"job_id": receipt["job_id"], **extra, **status}
 
     def _vegas_params(self, name, arguments):
@@ -1162,17 +1197,82 @@ class Bridge:
         return name.removeprefix("vegas_"), arguments, notes
 
     def _batch(self, arguments, busy_wait):
-        """vegas_batch: every step through _vegas_params, then one job with the wire format {steps: [{action, params}]}."""
-        steps, warnings = [], []
-        for step in arguments["steps"]:
+        """vegas_batch: every step through _vegas_params, then one job with the wire format {steps: [{action, params}]}.
+
+        dry_run sends the same steps to preview_batch, an action of its own that only reads: a connector without it refuses, and
+        no path here turns a forecast into the edit."""
+        steps, warnings, noted = [], [], []
+        for index, step in enumerate(arguments["steps"]):
             action, params, notes = self._vegas_params(f"vegas_{step['action']}", {key: value for key, value in step.items() if key != "action"})
             steps.append({"action": action, "params": params})
             warnings.extend(notes.get("warnings", []))
+            if notes:
+                noted.append({"step": index, **notes})
         guards = {key: arguments[key] for key in ("expected_revision", "project_token") if key in arguments}
+        paths = self._step_paths(steps) if arguments.get("dry_run") or "preview_id" in arguments else []
+        files = self._file_guards(paths)
+        if files:
+            guards["file_guards"] = files
+        if arguments.get("dry_run"):
+            receipt = self.submit("preview_batch", {"steps": steps, **guards, "media": self._media_facts(paths),
+                                                    "preview_id": self._preview_id(steps, guards)}, busy_wait)
+            if noted:
+                receipt["step_notes"] = noted
+            return receipt
+        if "preview_id" in arguments and arguments["preview_id"] != self._preview_id(steps, guards):
+            raise ToolError("preview_id does not match: the steps, a media file, the project or its revision differ from what the dry run read. "
+                            "Nothing was queued. Read vegas_get_project, run the dry run again and look at its result.")
         receipt = self.submit("batch", {"steps": steps, **guards}, busy_wait)
         if warnings:
             receipt["warnings"] = warnings
         return receipt
+
+    @staticmethod
+    def _step_paths(steps):
+        """The media files the steps bring in, each once, in order."""
+        found = {}
+        for step in steps:
+            for item in step["params"].get("clips", []) + step["params"].get("items", []):
+                found.setdefault(item["path"])
+        return list(found)
+
+    @staticmethod
+    def _file_guards(paths):
+        files = []
+        for path in paths:
+            try:
+                metadata = os.stat(path)
+            except OSError as error:
+                raise ToolError(f"Cannot check preview media {path} ({type(error).__name__}). Nothing was queued.") from error
+            files.append({"path": path, "bytes": str(metadata.st_size), "modified_ns": str(metadata.st_mtime_ns)})
+        return files
+
+    @staticmethod
+    def _preview_id(steps, guards):
+        """Bind the normalized steps to the project, revision and file metadata sent to the connector."""
+        blob = json.dumps([2, guards, steps], sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+        return hashlib.sha256(blob.encode("ascii")).hexdigest()[:32]
+
+    def _media_facts(self, paths):
+        """ffprobe's stream lengths for the connector's forecast of a file VEGAS has not opened: a dry run must not add it to the
+        media pool. A file ffprobe cannot read, or whose length it does not know, is left out: the forecast then says it is unknown."""
+        from . import media
+        facts, cache = [], self.media_cache()
+        for path in paths:
+            try:
+                meta = media.info(Path(path), cache)
+            except (ToolError, OSError, ValueError):
+                continue
+            entry = {"path": path}
+            for kind in ("video", "audio"):
+                stream = next((item for item in meta["streams"] if item["type"] == kind), None)
+                seconds = stream and (stream.get("duration") or meta["duration"])
+                if stream:
+                    entry[kind] = {"seconds": seconds or 0, **({key: stream[key] for key in ("width", "height") if stream.get(key)} if kind == "video" else {})}
+            if all(entry[kind]["seconds"] for kind in ("video", "audio") if kind in entry) or any(
+                    stream.get("codec") in media.STILL_CODECS for stream in meta["streams"]):   # a still has no length to know
+                facts.append(entry)
+        return facts
 
     def _route(self, name, arguments, busy_wait=0.0):
         if name == "vegas_batch":

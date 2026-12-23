@@ -25,6 +25,12 @@ Record failures as `evaluation` findings with `register: "technical"`.
   - `frames` checks (`min_luma` where a shot must not be dark),
   - `allowed_black` covering only planned fades or cards (use `[]` for none).
   Call a render clean only when `ok` is `true` and `unexpected_black` is empty.
+- **Audit**: run `cutbridge_quality_check` with the same `expect`, the `workspace`, the
+  `preflight_job_id` and the `render_job_id`. Declare what is meant in `intent`
+  rather than explaining a warning away. Fix every blocker, look at every
+  warning, and name each check of `coverage` that was not made. `fail` and
+  `incomplete` do not pass this gate. `pass` covers this gate only: gates 2 to
+  4 and the `human_required` checks stay open.
 - **Cut & sync audit**:
   - `cutbridge_detect` (`kind: "scenes"`): every planned cut lands within a
     frame; zero unintended `short_shots` (1–2 frame flash frames).

@@ -117,6 +117,21 @@ namespace CutBridge.VegasConnector
                 Directory.CreateDirectory(directory);
                 try
                 {
+                    string clip = Path.Combine(directory, "guard.mp4");
+                    File.WriteAllBytes(clip, new byte[] { 1 });
+                    var stamp = new FileInfo(clip);
+                    var guard = Value("path", clip);
+                    guard["bytes"] = "1";
+                    guard["modified_ns"] = ((stamp.LastWriteTimeUtc.Ticks - 621355968000000000L) * 100L).ToString();
+                    var guarded = Value("file_guards", new object[] { guard });
+                    Protocol.CheckPreviewFiles(guarded);
+                    File.SetLastWriteTimeUtc(clip, stamp.LastWriteTimeUtc.AddSeconds(-5));
+                    Reject(delegate { Protocol.CheckPreviewFiles(guarded); }, "preview file changed while queued");
+                    File.WriteAllBytes(clip, new byte[] { 1, 2 });
+                    File.SetLastWriteTimeUtc(clip, stamp.LastWriteTimeUtc);
+                    Reject(delegate { Protocol.CheckPreviewFiles(guarded); }, "preview file grew while queued");
+                    File.Delete(clip);
+                    Reject(delegate { Protocol.CheckPreviewFiles(guarded); }, "preview file vanished while queued");
                     Assert(Protocol.ResolveHome("C:\\Bridge\\Explicit", directory) == "C:\\Bridge\\Explicit", "explicit override bypasses missing sidecar");
                     Reject(delegate { Protocol.ResolveHome("relative", directory); }, "relative override rejected without fallback");
                     bool missingHome = false;

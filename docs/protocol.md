@@ -203,7 +203,7 @@ For the agent these endings are ordinary `failed` replies (the `approval` field
 says which); the panel's job tape counts them apart, as **declined** (a hollow
 orange tick), and keeps **failed** (a full-height red tick) for real errors.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.3.1", "updated_utc":
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.4.0", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
@@ -357,6 +357,24 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   refused; events are targeted by `event_id`, or `$i.n`: event n of step i's result (`add_clips`: reply order; `split_event`:
   n=0 is the right part; `add_subtitles` and `add_generated`: the events made). `track_index` alone is read when the step runs:
   a step that inserts a track shifts the later indices.
+- `preview_batch` (connector 1.4.0): the forecast behind `vegas_batch` `dry_run: true`. `{steps, project_token, expected_revision,
+  media: [{path, video?: {seconds, width?, height?}, audio?: {seconds}}], preview_id}`. An action of its own, neither an edit nor
+  a write: the server never sends `batch` for a dry run, and refuses one before queueing when the connector does not publish this
+  action. The connector copies the timeline into plain objects, runs the steps on the copy with the parsers the edits use
+  (`vegas/StepRules.cs`, `vegas/Preview.cs`) and reads the revision again (`timeline_unchanged`). It opens no media, adds nothing
+  to the media pool, redraws nothing and leaves no undo entry; `media` holds what FFprobe read of files VEGAS has not opened.
+  Result: `preview: true`, `applied: false`, `verdict` (`ready`; `partial`: something is named in a step's `unverified`; `blocked`:
+  `blocked_step` has the reason, later steps are `not_evaluated`), `steps`, `duration`, `event_count`, `track_count`, `events`
+  (`listed` with `before` and `after`, at most 100), `moves` (a ripple by its shift), `tracks`, `markers`, `regions`, `captions`,
+  `envelopes`, `issues` (gaps, overlaps, events inside another, transitions without overlap, groups out of step: `introduced` with
+  the step, `resolved_total`, `preexisting`), `timing_ms` and `limits`. Event names `$i.n` are the batch's own.
+  `preview_id` names the steps as sent, the project, its revision and the size and modification time of the files. Passed with the
+  real batch, it is recomputed by the server, which refuses a difference. It is neither a secret nor an approval, and optional.
+  For previews and matching applications with imported or replacement media, both actions carry
+  `file_guards: [{path, bytes, modified_ns}]` with decimal strings for size and modification time. The server checks them
+  again after any busy wait. The connector checks them before forecasting or opening the edit's undo block. A missing
+  or changed file stops the job. These guards compare metadata, so a replacement preserving both fields is undetectable.
+  Use a new preview after updating both components. Older builds reject the additional field.
 - `ripple` (also a batch step): `{start, delta | close_gap: true, track_indices?, expected_revision}`. Events starting at or
   after `start` move by `delta` seconds on the chosen tracks (all tracks when omitted; then markers, regions and caption
   markers move too). `close_gap` closes the empty span around `start` exactly (from the events' own times, in ticks of 100 ns). A
@@ -377,7 +395,10 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   reports `duck_intervals_applied`, the number of merged passages starting before the project ends. Later passages
   contribute no attack. If none qualify, the step fails before writing.
 
-- `get_project`: `{offset?:0, limit?:500, track_indices?, start?, end?}`.
+- `get_project`: `{offset?:0, limit?:500, track_indices?, start?, end?, detail?, event_ids?, summary?}`.
+  `event_ids` (connector 1.4.0, at most 100) returns those events only; `events_not_found` counts the missing ones. `summary: true`
+  (1.4.0) returns every track with its counts, start and end and no event. An older connector: `event_ids` is refused before
+  queueing, `summary` is left out and the full reply comes back.
   Return project path, video width/height/fps, `project_token`, `revision`,
   tracks (each with `mute` and `solo`, which the revision covers) and events
   with `track_index`, `event_index`, `event_id`, name,
@@ -618,6 +639,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   0.0005 or the source frame rate differs from the project rate by more than 0.2 % (60 vs 59.94 fps is within tolerance).
   The rule uses the project rate even when a render template is supplied. For `project`, the effective inherited setting
   is unknown. The warning does not measure rendered frames or make `ok` false.
+  Since 1.4.0 the result names its `action`, `renderer`, `template` and `project_fps`: `cutbridge_quality_check` joins it to a render
+  only when the project token, revision, renderer and template agree.
 - `preview_effect`: `{event_id|indices, plugin, presets?, parameters?, times, paths}` (server side: 1 to 3 times inside
   the event, at most 6 presets, one new `.png` path per time for the reference and then for each preset, or once for the
   plug-in's defaults without presets). Reference snapshots first; then, for each preset, the plug-in is added at the end
@@ -715,7 +738,8 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   Require an absolute output path and exact installed renderer/template.
   Render `[start, start+duration)` or the project. `RenderArgs.UseSelection`
   stays false: when true, VEGAS renders the UI selection and ignores the region.
-  Refuse overwriting by default. The receipt adds `template` (name, width,
+  Refuse overwriting by default. Since 1.4.0 the receipt names its `action`, `renderer`, `project_fps` and
+  `file: {bytes, modified_ns}`, read once the file has its final name. The receipt adds `template` (name, width,
   height, fps, video codec) and `warnings`: template frame rate or size unlike
   the project, or video sources faster than the render (a 60 fps capture
   rendered at 29.97). The render is written to

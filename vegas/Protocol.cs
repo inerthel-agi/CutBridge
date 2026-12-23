@@ -11,7 +11,7 @@ namespace CutBridge.VegasConnector
 {
     internal static class Protocol
     {
-        internal const string Version = "1.3.1";
+        internal const string Version = "1.4.0";
         internal const int MaxJsonBytes = 1048576;
         internal static readonly Regex IdPattern = new Regex("^[0-9a-f]{32}$", RegexOptions.CultureInvariant);
 
@@ -266,6 +266,21 @@ namespace CutBridge.VegasConnector
             double number = Number(value, name, min, max);
             if (number != Math.Truncate(number)) throw new ArgumentException(name + " must be an integer.");
             return (int)number;
+        }
+
+        internal static void CheckPreviewFiles(Dictionary<string, object> parameters)
+        {
+            if (!parameters.ContainsKey("file_guards")) return;
+            foreach (object raw in Array(parameters, "file_guards", 64 * 256))
+            {
+                var guard = Object(raw, "file_guard");
+                Keys(guard, "path", "bytes", "modified_ns");
+                var file = new FileInfo(AbsolutePath(String(guard, "path")));
+                var culture = System.Globalization.CultureInfo.InvariantCulture;
+                if (!file.Exists || file.Length.ToString(culture) != String(guard, "bytes") ||
+                    ((file.LastWriteTimeUtc.Ticks - 621355968000000000L) * 100L).ToString(culture) != String(guard, "modified_ns"))
+                    throw new ArgumentException("Preview media changed or disappeared: " + file.FullName + ". Nothing was changed. Inspect the files and preview again.");
+            }
         }
 
         internal static object[] Array(Dictionary<string, object> value, string name, int max)

@@ -1,5 +1,101 @@
 # Verification record
 
+## 1.4.0 release checks, 2026-12-23 (VEGAS Pro 23 build 302)
+
+The installed connector and the heartbeat both reported SHA-256
+`9146b209964febf36850b8e8100ef6c896d6bf66e5980d241da8e9250d8b6367`.
+All media and projects were disposable. The initial empty project state was restored and VEGAS closed.
+
+- After Python checked a previewed import, the test changed the source's timestamp just before
+  publishing the request. VEGAS refused it before editing. The revision and empty track list
+  stayed unchanged. A separate import with a matching file succeeded. A simulated busy wait
+  tested the earlier refusal in Python, before queueing.
+- A ten-step volume batch returned a compact CLI receipt. Reading its job ID returned all ten
+  steps. One undo restored the original revision. The full `scripts/verify-preview.py` run on
+  fresh fixtures passed 66 cases with 2,031 values compared and three left unverified.
+- The preflight was clean. The approved 4.004 s AVC NVENC export at 30000/1001 fps had zero
+  black intervals and decode errors. The audio ended 78.667 ms early, a warning. Two concurrent
+  CLI processes auditing the same export with the same preflight and render receipts returned
+  one shared audit ID. The workspace verified and the local report was generated.
+- The connector reported `export_mode: approval` before submission. The session
+  observed `awaiting_approval: true` and then `completed` for the same render job.
+  In `vegas/Bridge.cs`, `ServiceApproval` starts a held render only after the
+  panel approves it. Enabling Auto export affects subsequent jobs. The later
+  `auto` heartbeat therefore does not change this result. The terminal receipt
+  alone does not retain the intermediate approval state.
+- On a video-only copy, supplied speech and music tracks led to `incomplete`. Replacing the
+  copy with a black version of the same size and timestamp produced `fail` with 3.971 s of black.
+  The earlier audit returned `current: false`. An independent test used a moving test pattern
+  that passed before replacement. The connector's file guards use size and time. The audit
+  and render check also read the content digest.
+- A fresh MCP 1.4.0 process read the saved audit and reproduced its measurements from an
+  empty cache. The full Python rerun after the last source change passed all 779 tests
+  (322.975 s). The connector built. Offline checks passed for protocol (135), sessions (44),
+  rules (492), projections (706) and simulated mailbox behavior (130).
+
+## 1.4.0 earlier builds, 2026-12-23 (VEGAS Pro 23 build 302, Steam)
+
+Connector SHA-256 `f77f8684ab6bea90c8411fdb49c364a4150bc5279ad6bc4aedb05536dcecd3cb`, loaded by VEGAS (same digest in the heartbeat). Disposable projects, generated media, NVENC templates.
+Windows 11, Python 3.14.10, FFmpeg 8.1. The export, the timings and the compatibility checks below ran on the build before it, SHA-256
+`5332cd0f3b0cdd0434df72ae9590d17625a93cb59f00b28e2c1a38e46f122ce9`, with Auto export turned on by the user. The final build changes the forecast's reading of track visibility
+and one argument check; its export code is the same. No export was repeated on it, at the user's request; the follow-up build above made one.
+
+**Inside VEGAS**
+
+- `scripts/verify-preview.py`: 66 cases, 2,031 values compared, no difference. Each forecast left the project read unchanged; the steps
+  were then applied with their `preview_id`, read back, compared and undone once. A blocked forecast was applied too: VEGAS refused the same
+  step and the revision came back. The reference edit ran at 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps. After three forecasts,
+  the edit made before them was still the one `undo_last` reverted. A stale revision, a stale `preview_id` and other steps under one were refused.
+- The first comparisons found two wrong forecasts: the 10 ms quick fade of a sound whose source offset changes. Fixed, then checked again.
+- VEGAS hung once while undoing a batch that had just made a title: the 1.4.0 build no longer redrew between steps. It now redraws before the
+  undo. The same batch was then refused and undone 20 times in two sessions without a hang, 8 of them on the final build.
+- The final build gave a preflight receipt with its action, renderer, template and rate, and found the hole at project frames 150 to 156.
+- A locked video track and an open Video Event FX window, set by the user, on the final build: 19 checks passed. Four forecasts (cuts, titles and a
+  new file; a ripple; a move and an effect removal on locked clips) left the project read unchanged and the window open, and the edit made
+  before them was still the one undone. VEGAS refused a batch at the locked step that the forecast had named, and undid the step before it.
+  A second batch matched its forecast on 56 values and was undone once. The user saw the cursor and the selection where they were, and no new
+  file in Project Media. The locked clips were also those of the window, so no edit of a clip shown in that window was tried.
+- A real export (`cutbridge_quality_check`): a hole of 6 frames at project frame 150, a region render from frame 60. 13 checks passed: the
+  preflight's `gap` and the measured black both give file frame 90 and project frame 150; the receipt names the file on disk; the
+  audit is kept once and read back with an empty cache; another file at the same path makes the receipt `stale` and the kept audit
+  `current: false`. The export's sound ended 72 ms before the picture, which warns. Copies with the sound cut by 40, 75 and 200 ms gave
+  nothing, a warning and a blocker; explicit limits of 50 and 250 ms replaced both.
+- Compatibility: the 1.4.0 server with connector 1.3.1 refuses a dry run and `event_ids` before queueing, and answers `summary` with the full read. The
+  1.3.1 server with connector 1.4.0 added clips, ran a batch, undid it and ran a preflight. MCP and the command line gave the same project,
+  forecast and audit.
+
+**Timings** on 1,536 events and 500 envelope points, 1.3.1 then 1.4.0. A read also waits for VEGAS to be idle (0 to 0.3 s), so reads vary between runs.
+
+| Operation | 1.3.1 | 1.4.0 |
+|---|---|---|
+| Batch of 64 steps | 5.47 s | 0.44 s |
+| Dry run of the same batch | | 0.33 s, 23,231 bytes (56 ms of forecast) |
+| Ripple of 1,534 events | 0.56 s | 0.43 s |
+| First page, 500 events | 0.33 s, 125,038 bytes | 0.33 to 0.44 s, 124,814 bytes |
+| Every page (4 calls) | 1.33 s | 1.37 to 2.09 s (6 runs) |
+| `summary: true` | | 0.12 s, 887 bytes |
+
+The reference edit from the command line alone (status, two schemas, read, dry run, batch, read) printed 12,230 bytes in 7 calls. The MCP
+tool list in the release contains 63 tools and occupies 67,822 bytes as compact JSON (64,723 in 1.3.1), excluding the JSON-RPC envelope.
+Before the content checks, an audit took 0.7 s for 8 s of 1080p and 39 s for ten minutes of 1080p60.
+
+**Offline**
+
+- 774 Python tests in 161 s, none skipped. 132 protocol, 44 session, 492 rule, 706 forecast and 130 mailbox checks (simulated, not in VEGAS).
+- Detectors on 52 labelled videos and 400 sound effects: thresholds and false positives in `quality-check.md`.
+- The report in Chrome: the real audit at 1440 pixels (light), 240 findings at 375 (light) and 836 (dark), 2,000 findings at 375 (dark), two
+  versions of a file at 836 (light). No horizontal overflow, no text under 4.5:1, focus visible, no request outside its folder. Printed to PDF. Without audits, the page is the one 1.3.1 wrote.
+- Two rounds of independent review reported 41 findings: 3 refuted, the others confirmed and fixed but one, kept on purpose: `pass` stays a
+  technical verdict while human checks are pending, and the reply counts them. A change of behaviour has a test, except
+  the type check of `replace_envelope` on a call without an envelope, which the server makes anyway.
+- The 1.3.1 server lists, verifies, extends and reports a workspace that holds an audit. It cannot read the audit itself, and wrongly calls it
+  modified. The 1.4.0 server verified the workspace after it.
+- `Install-Vegas.ps1` deleted the backup it had just made when five backups with older names were present. Found by its effect here: the
+  backup of the 1.3.1 connector was lost and rebuilt from its commit. Fixed, with a test.
+
+**Not verified** on either build: an edit of the very clip an open Video FX window shows;
+other MCP clients; a screen reader on the report; an hour-long file.
+
 ## 1.3.1, 2026-12-22 (VEGAS Pro 23 build 302)
 
 Live connector SHA-256 `e90c5672bd950df44678f35dea12a6b0dbb5b15be52b6dc74c993a91162aee1b`.

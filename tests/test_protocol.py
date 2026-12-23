@@ -130,7 +130,10 @@ class ProtocolTests(unittest.TestCase):
                         with self.assertRaises(ToolError) as caught:
                             self.bridge.submit(action, {})
                         self.assertIn("Nothing was queued", str(caught.exception))
-        self.assertEqual(len(list((self.home / "requests").glob("*.json"))), len(READ_ACTIONS) * 4)
+            # A forecast needs a connector that publishes the action: an old one is never sent it, and never the edit instead.
+            with self.subTest(version=version, action="preview_batch"), self.assertRaisesRegex(ToolError, "Nothing was queued"):
+                self.bridge.submit("preview_batch", {"steps": []})
+        self.assertEqual(len(list((self.home / "requests").glob("*.json"))), len(READ_ACTIONS - {"preview_batch"}) * 4)
         for version in ("0.5.0", "0.9.0"):  # equal or newer is allowed: no strict equality gate
             self.online(version=version)
             receipt = self.bridge.submit("edit_event", {})
