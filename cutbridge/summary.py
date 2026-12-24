@@ -8,17 +8,18 @@ that reads it. A failed job is never reduced to something that looks fine.
 
 import json
 
-from .schemas import BATCH_ACTIONS, ToolError
+from .schemas import BATCH_ACTIONS, EDITORIAL, ToolError
 
 EDITS = frozenset(f"vegas_{action}" for action in BATCH_ACTIONS) | frozenset(("vegas_set_project", "vegas_undo_last"))
 SUMMARY_TOOLS = EDITS | frozenset(("vegas_get_project", "vegas_batch", "vegas_preflight", "vegas_render", "cutbridge_check_render",
-                                   "cutbridge_quality_check", "cutbridge_status", "cutbridge_job_status", "cutbridge_profile"))
-KNOWN_KINDS = frozenset(("asset_download", "frame_interpolation", "fx_bake", "render_check", "profile", "quality_check", "quality"))
+                                   "cutbridge_quality_check", "cutbridge_status", "cutbridge_job_status", "cutbridge_profile", *EDITORIAL))
+KNOWN_KINDS = frozenset(("asset_download", "frame_interpolation", "fx_bake", "render_check", "profile", "quality_check", "quality", "analysis"))
 LIMIT = 4096  # bytes of compact JSON the summary aims at (a 1500-event project, a 64-step dry run, 200 findings)
 # Per pass: items kept of an ordinary list, blockers kept of any list, characters kept of a long text. Passes shrink until LIMIT.
 PASSES = ((5, 20, 240), (3, 10, 120), (1, 5, 60))
 WHOLE = frozenset(("error", "detail", "reason", "reasons", "next", "settlement", "wait_error", "connector_state", "state", "approval",
-                   "unverified", "rollback", "failed_step", "blocked_step", "preview_id", "project_token", "revision", "path", "sha256"))
+                   "unverified", "rollback", "failed_step", "blocked_step", "preview_id", "project_token", "revision", "path", "sha256", "next_cursor", "blockers",
+                   "excluded"))   # a handoff's exclusions: what a receiving model must not be given, never cut
 PARAMETERS = ("detail", "event_ids", "offset", "limit", "track_indices", "start", "end")  # any of them asks for events: no track summary
 
 
@@ -119,12 +120,16 @@ def _walk(value, key, caps, omitted, where):
             kept, blocked_left = _cut(item, caps)
             out[name] = [_walk(item[index], name, caps, omitted, place) for index in kept]
             total = len(item)
+            paged = isinstance(value.get("total"), int) and "next_cursor" in value   # a page: its total is the whole list, not the page
             if name == "findings" and isinstance(value.get("total"), int):   # a page of an audit: what is left out is counted against the audit
                 total, blocked_left = max(total, value["total"]), blocked_left + (value.get("blockers_after_page") or 0)
+            elif paged:
+                total = max(total, value["total"])
             if total > len(kept):
                 out[f"{name}_total"] = total
                 hint = ("read them with cutbridge_quality_check (audit, offset)" if name == "findings"
                         else "read one track with vegas_get_project and track_indices, without --summary" if name == "tracks"
+                        else "continue with next_cursor, without --summary" if paged
                         else "read the full result without --summary")
                 omitted.append(f"{place}: {total - len(kept)} of {total} not shown"
                                + (f" ({blocked_left} blockers among them)" if blocked_left else "") + f"; {hint}")

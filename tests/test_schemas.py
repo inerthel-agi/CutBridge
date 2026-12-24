@@ -603,6 +603,10 @@ class SchemaTests(unittest.TestCase):
                 validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [span]}})
         validate_tool("cutbridge_check_render", {"path": here, "expect": {"allowed_black": [{"start": 1, "end": 2}]}})
 
+    def test_an_output_name_with_a_colon_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ToolError, "cannot hold a colon"):
+            schemas.output_path(str(Path(folder) / "new.mp4:hidden"))          # an NTFS stream of new.mp4, not a file
+
     def test_sheet_output_path_validation(self):
         existing = self.dir / "existing.jpg"
         existing.write_bytes(b"keep")
@@ -673,6 +677,16 @@ class SchemaTests(unittest.TestCase):
         size = lambda value: len(json.dumps(value, separators=(",", ":")))
         largest = sorted(((size(tool), tool["name"]) for tool in TOOLS), reverse=True)[:5]
         self.assertLess(size(TOOLS), 81920, f"{size(TOOLS)} bytes; the largest: " + ", ".join(f"{name} {bytes_}" for bytes_, name in largest))
+
+    def test_the_editorial_guide_lists_every_tool_and_action_with_its_access(self):
+        import importlib
+        guide = (Path(__file__).resolve().parents[1] / "docs" / "editorial-tools.md").read_text("utf-8")
+        for name, entry in schemas.EDITORIAL.items():
+            section = guide.split(f"## `{name}`", 1)
+            self.assertEqual(len(section), 2, name)
+            section = section[1].split("\n## ", 1)[0]
+            for action, row in importlib.import_module(f"cutbridge.{entry[0]}").ACTIONS.items():
+                self.assertIn(f"| `{action}` | {row.access} | {row.does.strip().replace('|', '/')} |", section, f"{name}.{action}: run the text of the Action again into the guide")
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ Every call passes `action` and `workspace`.
 | `journal` | `entry` | Appends `{kind, text, refs?, revision?}`; `kind` is `decision`, `doubt`, `checkpoint`, `transfer_declared`, `export` or `stop` |
 | `verify` | — | Checks the chain, the head copy and every document; reports, never repairs. Also gives `coherence` (Recipes and variants below) |
 | `export` | `ids` | C1 Moment forms for material items |
-| `report` | `files`?, `ids`?, `stills`? | Writes a local HTML page of the workspace, with copies of the pictures and clips given (Report below) |
+| `report` | `files`?, `ids`?, `stills`?, `words`? | Writes a local HTML page of the workspace, with copies of the pictures and clips given (Report below) |
 | `schema` | `type` | The schema a document of that type is written with (`schema`), its `version`, and the `server_fields` the server adds; the workspace is checked as a path and never opened |
 
 ## Documents
@@ -114,6 +114,11 @@ A **finding** has `register` (`technical`, `coherence`), `status`
 `signal` means "worth a look", not "defect". An **appraisal** is words
 (`text`, `by`, `context`, `uncertainty`, optional `comparison {pair,
 preference}`): never a number, never summed with findings.
+
+The [editorial tools](editorial-tools.md) (1.5.0) store more types in the same journal: brief version 2, selections, stories, music maps, edit plans,
+previews, executions, reframe proposals, variants, reviews, references, style kits, snapshots, comparisons, protection policies, repairs and asset
+needs. They are written by their tool: `put` refuses them, except a brief of version 2, which it checks like `cutbridge_brief` `store`. `list`, `get`, `verify` and `report` read them like any other document, and
+CutBridge 1.4 leaves them alone.
 
 ### Checks before storing
 
@@ -360,6 +365,9 @@ each version of a file is shown; `ids` chooses others. A file entry can name the
 adds the frames before, at and after a finding, taken from the file while it is still the one measured, within the same 24 files.
 Printing keeps closed groups closed and says so.
 
+`words: false` (1.5.0) writes a page to share: it leaves out what the person said, the project's folder name and its path. The labels you gave to files and
+the ids stay, because the findings point at them.
+
 The page holds no script and loads nothing from a network; text from documents
 and file names is shown as text. It returns a path, whatever `media_transfer`
 says: under `none`, this page is how the pictures get reviewed, by the user.
@@ -391,6 +399,30 @@ not tied to a workspace.
 user said otherwise. An agent never records words or approvals the user did not
 give. Read-only actions do not create an empty `memory\` folder. Cases are
 stored and never used to decide by the server. An intention states, per case, `follows` or `sets_aside` with a reason; `cutbridge_direction` `verify` checks that a value declared as the user's names an existing case and lists the `always` cases the intention does not name.
+
+### Cases that know what they are about (1.5.0)
+
+A case may say what it concerns, and be corrected, set aside or replaced without being rewritten. Cases written by 1.4 stay valid and unchanged.
+
+| Field | Meaning |
+|---|---|
+| `subject` | `{project, series, genre, sequence, effect}`. `project` is a workspace id. A sequence or an effect belongs to one project |
+| `kind` | `preference` (default), `correction`, `rejection`, `validation` (evidence only), `exception` (one project) |
+| `parameter`, `value` | The setting. Two cases contradict only when they name the same parameter; free text is never compared |
+| `correction` | `{workspace, proposal, parameter, before, after, evidence[]}`: what was changed, and what shows it |
+| `supersedes` | On a new case: the case it replaces. The old file is not touched |
+
+| Action | Does |
+|---|---|
+| `resolve` | The cases that apply to a `context`, narrowest first, each with the reason. Counts what it left out and why |
+| `outcome` | Records whether the person accepted a correction, in their words. Until then it steers nothing |
+| `disable`, `enable` | Sets a case aside, and back |
+| `patterns` | Groups accepted corrections. Several tries on one project count once. A pattern is a candidate: nothing is stored |
+| `library` | For one workspace: applied, set aside, contradictory, disabled and inferred cases, each with its id |
+
+Order of precedence: what the person says now, then an exception, then a standing case; within one level the narrower case wins. Two equal
+standing cases with different values stay open, and `resolve` returns one question. A case whose selector the context does not give is left out,
+never widened. A replaced case stays replaced when its replacement is deleted.
 
 ## Media sent to models
 

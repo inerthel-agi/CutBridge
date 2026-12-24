@@ -38,6 +38,25 @@ Initialize the direction workspace (`cutbridge_direction`, `action: "init"`) and
 store the `brief` (`mode: "collaborative"` unless the user chose `autonomous` or
 `guided`). Record the agreed limits in `brief.budget` before proposing work.
 
+## Editorial tools (1.5.0)
+
+Use these when an edit is longer than a handful of cuts, has footage to search or must be resumed later. They keep the reasoning in the
+workspace, on exact frames. For a small change, edit the timeline directly. Fields: [editorial-tools.md](../editorial-tools.md).
+
+| Step | Tool | Remember |
+|---|---|---|
+| Read the request | `cutbridge_brief` `draft`, `store`, `questions`, `seal` | `not_read` lists the parts that became no requirement. Ask about them. |
+| Know the footage | `cutbridge_index` `scan`, `analyze`; `cutbridge_search` | A label counts as seen only with evidence that was looked at. |
+| Choose moments | `cutbridge_highlights` `rank`, `decide`, `shortlist` | A rank is a measure, not a judgement. Watch the picks. Pin what the user named. |
+| Structure | `cutbridge_story` `arrange` (`fill`), `store` | It names what stays empty. Do not pad it with weak moments. |
+| Music | `cutbridge_music_map` `analyze`, `align`, `assign` | Sections and downbeats are provisional until heard. |
+| Plan and build | `cutbridge_edit_plan` `store`, then per unit `preview`, `apply` | One authorization per unit. Never apply a unit again: `reconcile`. |
+| Keep a part as it is | `cutbridge_protect` `declare`, `bind` | Before any edit after the user said "do not touch". |
+| Other formats | `cutbridge_reframe` `propose`, `formats`, `compile` | It says when a frame cannot hold everything. The user picks the compromise. |
+| Other versions | `cutbridge_variants`, `cutbridge_revision_compare` | Compare what changed before saying a change is limited. |
+| Correct | `cutbridge_quality_check`, `cutbridge_repair` | Each correction is confirmed on a new export, or not claimed. |
+| Hand over | `cutbridge_project_context` `handoff`, `next`, `live` | Run `live` before the first edit: the project may not be the recorded one. |
+
 ## Media permissions
 
 These rules apply to every playbook, preview and review. Under `none`, get

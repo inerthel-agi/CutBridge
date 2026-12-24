@@ -24,7 +24,8 @@ MAX_MEDIA_BYTES = 512 * 1024 * 1024   # copied into each report
 # file: for a page opened from disk, 'self' for one served by a local viewer.
 POLICY = "default-src 'none'; img-src 'self' file:; media-src 'self' file:; style-src 'unsafe-inline'"
 SECTIONS = (("brief", "Brief"), ("intention", "Intention"), ("kit", "Look kits"), ("proposal", "Proposals"), ("sketch", "Sketches"),
-            ("evaluation", "Evaluations"), ("material", "Material"), ("profile", "Measures"))
+            ("evaluation", "Evaluations"), ("material", "Material"), ("profile", "Measures"), ("story", "Story"),
+            ("reference_departures", "Reference departures"), ("comparison", "Comparison"))
 HIDDEN = ("cutbridge_doc", "workspace", "id", "created_utc", "author", "tracks")   # tracks: drawn, never dumped
 MAX_DEPTH = 8
 ON_ONE_LINE = 120   # characters: a small flat object (a range, a budget, an evidence reference) reads better on one line
@@ -108,6 +109,10 @@ main:focus{outline:none}
 @media print{details:not([open])>summary::after{content:" (closed: open it before printing to print what it holds)";font-weight:400}}
 @media (forced-colors:active){.mark{border-color:CanvasText;background:CanvasText}}
 @media print{.skip{display:none}}
+"""
+# Added only to a page that holds a comparison: closed groups say so when printed (open them to print their changes).
+COMPARISON_STYLE = """
+@media print{details:not([open])>summary::after{content:" (closed: open it before printing to print what it holds)";font-weight:400}}
 """
 SKIP_BODY = '<body><a class="skip" href="#main">Skip to content</a>'
 MAIN_OPEN = '<main id="main" tabindex="-1">'
@@ -236,6 +241,31 @@ def _axis(total, fps):
 
 def _rows(pairs):
     return "".join(f'<tr><th scope="row" class="k">{_text(label)}</th><td>{_text(value)}</td></tr>' for label, value in pairs)
+
+
+def _story(document):
+    """A story: its sequences as frame spans with their budget, and the target curve drawn per second (story.py)."""
+    fps, total = float(Fraction(document["timeline"]["rate"])), document["timeline"]["length"]
+    rows = "".join(f'<tr><th scope="row">{_text(seq["id"])}</th><td>{_text(seq["role"])}</td><td>{_span(None, seq["start"], None, seq["end"])}</td>'
+                   f'<td>{seq["min"]} / {seq["preferred"]} / {seq["max"]}</td><td>{seq["filled"]}</td></tr>' for seq in document.get("sequences", []))
+    table = (f'<table><caption>Sequences, frames</caption><thead><tr><th scope="col">Sequence</th><th scope="col">Role</th><th scope="col">Span</th>'
+             f'<th scope="col">Min / preferred / max</th><th scope="col">Filled</th></tr></thead><tbody>{rows}</tbody></table>')
+    points = sorted(document.get("curve", []), key=lambda point: point["at"])
+    if not points:
+        return f'<div class="scroll">{table}</div><p class="meta">No target curve is stored.</p>'
+    values = [_sample(points, index * fps / total) for index in range(math.ceil(total / fps))]
+    return f'<div class="scroll">{table}</div>' + _series_row("curve", "Target intensity over the story, one value per second", values, 0, 1, total, fps, (0.0, 1.0))
+
+
+def _sample(points, at):
+    """The target level at a normalised time: linear between the points, flat outside them."""
+    if at <= points[0]["at"]:
+        return points[0]["level"]
+    for first, second in zip(points, points[1:]):
+        if first["at"] <= at <= second["at"]:
+            share = (at - first["at"]) / (second["at"] - first["at"]) if second["at"] > first["at"] else 0.0
+            return first["level"] + (second["level"] - first["level"]) * share
+    return points[-1]["level"]
 
 
 def _profile(doc_id, document, intentions, open_):
@@ -456,6 +486,75 @@ def _kit_table(measures_for_kit, files):
     return table
 
 
+def _departures_html(document):
+    """A stored departure report: each measure's sample count and median on both sides, the gap and the reading. No similarity grade."""
+    def side(part):
+        return f"{_text(part['n'])} values, median {_text(part.get('p50'))}" if part and part.get("n") else "no values"
+
+    def reading(row):
+        if row.get("different") is None:
+            return _text(row.get("reason", "not compared"))
+        words = "a gap above the threshold" if row["different"] else "no gap above the threshold"
+        return _text(words + (f"; intentional: {row['exception']}" if row.get("intentional") else ""))
+    body = "".join(f"<tr><td>{_name(row.get('measure', ''))}</td><td>{side(row.get('reference'))}</td><td>{side(row.get('candidate'))}</td>"
+                   f"<td>{_text(row.get('distance', 'not compared'))}</td><td>{reading(row)}</td></tr>" for row in document.get("rows", []))
+    return (f'<p class="meta">{_text(document.get("note", ""))} Candidate: {_text(document.get("candidate", ""))}.</p>'
+            '<div class="scroll"><table><caption>Distributions of the reference and the candidate, with sample counts</caption>'
+            '<thead><tr><th scope="col">Measure</th><th scope="col">Reference</th><th scope="col">Candidate</th><th scope="col">Distance</th>'
+            f'<th scope="col">Reading</th></tr></thead><tbody>{body}</tbody></table></div>')
+
+
+COMPARISON_STATUSES = (("unexpected", "Unexpected"), ("unresolved", "Unresolved"), ("expected", "Expected"))
+COUNTED = (("expected", "Expected"), ("unexpected", "Unexpected"), ("missing", "Missing"), ("unresolved", "Unresolved"))
+
+
+def _word(value):
+    """A stored word (a kind, a verdict, a level) with its first letter capitalised, escaped."""
+    return _text(str(value).replace("_", " ").capitalize())
+
+
+def _change_li(change):
+    """One change: its kind, confidence and dimension, the values before and after, its events and tracks, and the evidence behind it."""
+    head = f"{_word(change['kind'])} · confidence {_word(change.get('confidence', 'not recorded'))} · dimension {_word(change.get('dimension', 'not recorded'))}"
+    pairs = [("Before", _value(change.get("before") or "none")), ("After", _value(change.get("after") or "none")),
+             ("Events", _value(change.get("events") or "none")), ("Tracks", _value(change.get("tracks") or "none")),
+             ("Detail", _value(change.get("detail") or "none")), ("Evidence", _value(change.get("proof") or "none"))]
+    return f'<li id="{_text(change["id"])}"><p><strong>{head}</strong> <span class="meta">{_text(change["id"])}</span></p>{_dl(pairs)}</li>'
+
+
+def _change_group(kind, items):
+    """The changes of one kind under a details element with their count; more than OPEN_UP_TO start closed, as the findings table does."""
+    return (f'<details{" open" if len(items) <= OPEN_UP_TO else ""}><summary>{_word(kind)}: {len(items)} change{"" if len(items) == 1 else "s"}</summary>'
+            f'<ol class="findings">{"".join(_change_li(item) for item in items)}</ol></details>')
+
+
+def _comparison_html(view, doc_id):
+    """The Comparison section: the stored verdict and counts, then the changes recomputed from its snapshots, unexpected first, each
+    status grouped by kind in time order. Every change is in the page; the reason is named when the changes cannot be shown."""
+    counts = view.get("counts") or {}
+    tally = " · ".join(f"{label} {_text(counts.get(key, 0))}" for key, label in COUNTED)
+    head = (f'<p><strong>Verdict: {_word(view.get("verdict", "not recorded"))}</strong></p>'
+            f'<p class="meta">{tally}. Counts are the stored ones ({_text(doc_id)}); the changes are read again from the two snapshots.</p>')
+    if view.get("changes") is None:
+        return head + f'<p class="notice">The changes are not shown: {_text(view.get("reason", "unknown reason"))}</p>'
+    notice = "" if view.get("matches_stored", True) else '<p class="notice">The snapshots now give other counts than the stored ones: the changes below are the current reading.</p>'
+    groups = []
+    for status, title in COMPARISON_STATUSES:
+        found = [change for change in view["changes"] if change.get("status") == status]
+        if not found:
+            continue
+        kinds = {}
+        for change in found:
+            kinds.setdefault(change["kind"], []).append(change)
+        groups.append(f"<h3>{title}: {len(found)}</h3>" + "".join(_change_group(kind, kinds[kind]) for kind in sorted(kinds)))
+    def listing(title, items, render):
+        return f"<h3>{title}</h3>" + (f"<ul>{''.join(render(item) for item in items)}</ul>" if items else '<p class="meta">None.</p>')
+    return (head + notice + ("".join(groups) or '<p class="meta">No change between the two snapshots.</p>')
+            + listing("Missing: intended changes that did not appear", view.get("missing", []), lambda item: f"<li>{_value(item)}</li>")
+            + listing("Unresolved statements", view.get("unresolved", []), lambda item: f"<li>{_value(item)}</li>")
+            + listing("Notes", view.get("notes", []), lambda item: f"<li>{_text(item)}</li>"))
+
+
 def _looks_table(looks):
     rows = []
     for item in looks:
@@ -477,14 +576,61 @@ def _looks_table(looks):
             '<th scope="col">Parameters that differ</th></tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>")
 
 
-def _page(ws, bridge, media, quality=None):
+def _refs(item):
+    tags = [f'<span class="tag">{_name(ref["kind"])} {_text(ref["id"])}: {"found" if ref["status"] == "found" else "missing"}</span>'
+            for ref in item.get("references", [])]
+    return " ".join(tags + (['<span class="tag">no evidence given</span>'] if item.get("evidence_missing") else []))
+
+
+def _guidance(item):
+    parts = [f"<strong>{_text(item['id'])}</strong>"] + ([_text(item["reach"])] if item.get("reach") else [])
+    if "setting" in item:
+        parts.append(f"{_name(item['setting']['parameter'])} = {_text(item['setting']['value'])}")
+    if item.get("by"):
+        parts.append(f"set aside by {_name(item['by'])}")
+    lines = [" · ".join(parts)] + [_text(part) for part in (item.get("reason"), item.get("why")) if part]
+    words = f"<blockquote>{_text(item['user_words'])}</blockquote>" if "user_words" in item else ""
+    return f"<li>{'<br>'.join(lines)}{words}{_refs(item)}</li>"
+
+
+def _contest_html(item):
+    if item.get("unresolved"):
+        return (f"<li><strong>{_name(item['parameter'])}</strong>: unresolved between {', '.join(_text(value) for value in item['values'])} "
+                f"({', '.join(_text(case) for case in item['cases'])})</li>")
+    winner = item["winner"]
+    by = "the current instruction" if winner.get("by") == "instruction" else f"case {_text(winner['case'])}"
+    return (f"<li><strong>{_name(item['parameter'])}</strong>: {_text(winner['value'])} from {by} ({_name(item['reason'])}); "
+            f"overridden: {', '.join(_text(case) for case in item['overridden']) or 'none'}</li>")
+
+
+def _candidate(item):
+    scope = ", ".join(f"{_name(key)} {_text(value)}" for key, value in item["context"].items()) or "any context"
+    return (f"<li><strong>{_name(item['parameter'])}</strong> = {_text(item['value'])} · {scope} · {item['projects']} projects · "
+            f"supporting {', '.join(_text(case) for case in item['supporting'])} · contrary {item['contrary']}"
+            '<br><span class="meta">Candidate only, inferred from accepted outcomes: not stored and not applied.</span></li>')
+
+
+def library_html(library):
+    """The decision library: applied, set aside, contradictory, disabled and candidate guidance with its evidence. Every value is escaped;
+    the user's words are shown here only, in the local page (the library action without words is the default reply)."""
+    def block(title, items, render):
+        return f"<h3>{title}</h3>" + (f"<ol>{''.join(render(item) for item in items)}</ol>" if items else '<p class="meta">None.</p>')
+    question = f'<p class="notice">{_text(library["question"])}</p>' if library.get("question") else ""
+    left = ", ".join(f"{_name(key)} {count}" for key, count in library["left_out"].items() if count)
+    return ('<h2 id="sec-library">Decision library</h2>' + question + block("Applied", library["applied"], _guidance)
+            + block("Set aside", library["set_aside"], _guidance) + block("Contradictory", library["contradictory"], _contest_html)
+            + block("Disabled", library["disabled"], _guidance) + block("Inferred candidates", library["inferred"], _candidate)
+            + f'<p class="meta">Left out: {_text(left) or "nothing"}.</p>')
+
+
+def _page(ws, bridge, media, quality=None, decisions=None, words=True):
     from .direction import verify
     checked, docs = verify(ws, bridge), ws.index()
     by_type, content = {}, {}
     for doc_id, info in docs.items():
         document, modified = ws.read(doc_id, info)
         if "superseded_by" not in info and isinstance(document, dict):
-            content[doc_id] = (info.get("type"), document, modified)
+            content[doc_id] = (info.get("type"), document if words else _unworded(document, info.get("type")), modified)
     # A document modified outside CutBridge may hold anything: it is listed as plain values, never drawn or linked from.
     intentions = [(doc_id, document) for doc_id, (doc_type, document, modified) in content.items() if doc_type == "intention" and not modified]
     labels = {item["label"]: item["id"] for item in media}
@@ -500,20 +646,27 @@ def _page(ws, bridge, media, quality=None):
              if doc_type == "profile" and not modified}
     looks = checked["coherence"].get("bindings", [])
     look_rows = [item for binding in looks for item in binding.get("looks", [])]
-    head_style = STYLE + AUDIT_STYLE if quality else STYLE
+    head_style = (STYLE + AUDIT_STYLE if quality else STYLE) + (COMPARISON_STYLE if any(doc_type == "comparison" for doc_type, _, _ in content.values()) else "")
     body_open = SKIP_BODY if quality else "<body>"
     main_open = MAIN_OPEN if quality else "<main>"
-    parts = [f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="{_text(POLICY)}">'
-             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>Edit review: {_text(ws.folder.parent.name)}</title>'
-             f"<style>{head_style}</style></head>{body_open}<header><h1>Edit review: {_text(ws.folder.parent.name)}</h1>"
-             f'<p class="meta">{_text(ws.folder)}<br>Written {_text(timestamp(utc_now()))}. A copy of the workspace at that time: nothing on this page '
+    # the panel opens the report of the audit it shows: the page names the audits it shows (a page without the tag predates it)
+    audits = ",".join(view["id"] for view in quality["shown"]) if quality else ""
+    # words=False (a page to share) also leaves out the project's folder name and path: the title and header say only "Edit review"
+    title = f"Edit review: {ws.folder.parent.name}" if words else "Edit review"
+    where = f"{_text(ws.folder)}<br>" if words else ""
+    parts = [f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="cutbridge-audits" content="{_text(audits)}">'
+             f'<meta http-equiv="Content-Security-Policy" content="{_text(POLICY)}">'
+             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{_text(title)}</title>'
+             f"<style>{head_style}</style></head>{body_open}<header><h1>{_text(title)}</h1>"
+             f'<p class="meta">{where}Written {_text(timestamp(utc_now()))}. A copy of the workspace at that time: nothing on this page '
              f"changes the edit.</p></header>{main_open}"]
     if checked["problems"]:
         parts.append(f'<div class="notice"><strong>The journal check reports:</strong>{_value(checked["problems"])}</div>')
     for doc_id, (doc_type, _, _) in content.items():
         by_type.setdefault(doc_type, []).append(doc_id)
     links_toc = ([("sec-quality", "Quality")] if quality else []) + ([("sec-media", "To watch")] if free else []) + ([("sec-pairs", "Compared")] if pairs else []) + [
-        (f"sec-{kind}", title) for kind, title in SECTIONS if kind in by_type] + [("sec-checks", "Checks of the conventions"), ("sec-journal", f"Journal ({len(entries)})")]
+        (f"sec-{kind}", title) for kind, title in SECTIONS if kind in by_type] + ([("sec-library", "Decision library")] if decisions else []) + [
+        ("sec-checks", "Checks of the conventions"), ("sec-journal", f"Journal ({len(entries)})")]
     parts.append('<nav class="toc" aria-label="Sections">' + "".join(f'<a href="#{anchor}">{_text(label)}</a>' for anchor, label in links_toc) + "</nav>")
     if quality:
         parts.append(_quality_html(quality, media))
@@ -535,23 +688,53 @@ def _page(ws, bridge, media, quality=None):
                 body.append(_document(doc_id, document, modified) + _kit_table(kit_measures.get(doc_id, {}), files))
             elif kind == "profile":
                 body.append(_profile(doc_id, document, intentions, len(by_type[kind]) <= OPEN_UP_TO))
+            elif kind == "story":
+                body.append(_document(doc_id, document, modified, skip=("sequences", "curve", "order", "discarded")) + _story(document))
+            elif kind == "reference_departures":
+                body.append(_departures_html(document))
+            elif kind == "comparison":
+                from . import revision_compare   # lazy, as _page imports direction: the comparison reads snapshots only when a page is written
+                body.append(_comparison_html(revision_compare.page_view(ws, document), doc_id))
             elif kind == "material":
                 body.append(f'<details{" open" if len(document.get("items", [])) <= OPEN_UP_TO else ""}>'
                             f'<summary>Material, {len(document.get("items", []))} items</summary>{_document(doc_id, document, modified)}</details>')
             else:
                 body.append(_document(doc_id, document, modified))
         parts.append(f'<h2 id="sec-{kind}">{title}</h2>' + "".join(body))
+    if decisions:
+        parts.append(library_html(decisions))
     coherence = {key: value for key, value in checked["coherence"].items() if value and key != "kits"}
+    if not words:
+        coherence = _unworded(coherence)
     parts.append(f'<h2 id="sec-checks">Checks of the conventions</h2>{_looks_table(look_rows)}<article>{_value(coherence)}</article>')
     open_journal = " open" if len(entries) <= OPEN_UP_TO else ""
     parts.append(f'<h2 id="sec-journal">Journal ({len(entries)})</h2><details{open_journal}><summary>Journal entries</summary><ol>' + "".join(
-        f'<li><time>{_text(entry.get("utc", ""))}</time> <strong>{_name(entry.get("kind", ""))}</strong> {_text(entry.get("text", ""))} '
+        f'<li><time>{_text(entry.get("utc", ""))}</time> <strong>{_name(entry.get("kind", ""))}</strong> {_text(entry.get("text", "")) if words else ""} '
         f'<span class="meta">{_text(", ".join(map(str, entry["refs"])) if isinstance(entry.get("refs"), list) else "")}</span></li>' for entry in entries)
         + "</ol></details></main></body></html>")
     page = "".join(parts)
     if quality:   # every scroll container of a quality page can take the keyboard (the page's own tables included)
         page = page.replace('<div class="scroll">', '<div class="scroll" tabindex="0">')
     return page, len(content)
+
+
+WORDS_KEYS = ("user_words", "outcome_words", "words", "quote")
+BRIEF_SHARED = ("cutbridge_doc", "id", "mode", "genre", "deliveries", "budget")   # a brief is the person's request: only its facts are shared
+FOLDERS = re.compile(r"""(?<![A-Za-z])(?:[A-Za-z]:|\\\\[^\\/<>"'|\r\n]+)(?:[\\/][^\\/<>"'|\r\n]+)*[\\/]""")   # the folders of an absolute path: its name is kept
+
+
+def _unworded(value, doc_type=None):
+    """A copy of a document without the user's own words at any depth (the page to share leaves them out)."""
+    if isinstance(value, dict):
+        if doc_type == "brief":
+            facts = [{key: item[key] for key in ("topic", "strength", "forbids", "value") if key in item and not (key == "value" and isinstance(item[key], str))}
+                     for item in value.get("statements", []) if isinstance(item, dict)]
+            return {**{key: value[key] for key in BRIEF_SHARED if key in value}, **({"statements": facts} if facts else {})}
+        theirs = value.get("by") == "user" or value.get("origin") in ("user", "quoted")
+        return {key: _unworded(item) for key, item in value.items() if key not in WORDS_KEYS and not (theirs and key in ("text", "reason"))}
+    if isinstance(value, list):
+        return [_unworded(item) for item in value]
+    return value
 
 
 def _unmodified(content):
@@ -969,9 +1152,10 @@ def _quality_html(quality, media):
     return "".join(parts)
 
 
-def write(ws, bridge, files=(), ids=None, stills=False):
+def write(ws, bridge, files=(), ids=None, stills=False, words=True):
     """Write <workspace>/reports/NNNN/report.html with copies of `files` ({path, label?, finding?}) beside it; returns their paths.
-    ids names the quality audits to show (default: the latest of each file version); stills adds the frames around each finding."""
+    ids names the quality audits to show (default: the latest of each file version); stills adds the frames around each finding.
+    words=False leaves out the user's words and the project's names and paths: a page to share, which loads nothing outside itself."""
     sources = [absolute_path(item["path"], file=True, label=f"arguments.files[{index}].path") for index, item in enumerate(files)]
     for index, source in enumerate(sources):
         if source.suffix.lower() not in IMAGES + VIDEOS:
@@ -1008,7 +1192,11 @@ def write(ws, bridge, files=(), ids=None, stills=False):
             size += sum(item["bytes"] for item in made)
         media = [{"name": entry["name"], "id": f"m-{index:02d}", "path": entry["path"], "label": entry["label"],
                   **({"finding": entry["pid"]} if entry["pid"] else {})} for index, entry in enumerate(entries, 1)]
-        page, documents = _page(ws, bridge, media, quality if quality["present"] else None)
+        from . import preferences   # the local page shows the user's words; the library action's default reply does not
+        decisions = preferences.library(bridge, ws, words=words)
+        page, documents = _page(ws, bridge, media, quality if quality["present"] else None, decisions if decisions["cases"] else None, words)
+        if not words:
+            page = FOLDERS.sub("", page)
         (target / "report.html").write_text(page, "utf-8", newline="\n")
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)   # this call created it

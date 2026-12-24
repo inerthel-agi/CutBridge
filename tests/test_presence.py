@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -100,6 +101,25 @@ class PresenceTests(unittest.TestCase):
         after = read_json(presence.path)
         self.assertEqual(before["last_activity_utc"], after["last_activity_utc"])
         self.assertEqual(after["last_tool"], "vegas_get_project")
+
+    def test_the_heartbeat_keeps_the_review_state_of_the_window_fresh(self):
+        from cutbridge import panel
+        self.initialize()
+        workspace = self.home / "edit" / "direction"
+        workspace.mkdir(parents=True)
+        self.server.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(workspace)})
+        self.server.bridge.call("cutbridge_brief", {"action": "draft", "workspace": str(workspace), "request": {"text": "A 45-second trailer.", "title": "T"}})
+        presence, calls = self.server.presence, []
+        presence._stop = type("Once", (), {"wait": lambda self, seconds: bool(calls) or calls.append(1), "set": lambda self: None})()     # one beat, at once
+        with patch.object(panel, "refresh_due") as due:
+            presence._heartbeat()
+        due.assert_called_once_with()
+        state = self.home / "panel" / "state.json"
+        panel.refresh_due()
+        old = state.stat().st_mtime - 2 * panel.FRESH_SECONDS
+        os.utime(state, (old, old))
+        panel.refresh_due()
+        self.assertGreater(state.stat().st_mtime, old + panel.FRESH_SECONDS)
 
     def test_labels_are_bounded_single_line(self):
         presence = SessionPresence(self.home, {"name": "name\nline", "version": "x" * 1000})

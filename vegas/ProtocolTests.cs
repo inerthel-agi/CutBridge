@@ -251,6 +251,20 @@ namespace CutBridge.VegasConnector
                 };
                 foreach (object[] row in dialogs)
                     Assert(Protocol.IsModalDialogWindow((string)row[0], (string)row[1], (bool)row[2], (bool)row[3]) == (bool)row[4], "dialog rule: " + row[0] + " / " + row[1] + " / " + row[2] + " / " + row[3]);
+                // The one-use file Start-Vegas.ps1 leaves: honoured once, only while recent, and always removed.
+                string openHome = Path.Combine(Path.GetTempPath(), "cutbridge-open-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(openHome);
+                try
+                {
+                    string openAsk = Path.Combine(openHome, Protocol.OpenRequest); DateTime openNow = DateTime.UtcNow;
+                    Assert(!Protocol.TakeOpenRequest(openHome, openNow), "no request: the panel does not open by itself");
+                    File.WriteAllText(openAsk, "");
+                    Assert(Protocol.TakeOpenRequest(openHome, openNow) && !File.Exists(openAsk), "a recent request opens the panel and is consumed");
+                    Assert(!Protocol.TakeOpenRequest(openHome, openNow), "a request opens the panel once");
+                    File.WriteAllText(openAsk, ""); File.SetLastWriteTimeUtc(openAsk, openNow.AddMinutes(-6));
+                    Assert(!Protocol.TakeOpenRequest(openHome, openNow) && !File.Exists(openAsk), "an old request is removed without opening the panel");
+                }
+                finally { Directory.Delete(openHome, true); }
                 Console.WriteLine("PASS: " + checks + " protocol checks."); return 0;
             }
             catch (Exception error) { Console.Error.WriteLine(error); return 1; }

@@ -980,6 +980,11 @@ namespace CutBridge.VegasConnector
             return 0;
         }
 
+        // An approval card grows the window and moves what is below it: a click meant for another button can land on Export or Refuse.
+        // They answer only once the card has been shown, without a press, for this long.
+        internal const int ApprovalQuietMilliseconds = 2000;
+        internal static bool ApprovalArmed(long quietMilliseconds) { return quietMilliseconds >= ApprovalQuietMilliseconds; }
+
         // S2: refresh the Keep media open chip whenever either VEGAS's close-media preference or the saved toggle changed.
         internal static bool ShouldRefreshMediaChip(bool? closeMedia, bool? shownCloseMedia, bool keepMedia, bool? shownKeepMedia)
         {
@@ -1573,11 +1578,11 @@ namespace CutBridge.VegasConnector
 
     internal static class Theme
     {
-        internal const int Base = 0x24272C, Card = 0x30343B, Hover = 0x3A3F47, Well = 0x1B1D21, Hair = 0x3D424A,
-            Ink = 0xF1EFE9, Muted = 0xA6ABB3, Faint = 0x868C95,
-            Blue = 0x8C9BFF, BlueText = 0xAAB4FF, Green = 0x45C08F, Orange = 0xF0B23A, Red = 0xF0706A, RedText = 0xFF9E99;
+        internal const int Base = 0x102732, Card = 0x204452, Hover = 0x183945, Well = 0x081E29, Hair = 0x234553,
+            Ink = 0xEDF3F4, Muted = 0xA9C2CE, Faint = 0x86A7B6,
+            Blue = 0xEF88B0, BlueText = 0xF4A6C6, Green = 0x4CDFD2, Orange = 0xF0B23A, Red = 0xF0706A, RedText = 0xFF9E99;
         // The tally band: its fill in each state (WorkRest is the part of a render not yet done) and the ink drawn on it.
-        internal const int ReadyBand = 0x1F7A5A, WorkBand = 0x4353C9, WorkRest = 0x2E3A94, AskBand = 0xF0B23A, OffBand = 0x3B4048,
+        internal const int ReadyBand = 0x081E29, WorkBand = 0x12646B, WorkRest = 0x103442, AskBand = 0xF0B23A, OffBand = 0x3B4048,
             FailBand = 0xB93A36, BandInk = 0xFFFFFF, AskInk = 0x1C1A14;
 
         internal static readonly int[] Surfaces = { Base, Card, Hover, Well };

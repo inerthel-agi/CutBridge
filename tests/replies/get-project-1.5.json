@@ -1,0 +1,554 @@
+{
+ "path": null,
+ "duration": 8,
+ "video": {
+  "width": 1920,
+  "height": 1080,
+  "fps": 29.97002997002997,
+  "render_quality": "good"
+ },
+ "markers": {
+  "marker_count": 1,
+  "region_count": 1,
+  "bpm": 120,
+  "beats_per_measure": 4,
+  "caption_count": 0,
+  "captions": [],
+  "markers": [
+   {
+    "time": 1,
+    "label": "m"
+   }
+  ],
+  "regions": [
+   {
+    "start": 1,
+    "duration": 2,
+    "label": "r"
+   }
+  ]
+ },
+ "tracks": [
+  {
+   "track_index": 0,
+   "type": "video",
+   "name": "CutBridge Subtitles",
+   "mute": false,
+   "solo": false,
+   "event_count": 1,
+   "matched_events": 1,
+   "events_truncated": false,
+   "events": [
+    {
+     "track_index": 0,
+     "event_index": 0,
+     "event_id": "3458764513820540936",
+     "name": "Subtitle",
+     "start": 1,
+     "duration": 1,
+     "path": "VEGAS Titles & Text 90",
+     "offset": 0,
+     "mute": false,
+     "fade_in": 0,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 0,
+     "fade_in_curve": "smooth",
+     "fade_out_curve": "smooth",
+     "resample_mode": "project",
+     "motion": {
+      "maintain_aspect_ratio": true,
+      "scale_to_fill": true,
+      "keyframes": [
+       {
+        "time": 0,
+        "type": "Linear",
+        "smoothness": 0,
+        "rotation": 0,
+        "top_left": [
+         0,
+         0
+        ],
+        "top_right": [
+         1920,
+         0
+        ],
+        "bottom_right": [
+         1920,
+         1080
+        ],
+        "bottom_left": [
+         0,
+         1080
+        ]
+       }
+      ]
+     },
+     "effects": [],
+     "transition_in": null,
+     "transition_out": null,
+     "velocity": null,
+     "generator": {
+      "plugin": "Titles & Text",
+      "preset": "(Default)",
+      "fingerprint": "c96eb3f5b1e5c3a3"
+     }
+    }
+   ],
+   "adjustment": false,
+   "composite_mode": "SrcAlpha",
+   "composite_level": 1,
+   "effects": [],
+   "track_motion": [
+    {
+     "time": 0,
+     "x": 0,
+     "y": 0,
+     "width": 1920,
+     "height": 1080,
+     "type": "linear"
+    }
+   ]
+  },
+  {
+   "track_index": 1,
+   "type": "video",
+   "name": "CutBridge Video 1",
+   "mute": false,
+   "solo": false,
+   "event_count": 4,
+   "matched_events": 4,
+   "events_truncated": false,
+   "events": [
+    {
+     "track_index": 1,
+     "event_index": 0,
+     "event_id": "3458764513820540929",
+     "name": "a",
+     "start": 0,
+     "duration": 1.001,
+     "path": "C:\\Media\\a.mp4",
+     "offset": 1,
+     "mute": false,
+     "fade_in": 0,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 1,
+     "fade_in_curve": "smooth",
+     "fade_out_curve": "smooth",
+     "resample_mode": "project",
+     "motion": {
+      "maintain_aspect_ratio": true,
+      "scale_to_fill": true,
+      "keyframes": [
+       {
+        "time": 0,
+        "type": "Linear",
+        "smoothness": 0,
+        "rotation": 0,
+        "top_left": [
+         0,
+         0
+        ],
+        "top_right": [
+         1920,
+         0
+        ],
+        "bottom_right": [
+         1920,
+         1080
+        ],
+        "bottom_left": [
+         0,
+         1080
+        ]
+       }
+      ]
+     },
+     "effects": [],
+     "transition_in": null,
+     "transition_out": null,
+     "velocity": null
+    },
+    {
+     "track_index": 1,
+     "event_index": 1,
+     "event_id": "3458764513820540935",
+     "name": "a",
+     "start": 1.001,
+     "duration": 1.999,
+     "path": "C:\\Media\\a.mp4",
+     "offset": 2.001,
+     "mute": false,
+     "fade_in": 0,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 1,
+     "fade_in_curve": "smooth",
+     "fade_out_curve": "smooth",
+     "resample_mode": "project",
+     "motion": {
+      "maintain_aspect_ratio": true,
+      "scale_to_fill": true,
+      "keyframes": [
+       {
+        "time": 0,
+        "type": "Linear",
+        "smoothness": 0,
+        "rotation": 0,
+        "top_left": [
+         0,
+         0
+        ],
+        "top_right": [
+         1920,
+         0
+        ],
+        "bottom_right": [
+         1920,
+         1080
+        ],
+        "bottom_left": [
+         0,
+         1080
+        ]
+       }
+      ]
+     },
+     "effects": [],
+     "transition_in": null,
+     "transition_out": null,
+     "velocity": null
+    },
+    {
+     "track_index": 1,
+     "event_index": 2,
+     "event_id": "3458764513820540931",
+     "name": "b",
+     "start": 3,
+     "duration": 3,
+     "path": "C:\\Media\\b.mp4",
+     "offset": 0,
+     "mute": false,
+     "fade_in": 0,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 2,
+     "fade_in_curve": "smooth",
+     "fade_out_curve": "smooth",
+     "resample_mode": "project",
+     "motion": {
+      "maintain_aspect_ratio": true,
+      "scale_to_fill": true,
+      "keyframes": [
+       {
+        "time": 0,
+        "type": "Linear",
+        "smoothness": 0,
+        "rotation": 0,
+        "top_left": [
+         0,
+         0
+        ],
+        "top_right": [
+         960,
+         0
+        ],
+        "bottom_right": [
+         960,
+         540
+        ],
+        "bottom_left": [
+         0,
+         540
+        ]
+       },
+       {
+        "time": 2,
+        "type": "Smooth",
+        "smoothness": 0,
+        "rotation": 0,
+        "top_left": [
+         960,
+         540
+        ],
+        "top_right": [
+         1920,
+         540
+        ],
+        "bottom_right": [
+         1920,
+         1080
+        ],
+        "bottom_left": [
+         960,
+         1080
+        ]
+       }
+      ]
+     },
+     "effects": [
+      {
+       "index": 0,
+       "plugin": "Black and White",
+       "preset": "(Default)",
+       "bypass": false,
+       "fingerprint": "10528bb425ace54d"
+      }
+     ],
+     "transition_in": null,
+     "transition_out": null,
+     "velocity": null
+    },
+    {
+     "track_index": 1,
+     "event_index": 3,
+     "event_id": "3458764513820540934",
+     "name": "small",
+     "start": 6,
+     "duration": 2,
+     "path": "C:\\Media\\small.mp4",
+     "offset": 0,
+     "mute": false,
+     "fade_in": 0,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 0,
+     "fade_in_curve": "smooth",
+     "fade_out_curve": "smooth",
+     "resample_mode": "project",
+     "motion": {
+      "maintain_aspect_ratio": true,
+      "scale_to_fill": true,
+      "keyframes": [
+       {
+        "time": 0,
+        "type": "Linear",
+        "smoothness": 0,
+        "rotation": 0,
+        "top_left": [
+         0,
+         0
+        ],
+        "top_right": [
+         1280,
+         0
+        ],
+        "bottom_right": [
+         1280,
+         720
+        ],
+        "bottom_left": [
+         0,
+         720
+        ]
+       }
+      ]
+     },
+     "effects": [],
+     "transition_in": null,
+     "transition_out": null,
+     "velocity": [
+      {
+       "time": 0,
+       "speed": 1,
+       "curve": "linear"
+      },
+      {
+       "time": 1,
+       "speed": 0.5,
+       "curve": "linear"
+      }
+     ]
+    }
+   ],
+   "adjustment": false,
+   "composite_mode": "SrcAlpha",
+   "composite_level": 1,
+   "effects": [],
+   "track_motion": [
+    {
+     "time": 0,
+     "x": 0,
+     "y": 0,
+     "width": 1920,
+     "height": 1080,
+     "type": "linear"
+    }
+   ]
+  },
+  {
+   "track_index": 2,
+   "type": "audio",
+   "name": "CutBridge Audio 1",
+   "mute": false,
+   "solo": false,
+   "event_count": 2,
+   "matched_events": 2,
+   "events_truncated": false,
+   "events": [
+    {
+     "track_index": 2,
+     "event_index": 0,
+     "event_id": "2305843009213693954",
+     "name": "a",
+     "start": 0,
+     "duration": 3,
+     "path": "C:\\Media\\a.mp4",
+     "offset": 1,
+     "mute": false,
+     "fade_in": 0.2,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 1,
+     "fade_in_curve": "slow",
+     "fade_out_curve": "slow",
+     "effects": [],
+     "gain_db": -6,
+     "normalize": false
+    },
+    {
+     "track_index": 2,
+     "event_index": 1,
+     "event_id": "2305843009213693956",
+     "name": "b",
+     "start": 3,
+     "duration": 3,
+     "path": "C:\\Media\\b.mp4",
+     "offset": 0,
+     "mute": false,
+     "fade_in": 0,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 2,
+     "fade_in_curve": "fast",
+     "fade_out_curve": "slow",
+     "effects": [],
+     "gain_db": 0,
+     "normalize": false
+    }
+   ],
+   "volume": 1,
+   "volume_db": 0,
+   "volume_envelope": null,
+   "effects": [
+    {
+     "index": 0,
+     "plugin": "Track Noise Gate",
+     "preset": null,
+     "bypass": false,
+     "fingerprint": "f615be7be875529e"
+    },
+    {
+     "index": 1,
+     "plugin": "Track EQ",
+     "preset": null,
+     "bypass": false,
+     "fingerprint": "04112e23ccd65665"
+    },
+    {
+     "index": 2,
+     "plugin": "Track Compressor",
+     "preset": null,
+     "bypass": false,
+     "fingerprint": "632e2098fc825aed"
+    }
+   ]
+  },
+  {
+   "track_index": 3,
+   "type": "audio",
+   "name": "CutBridge Audio 2",
+   "mute": false,
+   "solo": false,
+   "event_count": 1,
+   "matched_events": 1,
+   "events_truncated": false,
+   "events": [
+    {
+     "track_index": 3,
+     "event_index": 0,
+     "event_id": "2305843009213693957",
+     "name": "music",
+     "start": 0,
+     "duration": 8,
+     "path": "C:\\Media\\music.wav",
+     "offset": 0,
+     "mute": false,
+     "fade_in": 0,
+     "fade_out": 0,
+     "playback_rate": 1,
+     "locked": false,
+     "group": 0,
+     "fade_in_curve": "fast",
+     "fade_out_curve": "slow",
+     "effects": [],
+     "gain_db": 0,
+     "normalize": false
+    }
+   ],
+   "volume": 1,
+   "volume_db": 0,
+   "volume_envelope": {
+    "min": 0,
+    "max": 2,
+    "neutral": 1,
+    "points": [
+     {
+      "time": 0,
+      "value": 1,
+      "volume_db": 0,
+      "curve": "Smooth"
+     },
+     {
+      "time": 3,
+      "value": 0.25118863582611084,
+      "volume_db": -12,
+      "curve": "Smooth"
+     }
+    ]
+   },
+   "effects": [
+    {
+     "index": 0,
+     "plugin": "Track Noise Gate",
+     "preset": null,
+     "bypass": false,
+     "fingerprint": "f615be7be875529e"
+    },
+    {
+     "index": 1,
+     "plugin": "Track EQ",
+     "preset": null,
+     "bypass": false,
+     "fingerprint": "04112e23ccd65665"
+    },
+    {
+     "index": 2,
+     "plugin": "Track Compressor",
+     "preset": null,
+     "bypass": false,
+     "fingerprint": "632e2098fc825aed"
+    }
+   ]
+  }
+ ],
+ "track_count": 4,
+ "event_count": 8,
+ "matched_events": 8,
+ "returned_events": 8,
+ "offset": 0,
+ "limit": 500,
+ "next_offset": null,
+ "truncated": false,
+ "tracks_truncated": false,
+ "project_token": "ffffffffffffffffffffffffffffffff",
+ "revision": "9eade781c06c0f5a"
+}

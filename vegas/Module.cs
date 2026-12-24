@@ -17,6 +17,18 @@ namespace CutBridge.VegasConnector
             vegas = host;
             command.DisplayName = "CutBridge";
             command.Invoked += Open;
+            host.AppInitialized += OpenWhenAsked;
+        }
+
+        // scripts/Start-Vegas.ps1 asks for the panel with a one-use file in the mailbox, so VEGAS starts without a command
+        // line (Steam asks the user to confirm one at every launch). A start from the menu leaves no such file: nothing opens.
+        private void OpenWhenAsked(object sender, EventArgs args)
+        {
+            vegas.AppInitialized -= OpenWhenAsked;
+            bool asked;
+            try { asked = Protocol.TakeOpenRequest(Protocol.Home(), DateTime.UtcNow); }
+            catch (Exception) { return; }   // no mailbox configured: the menu command says so when the user opens the panel
+            if (asked) Open(sender, args);
         }
 
         public ICollection GetCustomCommands() { return new CustomCommand[] { command }; }

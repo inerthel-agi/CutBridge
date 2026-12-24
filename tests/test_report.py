@@ -16,8 +16,10 @@ import unittest
 from unittest.mock import patch
 
 from cutbridge import direction, media, report
+from cutbridge import revision_compare as rc
 from cutbridge.bridge import Bridge
 from cutbridge.schemas import ToolError
+from test_revision_compare import BASE, clip, read
 
 HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 AUTHOR = {"agent": "Test agent", "model": "test-model"}
@@ -290,6 +292,12 @@ class QualityReport(unittest.TestCase):
         _, page = self.report()
         self.assertEqual(page.words().count("changed on disk since it was measured"), 2)
 
+    def test_a_report_folder_records_the_audits_it_shows(self):
+        audit = self.audit(findings=[finding(1, start=0.5, end=0.6, frame=12)])
+        reply, _ = self.report()
+        tag = re.search(r'<meta name="cutbridge-audits" content="([^"]*)"', Path(reply["path"]).read_text("utf-8"))
+        self.assertEqual(tag.group(1), audit)
+
     def test_a_report_written_while_the_audited_file_is_gone_says_so(self):
         self.audit(findings=[finding(1, start=0.5, end=0.6, frame=12)])
         self.clip.unlink()
@@ -447,6 +455,188 @@ class QualityReport(unittest.TestCase):
         self.assertNotIn(f'href="#{audit}_q2"', listed)
         self.assertIn("Next step", page.words())
         self.assertIn("not recorded", page.words())
+
+
+    # A8: the page to share (words=False) against the local page
+
+    def shared(self, **arguments):
+        """The page written with words=False: the report action's words option, given to report.write."""
+        written = report.write(self.ws, self.bridge, **{"words": False, **arguments})
+        return written, parse(written["path"]), Path(written["path"]).read_text("utf-8")
+
+    def decision(self, words, parameter="sound", applies_to="always"):
+        """A case of the memory (pinned to a temporary folder) and its id; the words are the user's own."""
+        os.environ["CUTBRIDGE_MEMORY"] = str(self.root / "memory")
+        case = self.bridge.call("cutbridge_memory", {"action": "add", "case": {"cutbridge_doc": {"type": "case", "version": 2},
+                                "user_words": words, "applies_to": applies_to, "parameter": parameter, "value": "game"}})
+        return case["id"]
+
+    def test_a_page_to_share_leaves_out_the_words_and_the_project_names_and_the_local_page_keeps_them(self):
+        attack = "Secret <img src=x onerror=alert(1)> <script>alert(2)</script> mot-prive"
+        case = self.decision(attack)
+        self.put_intention([{"case": case, "treatment": "follows"}])
+        reply, local = self.report()
+        local_html = Path(reply["path"]).read_text("utf-8")
+        self.assertIn(attack, local.words())
+        self.assertIn(str(self.folder), local_html)
+        self.assertIn("Edit review: edit", local.words())
+        written, shared, shared_html = self.shared()
+        self.assertNotIn("mot-prive", shared_html)
+        self.assertNotIn("Secret", shared_html)
+        self.assertNotIn("user_words", shared_html)
+        self.assertNotIn(str(self.folder), shared_html)
+        self.assertNotIn("Edit review: edit", shared.words())
+        self.assertIn("Edit review", shared.words())
+        self.assertIn(case, shared.words())   # the id stays: a reviewer traces the setting to its case
+        self.assertNotIn("img", shared.tags)
+        self.assertNotIn("script", shared.tags)
+
+    def test_the_tool_writes_the_page_to_share_and_an_amended_brief_leaves_an_old_report_as_it_was(self):
+        self.decision("Secret mot-prive")
+        call = lambda **request: self.bridge.call("cutbridge_direction", {"action": "report", "workspace": str(self.folder), **request})
+        act = lambda action, **request: self.bridge.call("cutbridge_brief", {"action": action, "workspace": str(self.folder), "request": request})
+        draft = act("draft", text="Vlog mot-prive de 30 secondes, 9:16.", genre="vlog")["draft"]
+        private = act("store", document={**draft, "title": "mot-prive", "constraints": ["mot-prive"], "answers": [{"question": "audience", "text": "mot-prive", "by": "user"}]})["id"]
+        self.bridge.call("cutbridge_direction", {"action": "journal", "workspace": str(self.folder), "entry": {"kind": "decision", "text": "Il a dit mot-prive"}})
+        self.bridge.call("cutbridge_direction", {"action": "put", "workspace": str(self.folder), "document": {
+            "cutbridge_doc": {"type": "intention", "version": 1}, "stance": f"Open on {self.clip} and hold."}})
+        shared, local = Path(call(words=False)["path"]), Path(call()["path"])
+        page = shared.read_text("utf-8")
+        self.assertNotIn("mot-prive", page)                                    # the request, its title, an answer, a journal note and a memory case
+        self.assertNotIn(str(self.clip.parent), page)
+        self.assertIn(self.clip.name, page)                                    # a file keeps its name, not its folders
+        self.assertIn("duration", page)                                        # the facts of the brief stay
+        self.assertIn("mot-prive", local.read_text("utf-8"))
+        draft = act("draft", text="A 45-second trailer in 16:9.", genre="trailer")["draft"]
+        first = act("store", document={**draft, "supersedes": private})["id"]
+        act("seal", id=first)
+        old = Path(call()["path"])
+        before = old.read_bytes()
+        act("amend", document={**act("draft", text="A 30-second trailer in 16:9.", genre="trailer")["draft"], "supersedes": first})
+        self.assertEqual(old.read_bytes(), before)                            # the amended brief has its own report
+        self.assertNotEqual(Path(call()["path"]), old)
+
+    def test_the_default_report_keeps_the_words_as_1_4_did(self):
+        self.decision("Une consigne.")
+        reply, _ = self.report()
+        self.assertIn("Une consigne.", Path(reply["path"]).read_text("utf-8"))
+
+    def test_a_shared_page_refers_to_a_missing_media_and_a_deleted_case_as_missing(self):
+        case = self.decision("Retiré.", parameter="grade")
+        self.put_intention([{"case": case, "treatment": "sets_aside", "reason": "Hors sujet."}])
+        self.bridge.call("cutbridge_memory", {"action": "delete", "id": case})
+        _, shared, shared_html = self.shared()
+        self.assertIn(case, shared.words())
+        self.assertNotIn("Retiré.", shared_html)
+        self.assertIn(f"case: {case}, treatment: sets_aside, missing: yes", shared_html)   # the checks name the deleted case as missing
+        gone = self.root / "edit" / "gone.mp4"
+        reports = sorted(os.listdir(self.folder / "reports"))
+        with self.assertRaises(ToolError):
+            self.shared(files=[{"path": str(gone)}])
+        self.assertEqual(sorted(os.listdir(self.folder / "reports")), reports, "a refused media writes no report folder")
+
+    def test_html_like_feedback_is_escaped_in_both_pages_and_a_shared_page_loads_nothing_outside_itself(self):
+        attack = '<img src="https://example.invalid/x.png"> <iframe src=x></iframe> "\'><b>mot</b>'
+        self.decision(attack)
+        reply, local = self.report()
+        local_html = Path(reply["path"]).read_text("utf-8")
+        self.assertNotIn("<iframe", local_html)
+        self.assertNotIn("img", local.tags)
+        self.assertIn("&lt;iframe src=x&gt;", local_html)
+        written, shared, shared_html = self.shared(files=[{"path": str(self.clip), "label": "Avant"}])
+        self.assertNotIn("iframe", shared_html)
+        self.assertNotIn("mot", shared_html)
+        self.assertFalse(shared.tags & {"script", "iframe", "object", "embed", "link", "form", "base", "svg", "img"})
+        self.assertIn(("content", report.POLICY), shared.attributes)
+        for name, value in shared.attributes:
+            if name in ("src", "href"):
+                self.assertFalse(value.startswith(("http:", "https:", "//")), value)
+        self.assertNotIn("http://", shared_html)
+        self.assertNotIn("https://", shared_html)
+        self.assertEqual(sorted(os.listdir(Path(written["path"]).parent)), sorted(["report.html", "01.mp4"]),
+                         "the media is a local copy; nothing else is sent or fetched")
+
+    def put_intention(self, cases):
+        self.bridge.call("cutbridge_direction", {"action": "put", "workspace": str(self.folder), "document": {
+            "cutbridge_doc": {"type": "intention", "version": 1}, "stance": "Tension.", "cases": cases}})
+
+
+class ComparisonSection(unittest.TestCase):
+    """The Comparison section of the review page: a stored comparison, its changes read again from its snapshots."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("CUTBRIDGE_CACHE_DIR", "CUTBRIDGE_OUTPUT_ROOT", "CUTBRIDGE_MEMORY"):
+            os.environ.pop(name, None)
+        self.bridge = Bridge(self.root / "bridge")
+        self.folder = self.root / "edit" / "direction"
+        self.folder.parent.mkdir()
+        self.folder.mkdir()
+        self.bridge.call("cutbridge_direction", {"action": "init", "workspace": str(self.folder)})
+
+    def capture(self, events, label):
+        with patch.object(rc, "_reads", return_value=read(events)):
+            return self.bridge.call("cutbridge_revision_compare", {"action": "capture", "workspace": str(self.folder), "request": {"label": label}})["snapshot"]
+
+    def record(self, before, after, **request):
+        return self.bridge.call("cutbridge_revision_compare", {"action": "compare", "workspace": str(self.folder),
+                                                              "request": {"before": before, "after": after, "record": True, **request}})
+
+    def html(self):
+        reply = self.bridge.call("cutbridge_direction", {"action": "report", "workspace": str(self.folder)})
+        return Path(reply["path"]).read_text("utf-8")
+
+    def test_the_section_lists_each_status_with_unexpected_changes_first(self):
+        after = [clip("a", 0, 0.0, 4.0), clip("c", 0, 4.0, 4.0, path="clip-c.mp4"), clip("m", 1, 0.0, 12.0, path="music.wav"),
+                 clip("z", 0, 12.0, 2.0, path="outro.mp4")]
+        intended = {"changes": [{"id": "drop", "kind": "removed", "statement": "Drop a clip from the first track", "track_index": 0}]}
+        stored = self.record(self.capture(BASE, "v1"), self.capture(after, "v2"), intended=intended)
+        comparison = stored["comparison"]
+        html = self.html()
+        self.assertIn('id="sec-comparison"', html)
+        self.assertIn('href="#sec-comparison"', html)
+        self.assertLess(html.index("Unexpected: "), html.index("Expected: "))
+        self.assertIn(f"Counts are the stored ones ({comparison})", html)
+        self.assertEqual(stored["counts"]["expected"], 1, stored)   # the removal of b is the one intended change
+        self.assertGreaterEqual(stored["counts"]["unexpected"], 1, stored)   # the added outro is not in the intention
+        self.assertIn(f"Expected 1 · Unexpected {stored['counts']['unexpected']}", html)   # the stored counts are shown as recorded
+        self.assertIn("outro.mp4", html)
+
+    def test_two_thousand_changes_are_all_in_the_page_and_their_groups_start_closed(self):
+        extra = [clip(f"n{number}", 0, 12.0 + number * 0.01, 0.005, path=f"many-{number}.mp4") for number in range(2000)]
+        stored = self.record(self.capture(BASE, "v1"), self.capture(BASE + extra, "v2"))
+        self.assertGreaterEqual(stored["counts"]["changes"], 2000, stored["counts"])   # each added clip is one change, none is dropped
+        html = self.html()
+        self.assertEqual(html.count('<li id="chg_'), stored["counts"]["changes"])
+        self.assertRegex(html, r"<details><summary>[^<]*: 2000 changes</summary>")
+
+    def test_names_from_files_are_escaped_and_the_page_loads_nothing(self):
+        after = BASE + [clip("h", 0, 12.0, 4.0, path='<img src=x onerror=alert(1)>.mp4')]
+        self.record(self.capture(BASE, "v1"), self.capture(after, "v2"))
+        html = self.html()
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;.mp4", html)
+        self.assertNotIn("<img src=x", html)
+        self.assertNotIn("<script", html)
+        self.assertNotIn("http://", html)
+        self.assertNotIn("https://", html)
+        self.assertIn("closed: open it before printing", html)   # print: a closed group says so
+        self.assertIn('<details open><summary>Added: 1 change</summary>', html)   # a short group starts open
+
+    def test_a_snapshot_changed_outside_cutbridge_is_named_and_the_stored_counts_stay(self):
+        first, second = self.capture(BASE, "v1"), self.capture(BASE + [clip("z", 0, 12.0, 2.0)], "v2")
+        self.record(first, second)
+        documents = self.folder / "documents"
+        snapshot = json.loads((documents / f"{first}.json").read_text(encoding="utf-8"))
+        page = documents / f"{snapshot['pages'][0]}.json"
+        page.write_text(page.read_text(encoding="utf-8").replace('"clip-a.mp4"', '"clip-z.mp4"', 1), encoding="utf-8")
+        html = self.html()
+        self.assertIn("The changes are not shown", html)
+        self.assertIn("Verdict:", html)
 
 
 if __name__ == "__main__":

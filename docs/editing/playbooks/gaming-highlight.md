@@ -20,6 +20,14 @@ and [AUDIO-AND-FX.md](../AUDIO-AND-FX.md).
 3. Check the capture's nominal rate before setting `vegas_set_project`.
    Distinguish 60 fps from 59.94 fps when choosing the delivery template.
 
+4. For hours of play, let the index find the candidates: `cutbridge_index`
+   `scan` and `analyze`, then `cutbridge_highlights` `rank` with
+   `recipe: "gaming@1"`. It finds impacts, light changes and still screens. It
+   does not know a kill from a crash. Reject menus and watch each pick with its
+   setup and payoff. For a second direction, `cutbridge_variants` `generate`
+   keeps the pinned moments. For a portrait cut, declare the crosshair and any
+   HUD part that must stay as regions in `cutbridge_reframe`.
+
 ## 2. Flow, sync, and velocity
 
 - **Pre-hit buildup**: never open a clip on the exact kill frame. Start 1–2 s

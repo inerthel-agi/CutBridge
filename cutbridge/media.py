@@ -47,6 +47,7 @@ CACHE_VERSION = 4  # bump when a stored result changes shape (3: images publishe
 FRAME_COUNT_SECONDS = 1800  # a decoded frame count is one decoding pass, like a scene detection
 MAX_LISTED_MEDIA = 2000
 MAX_LISTED_ENTRIES = 10000
+MAX_NAMED_UNREADABLE = 20   # inaccessible entries named in a listing; the count is always exact
 NAME_SURROGATE = 0x20000000  # reparse tag bit set for symlinks and junctions only
 
 
@@ -152,7 +153,19 @@ def _prune(cache):
         total -= size
 
 
-def _cached(cache, key, build):
+def _receipt(evidence, result, image):
+    """What an extracted picture or clip shows, and of which file, for cutbridge_index evidence. The source is named by its size and time:
+    reading a long recording again for each picture would take minutes; the index checks its bytes when the evidence is recorded."""
+    source, kind, start, end = evidence
+    if kind == "frame":
+        start = result["observed_time"]
+        end += start
+    stat = Path(source).stat()
+    return {"kind": kind, "start": start, "end": result.get("next_start") or end, "source": str(source), "source_bytes": stat.st_size,
+            "source_modified_ns": str(stat.st_mtime_ns), "sha256": file_sha256(image)}
+
+
+def _cached(cache, key, build, *, evidence=None):
     """Return a stored result while its files exist; otherwise build, store and prune.
 
     Several processes may build the same entry at once (CB-06). Each builds under its own staging name, and only
@@ -169,13 +182,17 @@ def _cached(cache, key, build):
             result = json.loads(store.read_text("utf-8"))
             # The image name derives from the key, so a hit always stays inside this cache.
             image = store.with_suffix(Path(result["path"]).suffix) if result["kind"] in FILE_KINDS else None
+            receipt = result.pop("_evidence", None)
             if image is None or image.is_file():  # pruning may remove an image first
+                if evidence and not (receipt and "source" in receipt):   # an entry of an earlier version: its key names the same file state
+                    write_json(store, {**result, "_evidence": _receipt(evidence, result, image)})
                 _touch(store, image)  # a hit counts as use, so pruning is least-recently-used
                 return {**result, **({"path": str(image)} if image else {}), "cached": True}
         except (OSError, ValueError, KeyError, TypeError):
             pass  # an unreadable entry is rebuilt, never fatal
     staging = cache / f".{key}-{uuid.uuid4().hex}"  # builders add the image suffix
     try:
+        before = Path(evidence[0]).stat() if evidence else None
         result = build(staging)
         if result["kind"] in FILE_KINDS:
             image = store.with_suffix(Path(result["path"]).suffix)
@@ -184,7 +201,12 @@ def _cached(cache, key, build):
             except FileExistsError:
                 pass  # a concurrent builder published the same entry first; its image is complete too
             result = {**result, "path": str(image), "bytes": image.stat().st_size}
-        write_json(store, result)
+        told = {}
+        if evidence:
+            after = Path(evidence[0]).stat()
+            if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):   # a file still being recorded gives a picture, not evidence
+                told["_evidence"] = _receipt(evidence, result, result["path"])
+        write_json(store, {**result, **told})
     finally:
         for leftover in cache.glob(staging.name + ".*"):
             try:
@@ -235,7 +257,8 @@ def _stream_tags(raw):
 def info(path, cache):
     def build(_):
         ffprobe = _tool("ffprobe")
-        raw = json.loads(_run([ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)], 60).stdout)
+        # A container may name other files or URLs: only local files are read.
+        raw = json.loads(_run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format", "-show_streams", str(path)], 60).stdout)
         version = _run([ffprobe, "-version"], 15).stdout.decode().splitlines()[0]
         streams = []
         for item in raw.get("streams", []):
@@ -247,7 +270,8 @@ def info(path, cache):
                       "tags": _stream_tags(item.get("tags")), "disposition": disposition}
             if stream["type"] == "video":
                 average, nominal = _rate(item.get("avg_frame_rate")), _rate(item.get("r_frame_rate"))
-                stream.update(width=item.get("width"), height=item.get("height"), pix_fmt=item.get("pix_fmt"),
+                turn = next((d["rotation"] for d in item.get("side_data_list", []) if "rotation" in d), (item.get("tags") or {}).get("rotate", 0))
+                stream.update(width=item.get("width"), height=item.get("height"), rotation=int(float(turn)) % 360, pix_fmt=item.get("pix_fmt"),
                               fps=average or nominal, nominal_fps=nominal,
                               frames=int(item["nb_frames"]) if item.get("nb_frames", "").isdigit() else None,
                               sar=_aspect(item.get("sample_aspect_ratio")), dar=_aspect(item.get("display_aspect_ratio")),
@@ -261,7 +285,7 @@ def info(path, cache):
                 "duration": float(form["duration"]) if "duration" in form else None,
                 "bytes": int(form["size"]) if "size" in form else None,
                 "bit_rate": int(form["bit_rate"]) if "bit_rate" in form else None, "streams": streams}
-    return _cached(cache, _key(path, "info", shape=3), build)   # shape=3: stream tags and disposition
+    return _cached(cache, _key(path, "info", shape=4), build)   # shape=4: stream tags, disposition and rotation
 
 
 def video_frames(path, cache, video):
@@ -303,7 +327,7 @@ def _times(done, start):
 
 def frame(path, cache, time, width=960, format="jpg"):
     meta = info(path, cache)
-    _need_video(meta)
+    video = _need_video(meta)
     if time >= meta["duration"]:
         raise ToolError(f"time must be before the end of the media ({meta['duration']:.3f}s)")
 
@@ -318,7 +342,8 @@ def frame(path, cache, time, width=960, format="jpg"):
         w, h = _size(out)
         return {"kind": "image", "path": str(out), "width": w, "height": h, "bytes": out.stat().st_size,
                 "requested_time": time, "observed_time": seen[0]}
-    return _cached(cache, _key(path, "frame", time=time, width=width, format=format, fit=2), build)
+    return _cached(cache, _key(path, "frame", time=time, width=width, format=format, fit=2), build,
+                   evidence=(path, "frame", None, 1 / video["fps"]) if video.get("fps") else None)
 
 
 def _filter_path(path):
@@ -366,7 +391,7 @@ def _publish_sheet(result, target):
             raise ToolError(f"{target} appeared while writing; it was not replaced. Choose another name.") from error
     finally:
         staged.unlink(missing_ok=True)
-    return {**result, "path": str(target)}
+    return {**result, "path": str(target), "cache_path": result["path"]}    # evidence names the cached original
 
 
 def _guides(guides):
@@ -537,7 +562,7 @@ def contact_sheet(path, cache, start=0.0, end=None, count=None, columns=4, tile_
             return result
 
         result = _cached(cache, _key(path, "sheet", start=start, end=end, fps=fps, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
-                         build_fps)
+                         build_fps, evidence=(path, "sheet", start, end))
         return _publish_sheet(result, dest)
 
     count = 16 if count is None else count
@@ -576,7 +601,7 @@ def contact_sheet(path, cache, start=0.0, end=None, count=None, columns=4, tile_
             result["warning"] = f"Only {len(seen)} of {count} positions produced a frame; the rest are grey."
         return result
     result = _cached(cache, _key(path, "sheet", start=start, end=end, count=count, columns=columns, tile_width=tile_width, labels=use_labels, fit=2),
-                     build)
+                     build, evidence=(path, "sheet", start, end))
     return _publish_sheet(result, dest)
 
 
@@ -967,8 +992,9 @@ def _span(meta, start, end):
 
 
 TRANSIENT_RATE = 16000        # Hz: the high band (2-7 kHz) holds hi-hats and snare noise, which 8 kHz would cut at 4 kHz
-# Hz. The lower edge of mid and high is filtered twice (24 dB an octave): with one filter a kick's 55 Hz filled the mid band.
-TRANSIENT_BANDS = {"low": (40, 160), "mid": (200, 2000), "high": (2000, 7000), "full": (40, 7000)}
+# Hz. The edges of mid and high are filtered twice (24 dB an octave): with one filter a kick's 55 Hz filled the mid band. The mid band
+# starts at 300 Hz: a kick's sweep from 140 Hz leaked through a 200 Hz edge as a false mid hit at every kick.
+TRANSIENT_BANDS = {"low": (40, 160), "mid": (300, 2000), "high": (2000, 7000), "full": (40, 7000)}
 # Percent of the band's strongest hit. Measured on a synthetic drum mix: hi-hats 19 dB under the snare were kept (11 to 14), except
 # in the tail of a snare, and the kick's own attack in the mid band read 13.
 TRANSIENT_THRESHOLD = 10
@@ -981,9 +1007,11 @@ LEVEL_BLOCK = 8000            # samples (0.5 s) of one level
 LEVEL_CHANGE = 3.0            # dB between the 2 s before and the 2 s after a level change
 MAX_TRANSIENT_SECONDS = 600   # 16 kHz x 4 bands of 16-bit samples: about 38 MB at that length
 MAX_HITS, MAX_CHANGES = 1000, 200
+LEAK_SHARE, LEAK_WINDOW = 50, 0.06   # percent of the band's strongest hit; seconds between a mid attack and a low attack it may leak from
+LEAK_DB = 24.0                       # a mid or high band whose strongest attack is this far under the full band's holds only leakage
 
 
-def _transient_hits(channel, start, threshold):
+def _transient_hits(channel, start, threshold, low=()):
     """Hits of one band: attacks where the level rises at least TRANSIENT_RISE dB in one 5 ms step and TRANSIENT_WINDOW_RISE dB
     over the 40 ms window that ends there. Strength is the amplitude the attack adds, in percent of the band's strongest: in dB
     alone, the faint leak of a hi-hat into a silent bass band rose as much as a kick. Hits below `threshold` percent are left
@@ -1004,7 +1032,12 @@ def _transient_hits(channel, start, threshold):
         return [], None
     amplitude = [math.sqrt(value / norm) for value in window]
     added = {k: max(amplitude[k:k + TRANSIENT_WINDOW + 1]) - amplitude[k - TRANSIENT_WINDOW] for k in candidates}
-    strongest = max(added.values())
+    # An attack that coincides with a low-band attack is the kick's skirt unless it is strong: it may not set the band's reference.
+    coincide = {k for k in candidates if any(abs(start + (k + TRANSIENT_WINDOW - 1) * TRANSIENT_STEP / TRANSIENT_RATE - u) <= LEAK_WINDOW for u in low)}
+    independent = [added[k] for k in candidates if k not in coincide]
+    reference = max(independent) if independent else max(added.values())
+    candidates = [k for k in candidates if k not in coincide or added[k] >= LEAK_SHARE / 100 * reference]
+    strongest = max(added[k] for k in candidates)
     kept = []
     for k in sorted(candidates, key=lambda k: -added[k]):
         strength = 100 * added[k] / strongest
@@ -1016,11 +1049,11 @@ def _transient_hits(channel, start, threshold):
              round(strength, 1)) for k, strength in kept], (round(20 * math.log10(strongest), 1) if strongest > 0 else None)
 
 
-def _block_levels(channel):
-    """dBFS RMS of each 0.5 s block of one band (a short last block is left out)."""
+def _block_levels(channel, size=LEVEL_BLOCK):
+    """dBFS RMS of each block of `size` samples (default 0.5 s) of one band (a short last block is left out)."""
     levels = []
-    for k in range(0, len(channel) - LEVEL_BLOCK + 1, LEVEL_BLOCK):
-        power = sum(map(operator.mul, channel[k:k + LEVEL_BLOCK], channel[k:k + LEVEL_BLOCK])) / LEVEL_BLOCK / 32768 ** 2
+    for k in range(0, len(channel) - size + 1, size):
+        power = sum(map(operator.mul, channel[k:k + size], channel[k:k + size])) / size / 32768 ** 2
         levels.append(round(10 * math.log10(max(power, 1e-12)), 2))
     return levels
 
@@ -1037,11 +1070,82 @@ def _level_changes(levels, start):
     return [(i, before, after) for _, i, before, after in sorted(kept, key=lambda item: item[1])]
 
 
+FRAME_SAMPLE = 600        # frames read from the start of a file to judge its rate: a bounded sample
+VARIABLE_SPREAD = 0.05    # the 10-90 % spread of frame intervals, over the median interval, above which the rate varies
+
+
+def frame_times_vary(times):
+    """Whether frame intervals vary: their 10-90 % spread is more than 5 % of the median interval. None under 8 frame times. Isolated late
+    frames do not count (the average rate and the frame count catch those); a rate that drifts or alternates does."""
+    if len(times) < 8:
+        return None
+    gaps = sorted(b - a for a, b in zip(times, times[1:]))
+    median = gaps[len(gaps) // 2]
+    if median <= 0:
+        return None
+    return (gaps[int(0.9 * (len(gaps) - 1))] - gaps[int(0.1 * (len(gaps) - 1))]) / median > VARIABLE_SPREAD
+
+
+def _frame_times(path, cache):
+    def build(_):
+        done = _run([_tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-read_intervals", f"%+#{FRAME_SAMPLE}", "-show_entries",
+                     "frame=pts_time", "-of", "csv=p=0", str(path)], 120)
+        times = []
+        for token in done.stdout.decode("utf-8", "replace").split():
+            try:
+                times.append(float(token))
+            except ValueError:   # "N/A" for a frame without a time
+                pass
+        return {"kind": "frame_times", "times": times}
+    return _cached(cache, _key(path, "frame_times", shape=1, sample=FRAME_SAMPLE), build)["times"]
+
+
+def mark_variable(clock, path, cache):
+    """analysis.clock with its video marked variable when the frame times vary although the average rate looks nominal."""
+    video = clock.get("video")
+    if video is None:
+        return clock
+    varies = frame_times_vary(_frame_times(path, cache))
+    if varies and not video["variable"]:
+        video["variable"] = True
+        clock["notes"].append("frame times vary although the average rate looks nominal: exact frame addressing is not claimed")
+    return clock
+
+
+def band_hits(channels, start, threshold=TRANSIENT_THRESHOLD):
+    """{band: (hits, strongest dB)} of band_channels output, with the leakage rules: a mid or high attack that coincides with a
+    low-band attack must be strong to count, and a band whose strongest attack sits LEAK_DB under the full band's holds no hits."""
+    found = {"low": _transient_hits(channels["low"], start, threshold)}
+    low_times = [t for t, _ in found["low"][0]]   # the kick's skirt leaks into mid and high
+    for name in ("mid", "high"):
+        found[name] = _transient_hits(channels[name], start, threshold, low_times)
+    full_db = _transient_hits(channels["full"], start, threshold)[1]
+    for name in ("mid", "high"):
+        if found[name][1] is None or full_db is None or found[name][1] < full_db - LEAK_DB:
+            found[name] = ([], found[name][1])
+    return found
+
+
+def band_channels(path, start, end, stream=0):
+    """The four analysis bands of audio stream `stream` (its rank among the audio streams) over [start, end) seconds, as mono
+    16-bit samples at TRANSIENT_RATE: {low, mid, high, full}. Shared by transients and analysis."""
+    from array import array
+    names = "".join(f"[{name}]" for name in TRANSIENT_BANDS)
+    graph = (f"[0:a:{stream}]aresample={TRANSIENT_RATE},aformat=channel_layouts=mono,asplit={len(TRANSIENT_BANDS)}{names};"
+             + ";".join(f"[{name}]" + ",".join([f"highpass=f={low}"] * (2 if name in ("mid", "high") else 1) + [f"lowpass=f={high}"] * (2 if name == "mid" else 1)) + f"[{name}1]"
+                        for name, (low, high) in TRANSIENT_BANDS.items())   # the mid band's upper edge is doubled too: a hat at 6 kHz leaked through one
+             + ";" + "".join(f"[{name}1]" for name in TRANSIENT_BANDS) + f"amerge=inputs={len(TRANSIENT_BANDS)}[all]")
+    done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
+                 "-i", str(path), "-filter_complex", graph, "-map", "[all]", "-f", "s16le", "-acodec", "pcm_s16le", "-"], 600)
+    samples = array("h")
+    samples.frombytes(done.stdout[:len(done.stdout) - len(done.stdout) % 8])
+    return {name: samples[index::4] for index, name in enumerate(("low", "mid", "high", "full"))}
+
+
 def transients(path, cache, start=0.0, end=None, threshold=None):
     """Hits of attacks in the low (40-160 Hz), mid (200-2000 Hz) and high (2-7 kHz) bands, the level changes of the four bands
     (low, mid, high and the full 40-7000 Hz band) and the sections between the changes with their levels and trends. It needs
     no tempo. Names of the sections are for the reader: the tool measures levels only."""
-    from array import array
     from .profiles import leads
     meta = info(path, cache)
     audio = _need_audio(meta)
@@ -1057,17 +1161,8 @@ def transients(path, cache, start=0.0, end=None, threshold=None):
     level = TRANSIENT_THRESHOLD if threshold is None else threshold
 
     def build(_):
-        names = "".join(f"[{name}]" for name in TRANSIENT_BANDS)
-        graph = (f"[0:a:0]aresample={TRANSIENT_RATE},aformat=channel_layouts=mono,asplit={len(TRANSIENT_BANDS)}{names};"
-                 + ";".join(f"[{name}]" + ",".join([f"highpass=f={low}"] * (2 if name in ("mid", "high") else 1) + [f"lowpass=f={high}"]) + f"[{name}1]"
-                            for name, (low, high) in TRANSIENT_BANDS.items())
-                 + ";" + "".join(f"[{name}1]" for name in TRANSIENT_BANDS) + f"amerge=inputs={len(TRANSIENT_BANDS)}[all]")
-        done = _run([_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.6f}", "-t", f"{end - start:.6f}",
-                     "-i", str(path), "-filter_complex", graph, "-map", "[all]", "-f", "s16le", "-acodec", "pcm_s16le", "-"], 600)
-        samples = array("h")
-        samples.frombytes(done.stdout[:len(done.stdout) - len(done.stdout) % 8])
-        channels = {name: samples[index::4] for index, name in enumerate(("low", "mid", "high", "full"))}
-        found = {name: _transient_hits(channels[name], start, level) for name in ("low", "mid", "high")}
+        channels = band_channels(path, start, end)
+        found = band_hits(channels, start, level)
         hits = {name: pairs for name, (pairs, _) in found.items()}
         levels = {name: _block_levels(channels[name]) for name in channels}
         changes = []
@@ -1177,6 +1272,8 @@ def transcribe(path, cache, model, language="auto", start=0.0, end=None, max_len
     meta = info(path, cache)
     _need_audio(meta)
     end = _span(meta, start, end)
+    if not re.fullmatch(r"auto|[A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?", language):   # it goes into a filter graph, where , and : have a meaning
+        raise ToolError(f"language is auto or a language code such as fr or en: {language!r}")
     model = Path(model)
     if "'" in str(model):
         raise ToolError(f"the model path cannot contain a quote: {model}")
@@ -1721,11 +1818,13 @@ def list_media(directory, recursive=False, projects=False, limit=100, offset=0, 
     root = absolute_path(directory, directory=True)
     if is_link(os.lstat(root)):
         raise ToolError("Media directory cannot be a symbolic link or junction")
-    media, pending, scanned, reasons = [], [root], 0, {}
+    media, pending, scanned, reasons, unreadable = [], [root], 0, {}, []
     truncated = None
 
-    def skip(reason):
+    def skip(reason, path=None):
         reasons[reason] = reasons.get(reason, 0) + 1
+        if path is not None and len(unreadable) < MAX_NAMED_UNREADABLE:
+            unreadable.append({"path": str(path), "reason": reason})
 
     while pending and truncated is None:
         current = pending.pop()
@@ -1750,9 +1849,9 @@ def list_media(directory, recursive=False, projects=False, limit=100, offset=0, 
                                 break
                             media.append({"path": entry.path, "bytes": metadata.st_size, "mtime": metadata.st_mtime})
                     except OSError:
-                        skip("unreadable_entry")
+                        skip("unreadable_entry", entry.path)
         except OSError:
-            skip("unreadable_directory")
+            skip("unreadable_directory", current)
     media.sort(key=lambda value: value["path"].casefold())
     if sort == "newest":
         media.sort(key=lambda value: -value["mtime"])  # stable: equal times stay in path order
@@ -1768,6 +1867,7 @@ def list_media(directory, recursive=False, projects=False, limit=100, offset=0, 
     return {"directory": str(root), "media": page, "total": len(media), "offset": offset, "next_offset": offset + limit if more else None,
             "token": current, "sort": sort, "truncated": truncated is not None, "truncated_reason": truncated,
             "scanned_entries": min(scanned, MAX_LISTED_ENTRIES), "skipped_entries": sum(reasons.values()), "skipped_reasons": reasons,
+            "unreadable": unreadable, "unreadable_count": sum(reasons.get(key, 0) for key in ("unreadable_entry", "unreadable_directory")),
             "limits": {"max_media": MAX_LISTED_MEDIA, "max_entries_scanned": MAX_LISTED_ENTRIES}}
 
 

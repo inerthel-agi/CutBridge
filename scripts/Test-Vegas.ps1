@@ -56,6 +56,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Forecast test harness compilation failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Forecast checks failed.' }
 $results['Forecast'] = 'PASS'
 
+# Sequence protection: the policy over the forecast, the canonical steps hash and the binding store (no VEGAS DLL).
+$protectionExecutable = Join-Path $testDirectory 'ProtectionTests.exe'
+$protectionSources = @('OutputRules.cs', 'Protocol.cs', 'StepRules.cs', 'Preview.cs', 'Protection.cs', 'ProtectionTests.cs') | ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
+& $compilerPath /nologo /target:exe /platform:x64 /reference:System.Web.Extensions.dll "/out:$protectionExecutable" @protectionSources
+if ($LASTEXITCODE -ne 0) { throw 'Protection test harness compilation failed.' }
+& $protectionExecutable
+if ($LASTEXITCODE -ne 0) { throw 'Protection checks failed.' }
+$results['Protection'] = 'PASS'
+
 if (-not $apiPath) {
     $results['Mailbox'] = 'SKIPPED'
     $reason = if ($OfflineOnly) { '-OfflineOnly requested' } else { 'ScriptPortal.Vegas.dll not found' }
@@ -110,7 +119,7 @@ print(target)
         }
         if (-not $fixturePath) { Write-Output 'NOTE: Python fixture not generated; the .NET filename check is not exercised.' }
         $mailboxExecutable = Join-Path $testDirectory 'MailboxTests.exe'
-        $mailboxSources = @('Actions.cs', 'OutputRules.cs', 'StepRules.cs', 'Preview.cs', 'Bridge.cs', 'Protocol.cs', 'MailboxTests.cs') |
+        $mailboxSources = @('Actions.cs', 'OutputRules.cs', 'StepRules.cs', 'Preview.cs', 'Protection.cs', 'Bridge.cs', 'Protocol.cs', 'MailboxTests.cs') |
             ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
         & $compilerPath /nologo /target:exe /platform:x64 /main:CutBridge.VegasConnector.MailboxTests "/reference:$apiPath" /reference:System.Web.Extensions.dll "/out:$mailboxExecutable" @mailboxSources
         if ($LASTEXITCODE -ne 0) { throw 'Mailbox test harness compilation failed.' }
@@ -122,6 +131,14 @@ print(target)
     }
     finally { Remove-Item -LiteralPath $fixtureDirectory -Recurse -Force -ErrorAction SilentlyContinue }
 }
+# Review panel state and typed answers: parsing, bounds, staleness, the answer gate and write-once files (no VEGAS DLL).
+$panelExecutable = Join-Path $testDirectory 'PanelStateTests.exe'
+$panelSources = @('PanelState.cs', 'PanelStateTests.cs') | ForEach-Object { Join-Path $projectRoot ('vegas\' + $_) }
+& $compilerPath /nologo /target:exe /platform:x64 /reference:System.Web.Extensions.dll "/out:$panelExecutable" @panelSources
+if ($LASTEXITCODE -ne 0) { throw 'Panel state test harness compilation failed.' }
+& $panelExecutable
+if ($LASTEXITCODE -ne 0) { throw 'Panel state checks failed.' }
+$results['PanelState'] = 'PASS'
 $summary = ($results.Keys | ForEach-Object { "$_ $($results[$_])" }) -join ', '
 Write-Output "RESULT: $summary (simulated connector tests, not run inside VEGAS)"
 if ($results['Mailbox'] -eq 'SKIPPED' -and -not $OfflineOnly) {

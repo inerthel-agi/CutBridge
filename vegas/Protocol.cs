@@ -11,7 +11,7 @@ namespace CutBridge.VegasConnector
 {
     internal static class Protocol
     {
-        internal const string Version = "1.4.0";
+        internal const string Version = "1.5.0";
         internal const int MaxJsonBytes = 1048576;
         internal static readonly Regex IdPattern = new Regex("^[0-9a-f]{32}$", RegexOptions.CultureInvariant);
 
@@ -111,6 +111,19 @@ namespace CutBridge.VegasConnector
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
             catch (ArgumentException) { return null; }
+        }
+
+        internal const string OpenRequest = "open-panel.request";
+        internal const double OpenRequestSeconds = 300;
+
+        // True once for a request left by scripts/Start-Vegas.ps1 in the last five minutes. The file is removed either way; one that
+        // cannot be removed counts as no request, so the panel never opens again by itself on a later start.
+        internal static bool TakeOpenRequest(string home, DateTime nowUtc)
+        {
+            string path = Path.Combine(home, OpenRequest);
+            if (!File.Exists(path)) return false;
+            double age = (nowUtc - File.GetLastWriteTimeUtc(path)).TotalSeconds;
+            return DeleteQuietly(path) && age >= -5 && age <= OpenRequestSeconds;
         }
 
         internal static JavaScriptSerializer Serializer()

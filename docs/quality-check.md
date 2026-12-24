@@ -97,6 +97,12 @@ Long ones are split into pages of at most 200,000 bytes, written before the audi
 modified outside CutBridge makes the audit `incomplete` and says how many findings are lost. A file that changes while it is measured,
 or before the audit is written, keeps nothing.
 
+## From a finding to a correction
+
+Since 1.5.0, `cutbridge_repair` reads a stored audit, says which findings it can repair and proposes one small plan for each. `cutbridge_revision_compare`
+then says what changed between the two versions and what else moved. Both are described in [Editorial tools](editorial-tools.md). A repair is `keep` only
+when the new export was audited: the timeline alone proves the timeline.
+
 ## Detectors
 
 Measured on 2026-12-23 on 52 generated files: x264 and NVENC, at 29.97, 30 and 59.94 fps, with some at 60 fps, and on 400 sound

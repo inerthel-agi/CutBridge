@@ -183,6 +183,8 @@ namespace CutBridge.VegasConnector
         private readonly bool lengthKnown;
         private int markersMoved, regionsMoved, captionsMoved;
         private int current;
+        internal Action<int, PreviewOutcome> StepDone;   // null: none. Called once per step that ran, with its outcome; read-only use
+        internal bool TimelineKnown { get { return unknown == null; } }      // false once a step did something nobody can describe
         private long nextGroup = -1;
         private string unknown;                  // why the timeline is no longer fully known, once a step made something nobody can describe
         private PreviewOutcome outcome;
@@ -231,6 +233,7 @@ namespace CutBridge.VegasConnector
                 foreach (PreviewTrack track in new List<PreviewTrack>(dirty)) Settle(track);
                 dirty.Clear();
                 outcome.Status = outcome.Unverified.Count > 0 ? "partial" : "ready";
+                if (StepDone != null) StepDone(current, outcome);      // Protection.cs: the step's effect, before the next one
                 Dictionary<string, PreviewIssue> now = Scan();
                 foreach (KeyValuePair<string, PreviewIssue> item in now)
                 {

@@ -33,6 +33,11 @@ exists but was not executed. Re-check after a VEGAS update.
   connector reads track motion inside its write guard, or inside a cancelled
   block. Probe (`work/Probe-Phase5c.cs`).
 
+- Between two pan/crop keys, `t` of the way (0 to 1), each edge of the rectangle follows the curve that leaves the first key: linear `t`,
+  slow `t^2`, fast `1-(1-t)^2`, smooth `3t^2-2t^3`, sharp `4(t-1/2)^3+1/2`, hold keeps the first key. Measured on snapshots of a picture whose
+  colour encodes its position, within one 8-bit level (7.5 px of 1920) at a quarter, half and three quarters (2026-12-23). Speed ramps follow
+  the same curves: the source frame shown is the integral of the speed, to one frame, for the five curves. `cutbridge/clocks.py` holds them.
+
 ## Speed
 
 - `TrackEvent.PlaybackRate` plus `AdjustPlaybackRate`. `Take.Offset` is stored
@@ -75,6 +80,13 @@ exists but was not executed. Re-check after a VEGAS update.
   2560x1440 sources at 23.976, the frames of the previous batch and one Failed
   shot; the retry was right. Re-take a snapshot that does not match the plan.
 
+## Start
+
+- `/SCRIPT` on the command line works, but Steam asks the person to confirm launch arguments every time. An extension's
+  `ICustomCommandModule.InitializeModule` runs at every start and `Vegas.AppInitialized` fires once the main window is ready: a panel opened from
+  that event works like one opened from the menu. `scripts/Start-Vegas.ps1` uses it through a one-use file in the mailbox
+  (`open-panel.request`, honoured for five minutes); a start from the Steam library or the menu opens nothing (2026-12-23).
+
 ## Undo and units, and what is not verified
 
 - Killing VEGAS mid-job: the recovery path is covered by the offline mailbox
@@ -111,3 +123,17 @@ The forecast of `vegas_batch` follows these. `scripts/verify-preview.py` compare
 - `Project.Undo()` of a batch that had just made a title hung VEGAS once: its main thread waited for a thread of its own that never
   ended. The batch had not been redrawn since the title was made. The connector now calls `UpdateUI()` before that undo; the same
   batch then failed and was undone 12 times out of 12. One hang and one fix: the cause inside VEGAS is not proven.
+
+## Measured for 1.5.0 (VEGAS Pro 23.0 build 302, 23 and 24 December 2026)
+
+- A plain crossfade is an overlap with fades: it has no transition plug-in, and `get_project` gives `transition_in: null`. No installed plug-in
+  is called Crossfade; Dissolve is the closest one.
+- `Titles & Text` centres its text on `Location` (fractions of the frame, y from the bottom), whatever its width: a text past an edge is cut there.
+- `LUT Filter` names its file in the OFX string parameter `LUTFilename`. Nothing in VEGAS changes when that file is rewritten under the same name.
+- The first event that carries the sound of a long file makes VEGAS build its audio peaks (`.sfk`): about four and a half minutes for three
+  hours. The title bar shows a percent, the connector reports `vegas_ui` and answers no job until it ends. It happens once per file.
+- The AVC (H.264) NVENC templates write their AAC sound one AAC frame (1 024 samples, 21 ms at 48 kHz) early: eight clicks placed with a flash on
+  the same frame came out 21.4 ms early at 29.97 fps and 23.6 ms early at 59.94 fps, without drift, while each flash was on its frame.
+  The same templates also end their sound 65 to 79 ms before the picture. A ProRes 422 export ended both together.
+- `AV1 1920x1080 23.976p` ends its sound 82 ms early. `HEVC 1920x1080-23.976p 12 Mbps` (MAGIX HEVC) reports Complete with an empty file
+  on this machine; the connector fails the job and removes it. `XAVC S Long 1920x1080-23.976p` fails.

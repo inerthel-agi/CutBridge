@@ -1,6 +1,7 @@
 """Observed MCP sessions, with explicitly declared (never inferred) model names."""
 
 import os
+import sys
 import threading
 import time
 import uuid
@@ -63,6 +64,9 @@ class SessionPresence:
         while not self._stop.wait(5):
             try:
                 self.publish()
+                panel = sys.modules.get("cutbridge.panel")      # loaded by the first editorial call: without one there is nothing to keep fresh
+                if panel:
+                    panel.refresh_due()
             except OSError:
                 # A stale presence record is safer than advertising a live session.
                 pass

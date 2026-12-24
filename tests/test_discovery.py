@@ -63,7 +63,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_every_tool_has_an_entry_and_no_other(self):
         self.assertEqual(set(DETAILS), set(TOOL_MAP))
-        self.assertEqual(len(TOOL_MAP), 63)  # 62 in the brief; cutbridge_quality_check makes 63
+        self.assertEqual(len(TOOL_MAP), 78)  # 63 in 1.4.0, and the 15 editorial tools
 
     def test_every_example_passes_the_validator(self):
         for name in TOOL_MAP:

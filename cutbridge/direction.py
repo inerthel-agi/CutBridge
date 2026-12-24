@@ -20,9 +20,11 @@ from fractions import Fraction
 from pathlib import Path
 
 from .bridge import SERVER_ROOT, file_lock, media_transfer, read_json, timestamp, utc_now, write_json
-from .schemas import FX_CHAIN, MAX_SECONDS, QUALITY_DOMAINS, QUALITY_SEVERITIES, TEXT, TOOLS, ToolError, absolute_path, inside_dir, obj, validate, validate_crop, within_output_root
+from . import records
+from .records.common import (BOOL, CONFIDENCE, COUNT, EVIDENCE, FILE, FRAME, FRAMES, ID, ID_PATTERN, IDS, NOTES, NUMBER, OPAQUE, RANGE, RATE,
+                             REVISION, ROI, SECONDS, SPAN, UNIT, strings)
+from .schemas import FX_CHAIN, QUALITY_DOMAINS, QUALITY_SEVERITIES, TEXT, TOOLS, ToolError, absolute_path, inside_dir, obj, validate, validate_crop, within_output_root
 
-ID_PATTERN = "^[a-z0-9][a-z0-9_]{0,39}$"   # a subset of the effects engine's names ([a-z0-9_]{1,40})
 MAX_DOCUMENT = 262144
 MAX_ENTRY = 16384
 LIMIT = ("Tamper-evident against casual edits, not tamper-proof: anyone with the user's file rights can rewrite the "
@@ -30,34 +32,8 @@ LIMIT = ("Tamper-evident against casual edits, not tamper-proof: anyone with the
 ENTRY_NAME = re.compile(r"(\d{6})\.json")
 DOCUMENT_NAME = re.compile(r"([a-z0-9][a-z0-9_]{0,39})\.json")
 LOCK = "direction.lock"
+_JOURNAL_CACHE = {}   # journal folder -> {entry file name: ((size, mtime_ns), entry)}; see Workspace.entries
 
-
-def strings(*values):
-    return {"type": "string", "enum": list(values)}
-
-
-ID = {"type": "string", "pattern": ID_PATTERN}
-IDS = {"type": "array", "maxItems": 64, "items": ID}
-NOTES = {"type": "array", "maxItems": 64, "items": TEXT}
-OPAQUE = {"type": "object"}   # stored as given, never interpreted (experimental, intention.fx, means.fx)
-BOOL = {"type": "boolean"}
-COUNT = {"type": "integer", "minimum": 0, "maximum": 100}
-SECONDS = {"type": "number", "minimum": 0, "maximum": MAX_SECONDS}
-FRAME = {"type": "integer", "minimum": 0, "maximum": 2**31 - 1}
-REVISION = {"type": "string", "pattern": "^[0-9a-f]{16}$"}
-RATE = {"type": "string", "pattern": "^[1-9][0-9]{0,6}/[1-9][0-9]{0,6}$"}
-CONFIDENCE = strings("low", "medium", "high")
-# modified_ns is a decimal string: JavaScript clients round integers above 2**53 (as for VEGAS event IDs).
-FILE = obj({"path": TEXT, "bytes": {"type": "integer", "minimum": 0, "maximum": 2**53},
-            "modified_ns": {"type": "string", "pattern": "^[0-9]{1,20}$"}}, ("path", "bytes", "modified_ns"))
-UNIT = {"type": "number", "minimum": 0, "maximum": 1}
-EXTENT = {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
-ROI = obj({"x": UNIT, "y": UNIT, "width": EXTENT, "height": EXTENT}, ("x", "y", "width", "height"))
-SPAN = obj({"start": SECONDS, "end": SECONDS}, ("start", "end"))                     # source or timeline seconds
-FRAMES = obj({"start": FRAME, "end": FRAME}, ("start", "end"))                        # timeline frames, end excluded
-RANGE = obj({"domain": strings("source", "timeline", "render"), "start": FRAME, "end": FRAME}, ("domain", "start", "end"))
-EVIDENCE = obj({"kind": strings("measure", "frame", "sheet", "clip", "fx_measures", "transcript", "user", "document"),
-                "ref": TEXT}, ("kind", "ref"))
 
 ITEM = obj({"kind": strings("moment", "candidate", "hook", "music_section", "speech", "reference_trait", "source_limit"),
             "source": FILE, "frame": FRAME, "time": SECONDS, "range": SPAN, "roi": ROI, "evidence": EVIDENCE,
@@ -98,7 +74,6 @@ KIT = {"name": TEXT,
        "by": strings("user", "agent"), "case": ID}
 
 # A quality audit, written by quality.py: what was measured, on which file, and what could not be checked.
-NUMBER = {"type": "number", "minimum": -2**53, "maximum": 2**53}
 AUDITED = obj({**FILE["properties"], "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}, ("path", "bytes", "modified_ns"))
 AUDIT_FINDING = obj({"id": ID, "n": {"type": "integer", "minimum": 1, "maximum": 1000000}, "domain": strings(*QUALITY_DOMAINS), "code": ID,
                      "severity": strings(*QUALITY_SEVERITIES), "certainty": strings("measured", "likely", "possible"), "message": TEXT,
@@ -122,7 +97,10 @@ FIELDS = {
     "intention": ({"stance": TEXT, "hierarchy": TEXT, "renunciations": NOTES,
                    "declared_choices": {"type": "array", "maxItems": 64, "items": obj({"text": TEXT}, ("text",))},
                    "doubts": NOTES, "fx": OPAQUE, "kit": ID, "cases": CASES,
-                   "sequences": {"type": "array", "maxItems": 500, "items": obj({"range": FRAMES, "purpose": TEXT}, ("range", "purpose"))}},
+                   "sequences": {"type": "array", "maxItems": 500, "items": obj({"range": FRAMES, "purpose": TEXT}, ("range", "purpose"))},
+                   # since 1.5.0: the brief it was agreed from, and the brief topics it depends on (absent: every change counts; brief.amend)
+                   "inputs": obj({"brief": ID, "topics": {"type": "array", "maxItems": 32, "items": {"type": "string", "minLength": 1, "maxLength": 64}}},
+                                 ("brief",))},
                   ("stance",)),
     "kit": (KIT, ("name",)),
     "proposal": ({"scope": strings("direction", "sequence", "edit"), "kind": strings("repair", "enrichment", "alternative", "structure"),
@@ -147,16 +125,16 @@ FIELDS = {
     # The findings an audit does not hold itself, written before it: the audit names its pages.
     "audit_page": ({"audit_key": AUDIT_KEY, "page": {"type": "integer", "minimum": 1, "maximum": 1000},
                     "findings": {"type": "array", "minItems": 1, "maxItems": 2000, "items": AUDIT_FINDING}}, ("audit_key", "page", "findings")),
-    "case": ({"scope": strings("sequence", "edit", "effect_item"),
-              "shown": obj({"ids": IDS, "files": {"type": "array", "maxItems": 16, "items": FILE}}),
-              "user_words": TEXT, "context": TEXT, "applies_to": strings("this_video", "similar_context", "always"),
-              "before_after": OPAQUE, "item_id": {"type": "string", "pattern": "^[a-z0-9_]{1,40}$"},
-              "decision": strings("accept", "revise", "reject"), "changes": OPAQUE}, ("user_words",)),
+    "case": records.memory.V1,   # the 1.4 case; its version 2 is in records/memory.py (LATER)
 }
-VERSIONS = {name: (1,) for name in FIELDS}   # versions read, oldest first; the last one is the one written
+FIELDS.update(records.DOCUMENTS)   # since 1.5.0; their modules write them through put_server
+LATER = records.LATER   # {(type, version): (fields, required)}: the versions after the first
+VERSIONS = {name: (1, *sorted(version for later, version in LATER if later == name)) for name in FIELDS}   # versions read, oldest first
+# The older versions an agent may still write: a 1.4 client keeps its brief and its cases. Of every other type, only the last one is written.
+STILL_WRITTEN = {"brief": (1,), "case": (1,)}
 PUT_TYPES = ("brief", "material", "intention", "proposal", "sketch", "evaluation", "kit")
 SUB_ITEMS = {"material": {"items": "i"}, "intention": {"sequences": "s", "declared_choices": "c"},
-             "evaluation": {"findings": "f", "appraisals": "a"}, "audit": {"findings": "q"}}
+             "evaluation": {"findings": "f", "appraisals": "a"}, "audit": {"findings": "q"}, **records.SUB_ITEMS}
 HEADER = obj({"type": strings(*FIELDS), "version": {"type": "integer", "minimum": 1, "maximum": 1000}}, ("type", "version"))
 SERVER_FIELDS = ("id", "workspace", "created_utc", "author", "media_transfer")
 AGENT_KINDS = ("decision", "doubt", "checkpoint", "transfer_declared", "export", "stop")
@@ -170,7 +148,7 @@ ACTIONS = {"init": ((), ()), "put": (("document",), ()), "get": (("id",), ()), "
            "seal": (("id",), ("project_token", "expected_revision", "timeline")),
            "amend": (("document",), ("project_token", "expected_revision", "timeline")),
            "journal": (("entry",), ()), "verify": ((), ()), "export": (("ids",), ()), "schema": (("type",), ()),
-           "report": ((), ("files", "ids", "stills"))}
+           "report": ((), ("files", "ids", "stills", "words"))}
 
 
 def canonical(value):
@@ -200,7 +178,7 @@ def check_version(doc_type, version, label, writing=False):
     if version > versions[-1]:
         raise ToolError(f"{label}: {doc_type} version {version} is newer than this CutBridge, which reads version "
                         f"{', '.join(map(str, versions))}. Update CutBridge; nothing was changed.")
-    if version not in versions or (writing and version != versions[-1]):
+    if version not in versions or (writing and version != versions[-1] and version not in STILL_WRITTEN.get(doc_type, ())):
         raise ToolError(f"{label}: write {doc_type} version {versions[-1]} (got {version}).")
 
 
@@ -223,6 +201,14 @@ def workspace_folder(value, bridge, *, create=False):
     return folder
 
 
+def _listed_words(words):
+    """A listing shows a case's user words cut to 160 characters; a cut is marked with its full length, and get returns the whole text."""
+    text = str(words)
+    if len(text) <= 160:
+        return {"user_words": text}
+    return {"user_words": text[:160] + "...", "user_words_truncated": True, "user_words_length": len(text)}
+
+
 class Workspace:
     def __init__(self, folder, home):
         self.folder = folder
@@ -239,22 +225,47 @@ class Workspace:
             raise ToolError(f"{first} is not a workspace's first journal entry.")
         self.id = init["workspace"]
         self.head = home / "direction" / f"{self.id}.json"
+        self.skipped = []   # journal numbers entries() could not read or that are missing: set by each read of the journal
 
     def lock(self):
         return file_lock(self.folder / LOCK, timeout=10)
 
     def entries(self):
-        """Readable journal entries in order. Unreadable or misnamed files are skipped here; verify reports them."""
-        found = []
-        for path in self.journal.iterdir():
-            match = ENTRY_NAME.fullmatch(path.name)
-            if match:
-                try:
-                    entry = read_json(path, MAX_ENTRY)
-                except (OSError, ValueError, ToolError):
-                    continue
-                if isinstance(entry, dict) and isinstance(entry.get("seq"), int):
-                    found.append((int(match[1]), entry))
+        """Readable journal entries in order. Unreadable or misnamed files are skipped here; verify reports them. Parsed entries are
+        reused while a file keeps its size and mtime, so a process reads only the entries another process added; callers do not change them.
+        shortcut: an edit that keeps both size and mtime_ns is not seen by this cache, only by verify; upgrade if a tool restores mtimes."""
+        cache = _JOURNAL_CACHE.setdefault(str(self.journal), {})
+        found, names = [], set()
+        listed = []
+        with os.scandir(self.journal) as listing:   # DirEntry.stat reuses the listing's data on Windows: a scan, not a stat per file
+            for item in listing:
+                match = ENTRY_NAME.fullmatch(item.name)
+                if match:
+                    listed.append((item, int(match[1])))
+        for item, number in listed:
+            try:
+                stat = item.stat()
+            except OSError:
+                continue
+            names.add(item.name)
+            hit = cache.get(item.name)
+            if hit is not None and hit[0] == (stat.st_size, stat.st_mtime_ns):
+                found.append((number, hit[1]))
+                continue
+            try:
+                entry = read_json(self.journal / item.name, MAX_ENTRY)
+            except (OSError, ValueError, ToolError):
+                cache.pop(item.name, None)   # a partly written entry is read again on the next call
+                continue
+            if isinstance(entry, dict) and isinstance(entry.get("seq"), int):
+                cache[item.name] = ((stat.st_size, stat.st_mtime_ns), entry)
+                found.append((number, entry))
+        for name in set(cache) - names:
+            del cache[name]
+        present = {number for number, _ in found}
+        listed_numbers = {number for _, number in listed}
+        # Entries that are listed but unreadable, and numbers missing below the newest: both are gaps in the journal's history.
+        self.skipped = sorted((listed_numbers - present) | {n for n in range(1, max(listed_numbers, default=0) + 1) if n not in listed_numbers})
         return [entry for _, entry in sorted(found, key=lambda pair: pair[0])]
 
     def index(self):
@@ -272,6 +283,9 @@ class Workspace:
                     docs[previous]["superseded_by"] = first
             elif entry.get("kind") in ("seal", "amend") and first in docs:
                 docs[first]["sealed"] = {key: entry[key] for key in ("seq", "kind", "vegas", "timeline", "late") if key in entry}
+        if self.skipped:   # a lost entry may hold a supersession or a seal: no document here claims a complete chain
+            for info in docs.values():
+                info["journal_gap"] = list(self.skipped)
         return docs
 
     def read(self, doc_id, info):
@@ -354,9 +368,9 @@ def init(folder, home, author):
     return {"workspace": workspace, **written, "limit": LIMIT}
 
 
-def schema(doc_type):
-    """The schema a document of this type is written with (current version, envelope fields excluded)."""
-    fields, required = FIELDS[doc_type]
+def schema(doc_type, version=None):
+    """The schema a document of this type is written with (the last version unless one is named, envelope fields excluded)."""
+    fields, required = LATER.get((doc_type, version or VERSIONS[doc_type][-1]), FIELDS[doc_type])
     return obj({"cutbridge_doc": HEADER, "supersedes": ID, "experimental": OPAQUE, **fields}, ("cutbridge_doc", *required))
 
 
@@ -375,7 +389,7 @@ def _validate_document(document):
     server = [key for key in SERVER_FIELDS if key in document]
     if server:
         raise ToolError(f"arguments.document: {', '.join(server)} are written by the server; leave them out.")
-    document = validate(document, schema(doc_type), "arguments.document")
+    document = validate(document, schema(doc_type, version), "arguments.document")
     canonical(document)   # refuses NaN and unpaired surrogates, opaque objects included
     _rules(doc_type, document)
     return doc_type, document
@@ -421,6 +435,9 @@ def _rules(doc_type, document):
             raise ToolError(f"{label}.appraisals[{index}].comparison.preference must be one of its pair.")
     if doc_type == "sketch" and "region" in document:
         _ordered(document["region"], f"{label}.region")
+    if doc_type == "brief":   # since 1.5.0: impossible or incompatible facts of a brief version 2 (lot B)
+        from .brief import rules as brief_rules
+        brief_rules(document)
 
 
 def _kit_rules(kit, label):
@@ -514,10 +531,17 @@ def _current_timeline(docs):
     return sealed[-1]["sealed"].get("timeline") if sealed else None
 
 
-def _check_references(doc_type, document, docs, items, amending):
-    """Rules against the workspace: referenced ids exist and have the right type; timeline ranges fit."""
+def _check_references(doc_type, document, docs, load_items, amending, read):
+    """Rules against the workspace: referenced ids exist and have the right type; timeline ranges fit. Sub-items are read only when a
+    reference is not a document id, so a put that names only documents does not read every document again."""
     label, warnings = "arguments.document", []
-    known = docs.keys() | items.keys()
+    loaded = {}
+
+    def items():
+        if "items" not in loaded:
+            loaded["items"] = load_items()
+        return loaded["items"]
+
     previous = document.get("supersedes")
     if previous is not None:
         info = docs.get(previous)
@@ -525,18 +549,24 @@ def _check_references(doc_type, document, docs, items, amending):
             raise ToolError(f"{label}.supersedes: no {doc_type} {previous} in this workspace.")
         if "superseded_by" in info:
             raise ToolError(f"{label}.supersedes: {previous} is already superseded by {info['superseded_by']}; supersede that one.")
-        if doc_type == "intention" and ("sealed" in info) != amending:
+        if doc_type in ("intention", "brief") and ("sealed" in info) != amending:   # a sealed brief changes only by amend (lot B)
             raise ToolError(f"{label}.supersedes: {previous} is sealed; use action amend." if not amending else
-                            f"{label}.supersedes: {previous} is not sealed; amend applies to a sealed intention (use put).")
+                            f"{label}.supersedes: {previous} is not sealed; amend applies to a sealed {doc_type} (use put).")
     elif amending:
         raise ToolError(f"{label}: amend needs supersedes, the sealed intention it replaces.")
+    elif doc_type == "brief":   # one live brief per workspace: a second root would silently replace the budget and the newest brief
+        # Between version 1 briefs the rule of 1.4 holds: a workspace that lives without version 2 stores another root, and the newest one counts.
+        live = next((doc_id for doc_id, info in docs.items() if info.get("type") == "brief" and "superseded_by" not in info
+                     and (document["cutbridge_doc"]["version"] > 1 or ((read(doc_id, info)[0] or {}).get("cutbridge_doc") or {}).get("version", 2) > 1)), None)
+        if live:
+            raise ToolError(f"{label}: brief {live} is still live; store this one with supersedes naming it (amend once it is sealed). Nothing was stored.")
 
     def need(value, where, types=None, collection=None):
-        if value not in known:
+        if value not in docs and value not in items():
             raise ToolError(f"{where}: {value} is not in this workspace.")
         if types and docs.get(value, {}).get("type") not in types:
             raise ToolError(f"{where}: {value} must be a {' or '.join(types)}.")
-        if collection and (value not in items or items[value][1] != collection):
+        if collection and (value not in items() or items()[value][1] != collection):
             raise ToolError(f"{where}: {value} is not one of the intentions' {collection}.")
 
     for index, target in enumerate(document.get("targets", [])):
@@ -545,6 +575,8 @@ def _check_references(doc_type, document, docs, items, amending):
         need(document["kit"], f"{label}.kit", ("kit",))
     if "intention" in document:   # a profile names the intention it was measured with
         need(document["intention"], f"{label}.intention", ("intention",))
+    if doc_type == "intention" and "inputs" in document:
+        need(document["inputs"]["brief"], f"{label}.inputs.brief", ("brief",))
     if doc_type == "sketch":
         need(document["proposal"], f"{label}.proposal", ("proposal",))
     for index, value in enumerate(document.get("compared", [])):
@@ -569,9 +601,8 @@ def _check_references(doc_type, document, docs, items, amending):
 def _store(ws, doc_type, document, author, amending=False):
     """Validate against the workspace and write the document and its put entry; the caller holds the lock."""
     docs = ws.index()
-    items = ws.items(docs)
-    warnings = _check_references(doc_type, document, docs, items, amending)
-    doc_id = new_id(docs.keys() | items.keys() | {ws.id})
+    warnings = _check_references(doc_type, document, docs, lambda: ws.items(docs), amending, ws.read)
+    doc_id = new_id(docs.keys() | {ws.id})   # item ids hold an underscore, so no 16-hex id can take one
     assigned = {}
     for collection, letter in SUB_ITEMS.get(doc_type, {}).items():
         if collection in document:
@@ -630,10 +661,32 @@ def _seal_fields(arguments, document, bridge):
     return {"vegas": vegas, **({"timeline": timeline} if timeline else {})}
 
 
+def _gate_proposal(ws, document):
+    """A new direction or alternative proposal is optional work and counts one slot at once: refused once the limit of a version 2 brief is used
+    up or unknown (a lost journal entry). A later version of a proposal adds no slot. A version 1 brief declares a budget that verify only
+    reports, as in 1.4."""
+    from .brief import _counted, _current_brief, _root, budget as brief_budget
+    current = _current_brief(ws)[1]
+    if not current or current["cutbridge_doc"]["version"] < 2:
+        return
+    rows, counted = brief_budget(ws)["budgets"], _counted(ws)
+    root = _root(ws.index(), document["supersedes"]) if "supersedes" in document else None
+    for kind, key in (("direction", "directions"), ("alternative", "alternatives")):
+        if (kind == "direction" and document.get("scope") == "direction") or (kind == "alternative" and document.get("kind") == "alternative"):
+            row = rows[key]
+            if root in counted[kind]:   # a version of a proposal that has its slot; a new kind under an old id has none
+                continue
+            if row["exhausted"] or row.get("limit_known") is False:
+                raise ToolError(f"Budget for {key} is exhausted or unknown ({row['used']} used, limit {row['limit']}): new optional work is refused. "
+                                "Nothing was stored.")
+
+
 def put(ws, document, author, cache):
     doc_type, document = _validate_document(document)
     warnings = _check_sources(document, cache)
     with ws.lock():
+        if doc_type == "proposal":
+            _gate_proposal(ws, document)
         result = _store(ws, doc_type, document, author)
     result.pop("docs")
     if warnings:
@@ -647,6 +700,9 @@ def seal(ws, doc_id, arguments, author, bridge):
         info = docs.get(doc_id)
         if info is None or info.get("type") != "intention":
             raise ToolError(f"arguments.id: no intention {doc_id} in this workspace.")
+        if "journal_gap" in info:   # an unreadable entry may hold this intention's seal or supersession
+            raise ToolError(f"Intention {doc_id} cannot be sealed: journal entries {info['journal_gap']} are unreadable or missing, so its "
+                            "seal and supersession state is unconfirmed. Run action verify first; nothing was sealed.")
         if "sealed" in info:
             raise ToolError(f"Intention {doc_id} is already sealed (journal entry {info['sealed']['seq']}); amend it instead.")
         if "superseded_by" in info:
@@ -710,9 +766,9 @@ def journal(ws, entry, author):
     entry = validate(entry, ENTRY, "arguments.entry")
     with ws.lock():
         docs = ws.index()
-        known = docs.keys() | ws.items(docs).keys()
+        items = ws.items(docs) if any(ref not in docs for ref in entry.get("refs", [])) else {}   # sub-items are read only when a ref needs them
         for index, ref in enumerate(entry.get("refs", [])):
-            if ref not in known:
+            if ref not in docs and ref not in items:
                 raise ToolError(f"arguments.entry.refs[{index}]: {ref} is not in this workspace.")
         return ws.append(entry, author)
 
@@ -770,7 +826,8 @@ def verify(ws, bridge):
     for path in ws.documents.iterdir() if ws.documents.is_dir() else ():
         match = DOCUMENT_NAME.fullmatch(path.name)
         if not match or match[1] not in docs:
-            problems.append(f"documents/{path.name} has no journal entry.")
+            problems.append(f"documents/{path.name} has no journal entry: a write was interrupted, or the file was added by hand. It is not part of the workspace. "
+                            "Move it out of the documents folder to clear this; nothing else refers to it.")
     return {"ok": not problems, "entries": last, "documents": len(docs), "problems": problems, "limit": LIMIT,
             "coherence": _coherence(ws, docs, bridge)}
 
@@ -952,16 +1009,14 @@ def _memory(intention_id, intention, bridge):
     folder = memory_folder(bridge, create=False)
     always, other = [], {}
     if folder.is_dir():
-        for path in sorted(folder.glob("*.json")):
-            try:
-                case = read_json(path, MAX_DOCUMENT * 2)
-            except (OSError, ValueError, ToolError):
-                continue
-            if isinstance(case, dict) and re.fullmatch(ID_PATTERN, path.stem):
+        from . import preferences
+        cases, _ = preferences.load_cases(folder)   # supersession is derived there: a replaced case is not in force
+        for case_id, case in sorted(cases.items()):
+            if re.fullmatch(ID_PATTERN, case_id) and case.get("status", "active") == "active":   # not in force: disabled or superseded
                 if case.get("applies_to") == "always":
-                    always.append((path.stem, case))
+                    always.append((case_id, case))
                 else:
-                    other[path.stem] = case.get("applies_to")
+                    other[case_id] = case.get("applies_to")
     named = {item["case"]: item for item in intention.get("cases", [])}
     rows = []
     for case_id, case in always:
@@ -1197,7 +1252,10 @@ def profile_call(bridge, arguments, author):
 
 REACH = ("this_video", "similar_context", "always")   # a case is narrowed towards the start of this list, never widened
 MEMORY_ACTIONS = {"add": (("case",), ()), "list": ((), ("scope", "applies_to", "keywords")), "get": (("id",), ()), "narrow": (("id", "applies_to"), ()),
-                  "delete": (("id",), ()), "export": (("ids",), ())}
+                  "delete": (("id",), ()), "export": (("ids",), ()),
+                  "resolve": ((), ("context", "instruction", "keywords", "limit", "offset")), "outcome": (("outcome",), ()),
+                  "disable": (("id",), ()), "enable": (("id",), ()), "patterns": ((), ()), "library": (("workspace",), ("context",))}
+PREFERENCE_ACTIONS = ("resolve", "outcome", "disable", "enable", "patterns", "library")   # preferences.py: reads, lifecycle and the library
 
 
 def memory_folder(bridge, *, create=True):
@@ -1237,6 +1295,9 @@ def memory_call(bridge, arguments, author):
     if not set(required) <= given or given - set(required) - set(optional):
         raise ToolError(f"action {action} takes {', '.join([*required, *(key + '?' for key in optional)]) or 'nothing else'}.")
     folder = memory_folder(bridge, create=False)
+    if action in PREFERENCE_ACTIONS:
+        from . import preferences
+        return preferences.call(bridge, action, arguments)
     if action == "add":
         case = arguments["case"]
         doc_type, version = _declared(case)
@@ -1246,7 +1307,7 @@ def memory_call(bridge, arguments, author):
         server = [key for key in SERVER_FIELDS if key in case]
         if server:
             raise ToolError(f"arguments.case: {', '.join(server)} are written by the server; leave them out.")
-        case = validate(case, schema("case"), "arguments.case")
+        case = validate(case, schema("case", version), "arguments.case")
         effect = case.get("scope") == "effect_item"
         if effect != ("item_id" in case and "decision" in case) or (not effect and {"item_id", "decision", "changes"} & case.keys()):
             raise ToolError("arguments.case: scope effect_item takes item_id and decision (and changes?); other scopes take none of them.")
@@ -1256,9 +1317,8 @@ def memory_call(bridge, arguments, author):
                   "applies_to": "this_video", **case}
         if len(canonical(stored)) > MAX_DOCUMENT:
             raise ToolError(f"A case holds at most {MAX_DOCUMENT} bytes; nothing was stored.")
-        folder.mkdir(parents=True, exist_ok=True)
-        write_json(folder / f"{case_id}.json", stored, replace=False)
-        return {"id": case_id, "applies_to": stored["applies_to"], "folder": str(folder)}
+        from . import preferences   # checks the version 2 rules and any supersession before the folder is created
+        return {"id": case_id, "applies_to": stored["applies_to"], "folder": str(folder), **preferences.add(folder, stored, case_id)}
     if action == "list":
         cases = []
         warnings = []
@@ -1275,10 +1335,14 @@ def memory_call(bridge, arguments, author):
                 if not isinstance(case, dict):
                     warnings.append(f"{path.name}: skipped (not a JSON object).")
                     continue
+                if not isinstance(case.get("id"), str):
+                    warnings.append(f"{path.name}: skipped (no case id).")
+                    continue
                 if arguments.get("scope") in (None, case.get("scope")) and arguments.get("applies_to") in (None, case.get("applies_to")) \
                         and all(fold(word) in searchable(case) for word in arguments.get("keywords", [])):
-                    cases.append({key: case[key] for key in ("id", "scope", "applies_to", "created_utc", "item_id") if key in case}
-                                 | {"user_words": str(case.get("user_words", ""))[:160]})
+                    cases.append({key: case[key] for key in ("id", "scope", "applies_to", "created_utc", "item_id", "kind", "status", "subject",
+                                                              "parameter", "value", "outcome", "superseded_by") if key in case}
+                                 | _listed_words(case.get("user_words", "")))
         if not os.environ.get("CUTBRIDGE_MEMORY"):
             mismatch = bridge.status().get("home_mismatch")
             if mismatch:
@@ -1300,21 +1364,22 @@ def memory_call(bridge, arguments, author):
                 else:
                     warnings.append("Memory follows the CutBridge home (CUTBRIDGE_MEMORY is not set), and the connector home configuration has a mismatch; "
                                     "earlier cases may live beside another mailbox. Set CUTBRIDGE_MEMORY to pin one folder.")
+        if cases:
+            from . import preferences
+            replaced = preferences.replacements(preferences.load_cases(folder)[0])
+            for row in cases:
+                if row["id"] in replaced:
+                    row.update(status="superseded", superseded_by=replaced[row["id"]])
         return {"cases": cases, "folder": str(folder), **({"warnings": warnings} if warnings else {})}
     if action == "get":
-        return {"case": _case(folder, arguments["id"])}
+        from . import preferences
+        return {"case": preferences.current(folder, arguments["id"])}
     if action == "narrow":
-        case = _case(folder, arguments["id"])
-        if REACH.index(arguments["applies_to"]) > REACH.index(case.get("applies_to", "this_video")):
-            raise ToolError(f"Case {arguments['id']} applies to {case.get('applies_to')}; narrow only goes towards this_video. "
-                            "A wider case is a new one, in the user's words.")
-        case.update(applies_to=arguments["applies_to"], narrowed_utc=timestamp(utc_now()))
-        write_json(folder / f"{arguments['id']}.json", case)
-        return {"id": arguments["id"], "applies_to": arguments["applies_to"]}
+        from . import preferences
+        return preferences.narrow(folder, arguments["id"], arguments["applies_to"])
     if action == "delete":
-        _case(folder, arguments["id"])
-        (folder / f"{arguments['id']}.json").unlink()
-        return {"id": arguments["id"], "deleted": True}
+        from . import preferences
+        return preferences.delete(folder, arguments["id"])
     forms = []
     for index, case_id in enumerate(arguments["ids"]):
         case = _case(folder, case_id)
@@ -1363,5 +1428,6 @@ def call(bridge, name, arguments, author=None):
         return verify(ws, bridge)
     if action == "report":
         from . import report
-        return report.write(ws, bridge, arguments.get("files", ()), arguments.get("ids"), arguments.get("stills", False))
+        return report.write(ws, bridge, arguments.get("files", ()), arguments.get("ids"), arguments.get("stills", False),
+                            arguments.get("words", True))
     return export(ws, arguments["ids"])

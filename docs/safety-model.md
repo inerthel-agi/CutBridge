@@ -95,6 +95,25 @@ What an agent connected to CutBridge can do, and what to approve by hand.
 - **A forecast changes nothing.** `vegas_batch` with `dry_run: true` is sent to VEGAS as a separate read-only action. A connector
   without it refuses; the edit is never sent instead. The `preview_id` it returns guards against a changed project, file or
   step. It is not your approval, and neither is a quality check that says `pass`.
+- **Protected ranges are kept by the connector (1.5.0).** When you ask to keep a part of the edit as it is, the agent records it with
+  `cutbridge_protect` and the connector refuses every edit that would change it, from any client, before and after the edit runs. The
+  agent can still release the protection or ask for an exception: it must quote your words to do so, and the journal of the workspace
+  keeps them. CutBridge cannot tell whether you really said them. Read those entries when it matters (`cutbridge_protect` `status`, or the
+  report). Protection covers the VEGAS project CutBridge edits: what you change by hand in VEGAS is reported, not prevented. With a
+  connector older than 1.5.0 nothing in VEGAS checks it, and that connector does not say which project is open: as long as a protection is
+  recorded, CutBridge refuses every edit, of any project, until you release it or update the connector.
+- **What you said, as the agent reports it.** Many records say `by: user` with `words`: approvals, pinned moments, rights of a sound, a
+  corrected preference. They are the agent's report. Only two things come from you directly: an answer given in the CutBridge window
+  (its record says so) and the Export button. The first is a small file that counts only while the window that wrote it is open and confirms it. A
+  program of your own Windows account that set out to imitate the window could still do so.
+- **An edit plan is applied one batch at a time.** Each batch needs its own forecast and an authorization that names it. A plan never
+  authorizes the next batch, a render, a purchase or a download. A finished batch is never sent again.
+- **The media index reads your folders.** `cutbridge_index` lists the folders the agent names and reads the media in them; it never writes
+  there. What it measures (times, levels, transcripts you give it) stays in the `index` folder of the workspace. Labels are never drawn from
+  a file name as if someone had looked. Delete that folder to forget it: it can be rebuilt. Small clips derived from the footage are in the
+  media cache, which `python -m cutbridge --storage` shows.
+- **Rights are not checked for you.** `cutbridge_assets` keeps what a sidecar file or you say about a sound, a font or a clip. It never
+  confirms a licence, buys, downloads or installs anything.
 - **Your memory.** `cutbridge_memory` keeps your feedback in
   `CUTBRIDGE_MEMORY`, else `memory` beside the mailbox folder. Its `delete`
   removes a case file: approve it by hand. Cases are not journaled.
@@ -111,7 +130,10 @@ What an agent connected to CutBridge can do, and what to approve by hand.
 - **Renders wait for you by default.** Until you turn on **Auto export** in the
   CutBridge panel, every render an agent asks for waits there with what it will
   write (file, resolution, encoder, bitrate level, estimated size, free space)
-  until you press Export or Refuse. Check the timeline in VEGAS before you
+  until you press Export or Refuse. The buttons answer once the request has been
+  on screen for two quiet seconds, so a click meant for something else does not count.
+  Closing the CutBridge window stops the connector: a waiting export is then
+  dropped, with nothing rendered. Check the timeline in VEGAS before you
   export. The setting lives in the panel only (an agent cannot change it through
   the mailbox) and returns to off each time VEGAS starts.
 

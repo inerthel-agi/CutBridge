@@ -57,6 +57,13 @@ Optional `client_label` supplies an explicitly declared display label while
 retaining the original handshake name in the hover text. This tool only updates
 the calling MCP session. It does not select a model or modify VEGAS.
 
+## Handing an edit to another model
+
+`cutbridge_project_context` with `action: handoff` (1.5.0) prints a digest that another model, or the same one tomorrow, can start from: ids,
+requirements, decisions, the state of the plans and the next step. It holds no path, no credential, no conversation, no media, no model label and no
+permission. The new session has its own `media_transfer` setting, `none` by default: what the first model was allowed to see does not follow.
+The walk is in [the command line](command-line.md#continue-in-another-session).
+
 ## Additional desktop and IDE clients
 
 `Connect-Agents.ps1` registers Codex, Claude Code, Gemini CLI and Google

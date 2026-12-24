@@ -58,7 +58,9 @@ def diagnose(bridge):
     for key in ("detail", "version_mismatch"):
         if status.get(key):
             lines.append(f"- {key}: {redact(str(status[key]))}")
+    from .context import clean   # paths of media and anything that looks like a key are replaced too: an error text quotes what the job was given
+    plain = lambda text: "".join(char if char.isprintable() else " " for char in clean(redact(text), 300))
     failures = failed_jobs(bridge.home)
     lines += ["", "### Recent failed jobs"]
-    lines += [f"- {job_id} ({action or 'unknown action'}): {redact(error)}" for job_id, action, error in failures] or ["- none"]
+    lines += [f"- {job_id} ({action or 'unknown action'}): {plain(error)}" for job_id, action, error in failures] or ["- none"]
     return "\n".join(lines) + "\n"

@@ -203,14 +203,16 @@ For the agent these endings are ordinary `failed` replies (the `approval` field
 says which); the panel's job tape counts them apart, as **declined** (a hollow
 orange tick), and keeps **failed** (a full-height red tick) for real errors.
 
-`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.4.0", "updated_utc":
+`heartbeat.json`: `{ "connector": "VEGAS", "version": "1.5.0", "updated_utc":
 "...", "busy": false, "state": "ready|busy|rendering|awaiting_approval", "job_id", "action",
 "external_title", "modal_dialogs": [], "job_started_utc", "render_percent", "project_token", "interrupted_jobs",
 "export_mode": "approval|auto", "encoder_preference": "gpu|cpu", "interpolation": "off|2|3|4|6", "approval",
 "close_media_on_focus_loss": true|false|null, "process_id": 123 }`, plus diagnostic fields (`home`, `last_scan_utc`,
 `request_count`, `last_request_id`, `last_claim_error`, `home_source`,
-`sidecar_home`, `build_sha256`, `reply_pending`, `interrupted_detail`). The
-connector refreshes it during renders from VEGAS `RenderProgress` (serialized with
+`sidecar_home`, `build_sha256`, `reply_pending`, `interrupted_detail`). Since 1.5.0
+it also holds `capabilities` (`["protection", "detail2"]`: what a caller may rely on, whatever the version number says) and
+`protection` `{state: none|enforced|unverified|violated, generation, rules, detail, project}`, `project` being the saved project
+the protection belongs to, and `panel_answers`, the SHA-256 of the answer files the review sheet wrote in this VEGAS session. The connector refreshes it during renders from VEGAS `RenderProgress` (serialized with
 UI-thread writes) and removes it on clean stop or process exit. It publishes idle before writing a terminal reply. A heartbeat
 write that fails never stops the connector. All atomic writes retry briefly:
 Python's `open()` on Windows does not share delete access, so `File.Replace`
@@ -267,7 +269,7 @@ list answers an unknown action with "Unsupported action" after queueing.
   values are near 3e18, beyond JavaScript's exact integer range. It survives
   insertions, deletions and `Project.Undo()`; a split keeps the left ID and
   gives the right part a new one.
-- `project_token`: random per connector start (so Stop then Start issues a new
+- `project_token`: random per connector start (so Disconnect then Start issues a new
   one), renewed on VEGAS `ProjectOpened` and `ProjectClosed`. Nothing is written into the project.
 - `revision`: 16 hex characters of SHA-256 over video settings, tracks (name,
   mute, solo, video composite mode and level) and each event's ID, name, timing, source,
@@ -323,6 +325,67 @@ list answers an unknown action with "Unsupported action" after queueing.
   leaves no empty entry that a later `undo_last` could consume (to re-measure
   live: see `docs/live-checks.md`).
 
+### Protected ranges (connector 1.5.0)
+
+A rule keeps a range of the timeline as it was when it was bound. `mode` says what is kept:
+
+| Mode | Kept inside the range |
+|---|---|
+| `locked` | timing, content, picture and sound |
+| `timing_locked` | when events start and end, and their sync |
+| `visual_locked` | what is seen: source frames, crop, speed, fades, effects, layers above and below, track motion |
+| `audio_locked` | what is heard: source, gain, fades, envelopes, track volume, effects, mute, sync with its picture |
+| `content_locked` | the source frames shown and their order; the block may move as it is, and stays protected where it went |
+| `review_required` | all of it, unless an exception allows one exact edit |
+
+- Before an edit, the connector forecasts it on a copy of the timeline (the forecast of `preview_batch`) and compares every rule before and
+  after each step. A step that reaches a protected axis fails the whole request with nothing changed. So does a step it cannot describe.
+- After the edit, and before a batch closes its undo entry, the live timeline is compared again. A change that the forecast had not shown is
+  undone (`rollback: requested`): confirm with `get_project`.
+- Every client is held to it, whatever its version: edits must carry `project_token` and `expected_revision` while rules exist.
+  `set_project` and `merge_project` are refused. Reads, renders, undo, new, open and save stay possible. A save over the file of another
+  protected project is refused.
+- An exception names its rules and the SHA-256 of the exact steps (`json.dumps` of `[{action, params}]` with sorted keys, compact separators
+  and ASCII). It goes with `batch` as `protection_exception`, is spent when the batch starts, whatever becomes of it, and covers only what
+  the forecast showed.
+- Digests hold no VEGAS event ids, so they survive a save and a reopen. The last eight accepted digests of a rule are kept.
+- After a reopen, a restart of the connector on an unsaved project, or an unreadable record, the state is `unverified`: edits are refused until
+  `bind_protection` confirms the ranges. When a range was changed by hand the state is `violated`: undo the change, or bind again with the new digest.
+- The record is `<mailbox>/protection.json`, one entry per saved project. An unsaved project's protection lives in the session only; it is
+  written as soon as the project is saved, by CutBridge or from the VEGAS menu.
+- A dry run carries `policy`: `{state, eligible, count, rules, violations: [{rule, mode, axis, step, event_id?, track_index?,
+  message}], exception?}`. At most 100 violations are listed; `count` is exact.
+
+### Opening the panel at start (connector 1.5.0)
+
+`scripts/Start-Vegas.ps1` leaves an empty `open-panel.request` in the mailbox. The extension opens its panel once for it when VEGAS has started,
+then deletes it. A file older than five minutes is ignored and deleted. A start from the menu or the Steam library opens nothing.
+
+### The review sheet (connector 1.5.0)
+
+`panel/state.json` supplies the [editing window](editing-window.md). **Technical details** shows the original review rows.
+The Python side writes the file atomically after an editorial tool changed a
+workspace, and again every minute while an MCP session works on it. It is a copy for reading: nothing in it starts a job. At most 256 KiB:
+
+- `v` (1), `workspace` `{id, name}`, `project` `{token, revision}` as last recorded, `published_utc`, `owner` `{pid, kind}`;
+- `generation`: the last journal number of the workspace. It only grows for one workspace and one writer; the window ignores a lower one from the
+  same writer and says so once in its log. Another writer starts its own sequence;
+- `views`: the rows of the six views (at most 200 each, with the exact count left out), already as text;
+- `decisions_wanted`: what a person is asked, `{id: dec_<12 hex>, kind: question|pick|plan_unit|repair, target, question, proposal, default}`, with
+  `left_out` per kind and `refused` for answers that did not apply;
+- `state_digest`: SHA-256 of what a person answers to (workspace, project, direction, next step, questions, decisions).
+
+The window reads it at most every two seconds, off the VEGAS thread. It shows the state as stale after two minutes and takes answers only when the
+writer still runs, the open project has the same token and the timeline has the same revision. A change made by hand makes the revision unknown until
+VEGAS has been quiet for a second and the timeline is read again.
+
+An answer is `panel/decisions/<id>.json`: `{id, workspace, proposal, revision, state, answer: accept|refuse|defer, utc}`, written once and never replaced; an
+answer given again after a refusal is `<id>.2.json` to `<id>.9.json`. `cutbridge_project_context` `answers` accepts it only when all four bindings still
+match and the heartbeat of the running connector lists the file's SHA-256: a file alone is not a click. An answer given before VEGAS was closed is asked again.
+Of two valid answers to one decision the later counts. Once read, Accept and Refuse settle it for that proposal, and it is not asked again; Later leaves it open.
+An accepted question takes its proposed default, and a pick is pinned or rejected. A question about rights or irreversible work, or without a default, is only
+shown, under Direction: it is answered in chat. An accepted plan unit or repair is an approval the agent cites: it starts nothing. Export approval stays in the window's own buttons and never passes through these files.
+
 ## MCP session presence
 
 Each initialized Python MCP process writes `sessions/<uuid>.json`, atomically,
@@ -357,6 +420,13 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   refused; events are targeted by `event_id`, or `$i.n`: event n of step i's result (`add_clips`: reply order; `split_event`:
   n=0 is the right part; `add_subtitles` and `add_generated`: the events made). `track_index` alone is read when the step runs:
   a step that inserts a track shifts the later indices.
+- `bind_protection` (connector 1.5.0): `{project_token, expected_revision, generation, workspace, rules | exceptions | release, digests?,
+  replace?}`, the ranges the connector must keep. `rules`: the whole list, at most 64, each `{id, mode, start, end, track_indices?,
+  event_ids?, label?}` in timeline seconds. `replace: true` is needed when a list exists. `digests` `{rule id: digest}` confirms a range that
+  changed since it was bound: without it a changed range is refused, never bound again in silence. Without `rules`, `exceptions`
+  (`{id, rules, steps_sha256}`) adds one-use exceptions and `release` removes rules by id. See "Protected ranges".
+- `protection_status` (connector 1.5.0): `{}`. State, rules with their bound and current digests and `intact`, exceptions with `used`,
+  `project_path`, `project_token`, `revision`. Reads only.
 - `preview_batch` (connector 1.4.0): the forecast behind `vegas_batch` `dry_run: true`. `{steps, project_token, expected_revision,
   media: [{path, video?: {seconds, width?, height?}, audio?: {seconds}}], preview_id}`. An action of its own, neither an edit nor
   a write: the server never sends `batch` for a dry run, and refuses one before queueing when the connector does not publish this
@@ -368,12 +438,15 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
   (`listed` with `before` and `after`, at most 100), `moves` (a ripple by its shift), `tracks`, `markers`, `regions`, `captions`,
   `envelopes`, `issues` (gaps, overlaps, events inside another, transitions without overlap, groups out of step: `introduced` with
   the step, `resolved_total`, `preexisting`), `timing_ms` and `limits`. Event names `$i.n` are the batch's own.
-  `preview_id` names the steps as sent, the project, its revision and the size and modification time of the files. Passed with the
+  Both `preview_batch` and `batch` accept `expected_protection` (16 lowercase hex digits). When present, the connector
+  requires the active enforced generation to match before either action. A missing or changed binding stops the job.
+  `preview_id` names the steps as sent, the project, its revision, any required generation and the size and modification time of the files. Passed with the
   real batch, it is recomputed by the server, which refuses a difference. It is neither a secret nor an approval, and optional.
   For previews and matching applications with imported or replacement media, both actions carry
   `file_guards: [{path, bytes, modified_ns}]` with decimal strings for size and modification time. The server checks them
   again after any busy wait. The connector checks them before forecasting or opening the edit's undo block. A missing
-  or changed file stops the job. These guards compare metadata, so a replacement preserving both fields is undetectable.
+  or changed file stops the job. These wire guards compare metadata. Editorial plans separately verify declared
+  SHA-256 digests in Python before preview and apply, up to 1 GiB of sources. Neither mechanism freezes a file while VEGAS reads it.
   Use a new preview after updating both components. Older builds reject the additional field.
 - `ripple` (also a batch step): `{start, delta | close_gap: true, track_indices?, expected_revision}`. Events starting at or
   after `start` move by `delta` seconds on the chosen tracks (all tracks when omitted; then markers, regions and caption
@@ -478,6 +551,10 @@ the client model. EOF closes the session; process crashes expire by heartbeat.
 - `get_project` `detail?: true` adds audio track volume and envelope, video
   track composite mode and level, and per-event motion keyframes. The revision
   covers track volume, envelope points and motion keyframes.
+  Since 1.5.0 (capability `detail2`) each event also has `locked`, `group` (0: none; numbers are per reply), `fade_in_curve`,
+  `fade_out_curve`, `resample_mode`, and `gain_db` and `normalize` for sound. Effects and generators have a `fingerprint`: two of them are
+  equal when plug-in, bypass, settings and keyframes are, as far as VEGAS lets them be read. An effect that reads a colour table names its
+  file in `lut_path`: the content can change under the same name, which no fingerprint shows.
 - `list_effects`: `{kind?: video|transition, name?}`. Read-only. Without
   `name`: installed plug-ins (deduplicated by unique ID; VEGAS lists some under
   several folders) with `ofx` and a preset count. With `name`: its exact preset

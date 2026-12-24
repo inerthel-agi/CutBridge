@@ -15,6 +15,13 @@ clips:
 3. **Act 3 — Climax & Resolution**: deliver the emotional or visual peak, then
    give the final image space to land instead of cutting away too early.
 
+To put the final hit on a strong beat, map the music with
+`cutbridge_music_map` `analyze` and place the shot with `align`: give the hit's
+time in the source and the beat. The reply names the frame and what is left in
+milliseconds. When the opening must stay as it is, `cutbridge_protect` keeps it
+through the rest of the edit. Store a planned pause as a sequence of role
+`breathing`: the audit and the critique then take its silence as intended.
+
 ## 2. Visual grammar and continuity
 
 - **Rule of Six first**: cut for emotion and story above mechanical beat sync.

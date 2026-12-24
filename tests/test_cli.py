@@ -102,11 +102,13 @@ class CliTests(unittest.TestCase):
         job = "f" * 32
         write_json(self.home / "responses" / f"{job}.json", {"id": job, "state": "failed", "result": {"action": "render"},
                    "error": f"Cannot write {self.home / 'x.mp4'} for {os.path.expanduser('~')}\\me"})
+        write_json(self.home / "responses" / f"{'e' * 32}.json", {"id": "e" * 32, "state": "failed", "result": {"action": "render"},
+                   "error": "file exists: D:\\Media\\Client Tapes\\interview.mov; token=abcd1234 \x1b[31mred"})
         text = self.run_cli("--diagnose").stdout.decode()
         self.assertIn("CutBridge diagnostics", text)
         self.assertIn(job, text)
         self.assertIn("<mailbox>", text)
-        for forbidden in (str(self.home), self.temp.name, os.path.expanduser("~")):
+        for forbidden in (str(self.home), self.temp.name, os.path.expanduser("~"), "Client Tapes", "abcd1234", "\x1b"):
             self.assertNotIn(forbidden, text)
 
     def test_python_below_3_10_gets_a_clear_message_and_exit_code(self):

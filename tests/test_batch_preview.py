@@ -83,6 +83,14 @@ class DryRunTests(unittest.TestCase):
                 self.batch(MUTE, clip, preview_id=preview)
         self.assertEqual(self.sent(), [])
 
+    def test_an_exception_given_after_the_forecast_goes_with_the_same_preview_id(self):
+        # The forecast shows which protected range the steps reach; only then can the person allow them, once.
+        with patch("cutbridge.protection.guard", side_effect=lambda bridge, action, params, status: dict(params)):
+            self.batch(MUTE, dry_run=True)
+            preview = self.sent()[0]["params"]["preview_id"]
+            self.batch(MUTE, preview_id=preview, protection_exception="ex_0123456789ab")
+            self.assertEqual(self.sent()[0]["params"]["protection_exception"], "ex_0123456789ab")
+
     def test_file_replaced_during_the_busy_wait_is_not_queued(self):
         path = Path(self.media())
         clip = {"action": "add_clips", "clips": [{"path": str(path), "start": 0, "duration": 1}]}

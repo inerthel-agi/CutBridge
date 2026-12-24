@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -151,11 +152,12 @@ class DirectionTests(unittest.TestCase):
         elsewhere = self.root / "edit" / "not-a-workspace"   # never opened: it does not even exist
         for doc_type, fields in examples.items():
             reply = self.bridge.call("cutbridge_direction", {"action": "schema", "workspace": str(elsewhere), "type": doc_type})
-            self.assertEqual((reply["type"], reply["version"]), (doc_type, 1))
+            version = 2 if doc_type == "brief" else 1   # the newest version of each type
+            self.assertEqual((reply["type"], reply["version"]), (doc_type, version))
             json.dumps(reply)
-            validate({"cutbridge_doc": {"type": doc_type, "version": 1}, **fields}, reply["schema"], "document")
+            validate({"cutbridge_doc": {"type": doc_type, "version": version}, **fields}, reply["schema"], "document")
             with self.assertRaisesRegex(ToolError, "unexpected fields"):
-                validate({"cutbridge_doc": {"type": doc_type, "version": 1}, **fields, "unknown": 1}, reply["schema"], "document")
+                validate({"cutbridge_doc": {"type": doc_type, "version": version}, **fields, "unknown": 1}, reply["schema"], "document")
             self.assertEqual(reply["server_fields"], ["id", "workspace", "created_utc", "author", *(["media_transfer"] if doc_type == "brief" else [])])
         self.assertFalse(elsewhere.exists())
         with self.assertRaisesRegex(ToolError, "action schema takes workspace, type"):
@@ -646,10 +648,10 @@ class DirectionTests(unittest.TestCase):
 
     def test_a_brief_records_the_media_transfer_setting(self):
         os.environ.pop("CUTBRIDGE_MEDIA_TRANSFER", None)
-        stored = self.put("brief", mode="guided")
-        self.assertEqual(self.call("get", id=stored["id"])["document"]["media_transfer"], "none")
+        first = self.put("brief", mode="guided")
+        self.assertEqual(self.call("get", id=first["id"])["document"]["media_transfer"], "none")
         os.environ["CUTBRIDGE_MEDIA_TRANSFER"] = "session_model"
-        stored = self.put("brief", mode="guided")
+        stored = self.put("brief", mode="guided", supersedes=first["id"])   # one live brief per workspace
         self.assertEqual(self.call("get", id=stored["id"])["document"]["media_transfer"], "session_model")
         self.refused("written by the server", self.put, "brief", mode="guided", media_transfer="external_allowed")
 
@@ -764,16 +766,17 @@ class DirectionTests(unittest.TestCase):
                      appraisals=[{"text": "x", "by": "agent", "comparison": {"pair": [proposal["id"], sketch["id"]], "preference": brief["id"]}}])
 
     def test_versions(self):
-        self.refused("newer than this CutBridge", self.call, "put", document={"cutbridge_doc": {"type": "brief", "version": 2}, "mode": "guided"})
+        self.refused("newer than this CutBridge", self.call, "put", document={"cutbridge_doc": {"type": "brief", "version": 9}, "mode": "guided"})
         stored = self.put("brief", mode="guided")
-        with patch.dict(direction.VERSIONS, {"brief": (1, 2)}):
+        with patch.dict(direction.VERSIONS, {"brief": (1, 2), "kit": (1, 2)}):
             self.assertEqual(self.call("get", id=stored["id"])["document"]["mode"], "guided")   # version n-1 is still read
-            self.refused("write brief version 2", self.put, "brief", mode="guided")
+            self.refused("write kit version 2", self.put, "kit", name="Night")
+            self.put("brief", mode="guided", supersedes=stored["id"])   # 1.5.0: a 1.4 client may keep writing its version of a brief (STILL_WRITTEN)
         path = self.folder / "documents" / f"{stored['id']}.json"
         document = read_json(path)
-        document["cutbridge_doc"]["version"] = 3
+        document["cutbridge_doc"]["version"] = 9
         path.write_text(json.dumps(document), "utf-8")
-        with self.assertRaisesRegex(ToolError, "version 3 is newer"):
+        with self.assertRaisesRegex(ToolError, "version 9 is newer"):
             self.call("get", id=stored["id"])
 
     def test_review_feedback_form(self):
@@ -808,8 +811,66 @@ class DirectionTests(unittest.TestCase):
         stray = self.folder / "documents" / "ffffffffffffffff.json"
         stray.write_text('{"keep": true}', "utf-8")
         with patch("cutbridge.direction.new_id", return_value="ffffffffffffffff"), self.assertRaisesRegex(ToolError, "nothing was overwritten"):
-            self.put("brief", mode="guided")
+            self.put("brief", mode="guided", supersedes=second["id"])
         self.assertEqual(stray.read_text("utf-8"), '{"keep": true}')
+
+    def test_the_journal_is_read_again_only_for_new_or_changed_entries(self):
+        for text in ("One.", "Two."):
+            self.call("journal", entry={"kind": "decision", "text": text})
+        workspace = direction.Workspace(self.folder, self.bridge.home)
+        self.assertEqual(len(workspace.entries()), 3)
+        with patch("cutbridge.direction.read_json", wraps=direction.read_json) as reads:
+            self.assertEqual(len(workspace.entries()), 3)
+        self.assertEqual(reads.call_count, 0)
+        with direction.Workspace(self.folder, self.bridge.home).lock():   # another process appends an entry
+            direction.Workspace(self.folder, self.bridge.home).append({"kind": "decision", "text": "Three."}, {"agent": "test"})
+        with patch("cutbridge.direction.read_json", wraps=direction.read_json) as reads:
+            self.assertEqual([entry["seq"] for entry in workspace.entries()], [1, 2, 3, 4])
+        self.assertEqual(reads.call_count, 1)
+        entry = self.folder / "journal" / "000003.json"   # an edited entry is read again, never served from the cache
+        entry.write_text(entry.read_text("utf-8").replace("Two.", "Changed text!"), "utf-8")
+        self.assertIn("Changed text!", [item.get("text") for item in workspace.entries()])
+        partial = self.folder / "journal" / "000009.json"   # a write that stopped half way is skipped, then read once complete
+        partial.write_text('{"seq": 9, "kind": "dec', "utf-8")
+        self.assertNotIn(9, [item["seq"] for item in workspace.entries()])
+        partial.write_text(json.dumps({"seq": 9, "kind": "decision", "text": "Late.", "author": {}, "utc": "x", "prev_hash": "x"}), "utf-8")
+        self.assertIn(9, [item["seq"] for item in workspace.entries()])
+
+    def test_the_journal_cache_is_right_after_a_second_process_writes_and_after_a_hand_edit_or_removal(self):
+        workspace = direction.Workspace(self.folder, self.bridge.home)
+        self.call("journal", entry={"kind": "decision", "text": "One."})
+        self.assertEqual([item["seq"] for item in workspace.entries()], [1, 2])
+        code = ("import sys\nfrom pathlib import Path\nfrom cutbridge import direction\n"
+                "ws = direction.Workspace(Path(sys.argv[1]), Path(sys.argv[2]))\n"
+                "with ws.lock():\n    ws.append({'kind': 'decision', 'text': 'Second process.'}, {'agent': 'test'})\n")
+        subprocess.run([sys.executable, "-c", code, str(self.folder), str(self.bridge.home)], cwd=Path(__file__).resolve().parents[1],
+                       check=True, capture_output=True, env={**os.environ})   # a real second process appends entry 3
+        with patch("cutbridge.direction.read_json", wraps=direction.read_json) as reads:
+            self.assertEqual([item["seq"] for item in workspace.entries()], [1, 2, 3])
+        self.assertEqual(reads.call_count, 1)   # only the entry the other process wrote is read
+        entry = self.folder / "journal" / "000002.json"
+        before = entry.stat()
+        entry.write_text(entry.read_text("utf-8").replace("One.", "Ona."), "utf-8")   # same size: the new modification time tells it apart
+        os.utime(entry, ns=(before.st_atime_ns, before.st_mtime_ns + 5_000_000_000))
+        self.assertIn("Ona.", [item.get("text") for item in workspace.entries()])
+        (self.folder / "journal" / "000003.json").unlink()   # removed by hand: gone from the cache and from the index
+        self.assertEqual([item["seq"] for item in workspace.entries()], [1, 2])
+
+    def test_a_put_that_names_no_sub_item_reads_no_other_document(self):
+        """A put's cost must not grow with the documents already stored: sub-items are read only for a reference to one."""
+        for number in range(12):
+            self.material({"kind": "speech", "by": "user", "text": f"Passage {number}"})
+        with patch("cutbridge.direction.read_json", wraps=direction.read_json) as reads:
+            self.material({"kind": "speech", "by": "user", "text": "Last one."})
+        self.assertEqual([call.args[0] for call in reads.call_args_list if "documents" in str(call.args[0])], [])
+        self.assertEqual(len(self.call("list", type="material")["documents"]), 13)
+
+    def test_a_readable_case_without_an_id_is_skipped_with_a_warning(self):
+        folder = direction.memory_folder(self.bridge)
+        (folder / "noid.json").write_text(json.dumps({"cutbridge_doc": {"type": "case", "version": 2}, "user_words": "sans id"}), "utf-8")
+        reply = self.bridge.call("cutbridge_memory", {"action": "list"})
+        self.assertEqual(reply["cases"], [])
+        self.assertIn("noid.json: skipped (no case id).", reply["warnings"])
 
     def test_outside_modification_is_reported(self):
         stored = self.material()
@@ -972,7 +1033,7 @@ class DirectionTests(unittest.TestCase):
         document = self.call("get", id=stored["id"])["document"]
         self.assertEqual(document["author"], author)
         self.assertEqual(read_json(self.folder / "journal" / f"{stored['seq']:06d}.json")["author"], author)
-        anonymous = self.put("brief", mode="guided")   # a CLI call has no MCP session, so no model
+        anonymous = self.put("brief", mode="guided", supersedes=stored["id"])   # a CLI call has no MCP session, so no model
         self.assertEqual(read_json(self.folder / "journal" / f"{anonymous['seq']:06d}.json")["author"], {"agent": "cli"})
 
     def test_canonical_hash_is_fixed(self):
@@ -1099,6 +1160,24 @@ class MemoryTests(unittest.TestCase):
         with patch.object(bridge_module, "sidecar_path", return_value=sidecar):
             pinned = self.memory("list")
         self.assertNotIn("warnings", pinned)
+
+
+class JournalGapTests(unittest.TestCase):
+    """Audit memory-brief-context safety: an unreadable entry in the middle must be visible to every document's lookup (A8, B6)."""
+
+    def test_an_unreadable_entry_marks_every_document_as_unconfirmed_and_a_listing_shows_the_full_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home, folder = Path(tmp) / "home", Path(tmp) / "ws"
+            home.mkdir()
+            direction.init(folder, home, "t")
+            journal = folder / "journal"
+            (journal / "000002.json").write_text(json.dumps({"seq": 2, "kind": "put", "refs": ["doc1"], "doc_type": "brief", "hash": "h"}), "utf-8")
+            (journal / "000003.json").write_text("{not json", "utf-8")
+            (journal / "000004.json").write_text(json.dumps({"seq": 4, "kind": "seal", "refs": ["doc1"]}), "utf-8")
+            docs = direction.Workspace(folder, home).index()
+            self.assertEqual(docs["doc1"]["journal_gap"], [3])
+        self.assertTrue(direction._listed_words("x" * 300)["user_words_truncated"])
+        self.assertNotIn("user_words_truncated", direction._listed_words("short"))
 
 
 if __name__ == "__main__":

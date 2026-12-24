@@ -1,5 +1,146 @@
 # Verification record
 
+## 1.5.0 release checks, 2026-12-23 and 2026-12-24 (VEGAS Pro 23 build 302, Steam)
+
+### Editing window and final build
+
+The installed connector has SHA-256 `3315648dfec672c00c4dbb1ef720320b4b3ee11ce26706f09103d9dc40300d09`; the compiled file and the VEGAS heartbeat match it.
+Every project was disposable and Export approval stayed on.
+
+| Checks on this build | Result |
+|---|---|
+| Python unittest discovery | 1,980 passed in the full run. The skipped startup test passed separately with VEGAS closed. The test harness still reports unclosed streams. |
+| Simulated connector | 2,028 numbered checks and the panel state suite, which covers chapter timing, blocked steps, technical details, a project mismatch and what could not be read. |
+| Window outside VEGAS | 162 pictures (320, 420 and 900 px; 100, 150 and 200 %; light, dark, high contrast), keyboard order, accessible names, 50 openings, early presses on Export and Refuse. |
+| VEGAS protection, plans | 53/53, 30/30 |
+| VEGAS previews | 66/66, 2,031 values compared |
+| VEGAS editorial scenarios | 41/41, no scenario export on this build |
+
+A review of the redesigned window corrected two things. The animated sky is drawn on the interface thread of VEGAS: 5 to 10 ms a frame, 9 to 20 % of that thread at
+20 frames a second, also while the person edited or played. It now moves only while the CutBridge window is in front. The simple Home view left out an unreadable
+record, an unavailable audit and changes without a known result; they are listed under Needs attention.
+
+A person then used this build in VEGAS. Asked to look at the six sections, they reported no text that was cut or unclear. They answered four questions, two of them
+while an export waited; the heartbeat confirmed the four answers and all were recorded. They refused one export, which left no file, and approved the next one nine
+seconds after its request: it completed under its own job id and its audit holds no blocker. The timeline was unchanged and the locked opening intact. Outside VEGAS,
+the minimised window answered a request in 0.2 s, and opening or closing the sheet left the waiting request in place.
+
+### Plan and evidence checks before the window redesign
+
+The connector with the plan protection guard has SHA-256 `85192f0864523404ca7f435e5e1ea8676bfa6b82dae08341efa82afc156f94f0`.
+The installed build and live heartbeat matched. Each scenario used a disposable project. Export approval stayed on.
+
+| Checks after the plan and evidence fixes | Result |
+|---|---|
+| Python unittest discovery | 1,981 run, none failed. The one skipped startup test needs VEGAS closed; it passed so. Unclosed stream warnings remain in the test harness. |
+| Simulated connector | 2,028 numbered checks and panel state passed, including mailbox checks. The catalogue holds 78 tools in 78,707 bytes. |
+| VEGAS preview and protection | 66/66 previews, 2,031 values compared and 3 left open. 53/53 protection checks. |
+| VEGAS plans | 30/30. Reopening the same layout blocks the next unit; saving under a name does not. An edit made in between blocks it until that revision was looked at. A stale protection generation stops both preview and execution. |
+| VEGAS editorial scenarios | 41/41, plus 5/5 for three hours of synthetic gameplay, 12/12 picks on known events, 36 events in the 90-second cut. No scenario export on this build. |
+
+On this build, with Auto export off, a person refused one export and approved the next. The refused job failed with that reason and left no file. The approved one
+completed under its own job id; its audit is linked to that job and holds no blocker. The timeline was unchanged and the locked opening intact.
+
+An independent review of these fixes measured their cost and tried ordinary work on them. Four faults were corrected: a picture taken from a recording read the
+whole file twice (0.66 s against 0.17 s on 0.34 GB, minutes on a long recording), and so did each search once a label named evidence; saving the project between
+two units, or one edit by hand, ended a plan for good; a one-use exception or a new file name hid a protection that was still bound.
+
+One run of the preview checks had one failure, not seen again in the next full run: VEGAS reported a change after a new solid on its own track, so the undo was refused and
+nothing was changed.
+
+### Earlier candidate runs
+
+The earlier connector loaded in VEGAS had SHA-256 `dd9ab6cef76531f3c8234d452ff17ecb8d884ff7138245e7dbe5e4a553534657`, read from the installed file and from the heartbeat. The exports below ran on the build
+before it, `c46e3d53`. The change between those builds concerned the approval buttons and their delay. Every project was disposable and
+every media file generated (`scripts/make-editorial-fixtures.py`). Windows 11, 16 logical processors, Python 3.14, FFmpeg 8.1.
+
+Offline, on those sources: 1,969 Python tests, none failed, one skipped because VEGAS was open (it passed in the run before, with VEGAS closed); connector checks: protocol 139, sessions 44, rules 494, projections 706, protection 419,
+mailbox 226, window state. The MCP catalogue holds 78 tools in 78,579 bytes (limit 81,920).
+
+In VEGAS, through the mailbox:
+
+| Script | Result | What it shows |
+|---|---|---|
+| `verify-preview.py` | 66 of 66, 2,031 values | Forecasts equal the real edits; a blocked batch is refused by VEGAS too and rolled back; one undo per batch |
+| The same script of 1.4.0, client 1.4.0, connector 1.5.0 | 66 of 66 | An old client works unchanged |
+| `verify-protection.py` | 53 of 53 | Direct, batch and guardless requests that reach a range are refused, also through ripple, gain, envelope, effect, adjustment track, speed, crossfade, replaced media, crop, title, project size; an exception serves once; save, reopen, hand edit, undo; another project is not saved over a protected one |
+| `verify-plans.py` | 22 of 22 | Eight frame rates to one tick, the cut drawn on its frame; the 484-frame reference case at -6.67 ms; every kind of item; save, reopen, no change found; a LUT rewritten under one name is found; 65 steps in two batches; a caller that leaves finds its job; a project changed by hand stops the plan; 1,537 events |
+| `verify-editorial.py` | 41 of 41, no export | The timelines and pictures of a 45 s trailer, a 30 s portrait with captions, a vlog with voice and stems, two 90 s gaming treatments and a 30 s portrait, a correction pass, a finishing pass |
+| The same with `--render` | 82 of 82, 13 exports, 283 s | Each export was audited and holds no blocker but the faults two of them were built with; a second export confirms the corrections an audit can measure, and the timeline's picture shows where the moved title sits; flashes and clicks are measured at 29.97 and 59.94 fps. The user had turned Auto export on |
+
+With Auto export off, a 10 s cut was submitted once (build `c46e3d53`). The heartbeat gave `export_mode: approval`, the job `awaiting_approval: true`, and no file existed. The user pressed
+Export in the window 21 s later: the same job completed, in the same mode. The audit is linked to that job and holds no blocker; the report is written. On that
+project an edit and a ripple of the locked opening were refused by name and changed nothing, and a permitted edit and a permitted ripple were each undone once.
+
+Three hours of synthetic gameplay were indexed in 415 s and ranked in 0.7 s; 475 s and 1.1 s when measured again. The twelve picks of the shortlist fell on known
+events. The 90 s cut, 18 moments taken as far as 2 h 36 into the recording, was exported in 12 s and audited: no blocker, and a true peak of 2.8 dBFS to bring down.
+
+Found on exports, not on forecasts:
+
+- H.264 exports with the NVENC templates start their AAC sound 21 to 24 ms before the picture asks for it, at 29.97 and 59.94 fps, with no drift. The flashes of
+  the picture are on their frame. `cutbridge_music_map` `measure` reports it as a constant delay.
+- In the first portrait export, the crop followed the motion and left the crosshair at the edge of the frame. A required region is now kept out of the outer
+  5 %, a crosshair near the middle. The new crop is confirmed on the timeline, at seven instants, and on its export: every declared region is where its proposal
+  puts it, both captions are whole inside their zone, and the subject that was not kept is cut at the edge within one column of the geometry.
+- A duck written over several phrases took its depth from one masked passage, and a second export showed another passage still masked. The most masked passage
+  under the envelope now sets the depth, and the check after the export reads every passage that touches a phrase.
+
+Found by a person using the review sheet, not by its tests:
+
+- An export was approved one or two seconds after its request appeared. The request makes the top of the window taller and moves what is below, so a click meant
+  for the review sheet can land on Export; whether this one did is not established. Export and Refuse now answer only after two quiet seconds. Checked on the real
+  buttons outside VEGAS, then used in VEGAS on the installed build.
+- The sheet took answers only after a direction document had been sealed, so its buttons stayed off in ordinary work. The project now comes from the last batch,
+  forecast or snapshot as well. Seven answers given in VEGAS were then read and confirmed by the heartbeat.
+- Later was kept as a final answer; it now leaves the decision open. An accepted decision was asked again; it is not any more, until its proposal changes. A question
+  about rights offered an Accept that could not count; it is now shown for the chat.
+- Folder names of a path inside JSON text could reach the sheet and the handoff. The whole path is now replaced.
+
+Storage decision for the index: SQLite of the standard library, one folder per workspace, in place of bounded JSON manifests. On the same 120,000 rows of 500
+sources, a query over everything takes 41 ms against 165 ms, four readers at once 55 ms against 197 ms, one span 0.3 against 0.4 ms; writing takes 1.3 s against
+0.4 s and both hold 19 MB. The index rebuilds from a scan and the annotation documents. A damaged file, a read-only folder and a full disk are named, and nothing
+else in CutBridge depends on it.
+
+A run stopped in the middle of 500 files, resumed while two processes read the index, gave the same content as a run from zero (equal digests): 5.4 s to
+finish against 36.8 s. A cancel inside a decode was answered in 0.06 s. Peak memory stayed under 75 MB.
+
+Measured on a quiet machine, medians, 1.4.0 against 1.5.0:
+
+| Operation | 1.4.0 | 1.5.0 |
+|---|---|---|
+| `--list-tools` | 119 ms, 1,391 bytes | 119 ms, 1,709 bytes |
+| `--describe vegas_batch` | 119 ms | 124 ms |
+| `--status` | 140 ms | 134 ms |
+| Quality audit of a 14 s 1080p export, empty cache | 513 ms | 501 ms |
+| Project summary, 1,537 events | 253 ms | 274 ms |
+| Project detail, one page of 500 events | 571 ms | 591 ms |
+| Forecast of 64 steps, 1,537 events | 563 ms | 564 ms |
+
+| 1.5.0 only | Time |
+|---|---|
+| Scan of 500 short sources, first and second time | 1.83 s, 0.42 s |
+| Analysis of the same, first and second time | 47.2 s, 2.38 s |
+| Three files added: scan and analysis | 0.44 s, 2.64 s (three units measured, 500 reused) |
+| Search, handoff | 0.02 s, 0.01 s |
+| Plan of 1,537 events: built, read back | 24 s, 2.5 s |
+
+Tempo reading, 600 generated click tracks (60 to 180 BPM, four accent patterns, three offsets, with and without noise): 97 % are read as one pulse within
+0.5 % of the tempo, its half or its double; none is wrong with high confidence. No real music was measured.
+
+Compact and full replies hold the same counts: 1,537 timeline events (2,131 bytes against 1,291,013 in four pages), 500 indexed sources with accented paths
+(1,185 against 39,288 bytes, continued by cursor without a gap).
+
+HTML pages in a browser, 375 to 1,920 px, light and dark, up to 2,000 findings or changes: no overflow, no script, no external resource. The two excerpts of a
+blind review page play from its folder and nothing on the page names a variant.
+
+Not verified, and why:
+
+- The window with a keyboard only or a screen reader inside VEGAS, and VEGAS closed during a job. A program is not allowed to control that window.
+- The scenario exports on the final build: 13 were made on an earlier one. The export code did not change since.
+- The 1.4.0 connector under the 1.5.0 server: simulated only. It needs a start that the person confirms in Steam.
+- Taste: rhythm, emotion, the choice between two treatments, readability on a phone, intelligibility by ear. No person has rated the highlight recipes.
+- Real footage and real music: every measure above is on generated media.
+
 ## 1.4.0 release checks, 2026-12-23 (VEGAS Pro 23 build 302)
 
 The installed connector and the heartbeat both reported SHA-256

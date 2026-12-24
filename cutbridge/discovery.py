@@ -7,7 +7,7 @@ so the table cannot drift from the validator. Nothing here starts VEGAS, a serve
 
 import difflib
 
-from .schemas import BATCH_ACTIONS, TOOL_MAP, ToolError, full_schema
+from .schemas import BATCH_ACTIONS, EDITORIAL, TOOL_MAP, ToolError, full_schema
 
 SESSION_TOOLS = frozenset(("cutbridge_report_session",))
 LOCAL_JOBS = frozenset(("cutbridge_download_asset", "cutbridge_interpolate", "cutbridge_fx_bake"))
@@ -188,9 +188,9 @@ DETAILS = {
         effects="Writes cached files labelled by source frame. The source is read.", recovery=READ, docs=DOCS_ART,
         example={"kind": "cuts", "path": SRC, "cuts": [120, 240]}),
     "cutbridge_memory": entry(
-        conditions=["action: add, list, get, narrow, delete or export; the memory module checks the case when called."],
-        effects="Writes or reads the user's own feedback cases. Never inferred.",
-        recovery="delete removes one of the user's cases: ask first.", docs=DOCS_ART, example={"action": "list", "applies_to": "this_video"}),
+        conditions=["action: add, list, get, narrow, delete, export, resolve, outcome, disable, enable, patterns or library; the memory module checks the case when called."],
+        effects="Writes or reads the user's own feedback cases. Never inferred: patterns are candidates, not stored.",
+        recovery="delete removes one of the user's cases: ask first. disable is reversible with enable.", docs=DOCS_ART, example={"action": "list", "applies_to": "this_video"}),
     "cutbridge_detect": entry(
         units={"start": "seconds in the file", "end": "seconds in the file", "threshold": "dBFS for silence (below 0); percent of the strongest hit for transients; score for scenes",
                "min_duration": "seconds"},
@@ -412,6 +412,14 @@ DETAILS = {
         docs=DOCS_VEGAS, example={"job_id": JOB}),
 }
 
+DOCS_EDITORIAL = "docs/editorial-tools.md"
+for _name, (_module, _description, _actions) in EDITORIAL.items():
+    DETAILS[_name] = entry(
+        conditions=["request holds the action's fields; they are checked in full before anything runs.",
+                    "workspace is a direction workspace (cutbridge_direction init).", "cursor comes from the previous page of the same query."],
+        effects="Per action, under actions: access says what it touches.",
+        recovery="A stale cursor, document or revision is refused: read again. " + JOB_LOCAL, docs=DOCS_EDITORIAL, example={"action": "help"})
+
 
 def runs(name):
     """Where the tool's work happens: vegas_job (queued to VEGAS, pollable from any process), local (answers in the call),
@@ -442,6 +450,10 @@ def describe_one(name):
               "input_schema": full_schema(name)}
     if name in BACKGROUND_TOOLS:
         result["runs_when_background"] = "local_job"
+    if name in EDITORIAL:
+        from .editorial import helped   # loads the tool's module
+        told = helped(name)
+        result["actions"], result["access"] = told["actions"], told["access"]
     for key in ("units", "conditions", "effects", "recovery", "docs", "batch"):
         if detail.get(key):
             result[key] = detail[key]
@@ -453,12 +465,14 @@ def describe_one(name):
 
 
 def describe(names):
-    """Entries for the named tools. An unknown name is refused with the closest names, and nothing is returned."""
-    unknown = [name for name in names if name not in TOOL_MAP]
+    """Entries for the named tools; TOOL.action gives one action of an editorial tool in full. An unknown name is refused with the
+    closest names, and nothing is returned."""
+    unknown = [name for name in names if name not in TOOL_MAP and name.partition(".")[0] not in EDITORIAL]
     if unknown:
         hints = []
         for name in unknown:
             close = difflib.get_close_matches(name, list(TOOL_MAP), n=3, cutoff=0.5)
             hints.append(f"{name!r}: " + (", ".join(close) if close else "no similar name"))
         raise ToolError("Unknown tool. Closest names: " + "; ".join(hints) + ". Run --list-tools to see all names.")
-    return {"tools": [describe_one(name) for name in names]}
+    from .editorial import helped
+    return {"tools": [helped(*name.split(".", 1)) if "." in name else describe_one(name) for name in names]}

@@ -1,4 +1,8 @@
+import math
 import os
+import random
+import struct
+import wave
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,7 +13,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cutbridge import media
+from cutbridge import analysis, media
 from cutbridge.bridge import Bridge, write_json
 from cutbridge.schemas import ToolError, validate_tool
 
@@ -1026,6 +1030,20 @@ class ListMediaTests(unittest.TestCase):
         with self.assertRaises(ToolError):
             media.list_media(str(link))
 
+    def test_an_inaccessible_folder_is_named_and_counted(self):
+        (self.folder / "a.mp4").touch()
+        (self.folder / "locked").mkdir()
+        real = os.scandir
+        def refusing(path="."):
+            if Path(path).name == "locked":
+                raise PermissionError(13, "denied")
+            return real(path)
+        with patch.object(media.os, "scandir", side_effect=refusing):
+            result = media.list_media(str(self.folder), recursive=True)
+        self.assertEqual([Path(item["path"]).name for item in result["media"]], ["a.mp4"])
+        self.assertEqual((result["unreadable_count"], result["skipped_reasons"]), (1, {"unreadable_directory": 1}))
+        self.assertEqual([(Path(item["path"]).name, item["reason"]) for item in result["unreadable"]], [("locked", "unreadable_directory")])
+
     def test_projects_flag_lists_only_veg_files(self):
         for name in ("a.veg", "B.VEG", "a.veg.bak", "clip.mp4", "notes.txt"):
             (self.folder / name).touch()
@@ -1672,6 +1690,100 @@ class QualityToolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _drum_wav(path, seconds, kicks=True, snares=True, hats=True, seed=7):
+    """A WAV of kick (60-140 Hz sweep, soft attack), snare (noise) and hat (5.6-6.8 kHz tones) at the times returned: the ground truth."""
+    rate, rnd = 44100, random.Random(seed)
+    times = {"kick": [0.5 + k * 0.5 for k in range(int(seconds / 0.5) - 1)] if kicks else [],
+             "snare": [0.25 + k for k in range(int(seconds) - 1)] if snares else [],
+             "hat": [0.125 + k * 0.25 for k in range(int(seconds * 4) - 1)] if hats else []}
+    out = [0.0] * int(seconds * rate)
+
+    def add(at, length, value):
+        for i in range(int(length * rate)):
+            if int(at * rate) + i < len(out):
+                out[int(at * rate) + i] += value(i)
+    for t in times["kick"]:
+        add(t, 0.25, lambda i: 0.9 * min(1.0, i / (0.003 * rate)) * math.sin(2 * math.pi * (60 + 80 * math.exp(-i / 800)) * i / rate) * math.exp(-i / (0.08 * rate)))
+    for t in times["snare"]:
+        add(t, 0.2, lambda i: 0.5 * (rnd.random() * 2 - 1) * math.exp(-i / (0.05 * rate)))
+    for t in times["hat"]:
+        add(t, 0.04, lambda i: 0.05 * sum(math.sin(2 * math.pi * f * i / rate + p) for f, p in ((5600, 0.0), (6000, 1.1), (6400, 2.3), (6800, 0.7)))
+            * math.exp(-i / (0.012 * rate)))
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(b"".join(struct.pack("<h", max(-32767, min(32767, int(v * 20000)))) for v in out))
+    return times
+
+
+def _precision_recall(hits, truth, tolerance=0.03):
+    precision = sum(1 for h in hits if any(abs(h - t) <= tolerance for t in truth)) / len(hits) if hits else None
+    recall = sum(1 for t in truth if any(abs(h - t) <= tolerance for h in hits)) / len(truth) if truth else None
+    return precision, recall
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class FrameTimeTests(unittest.TestCase):
+    """A nominal average rate does not prove constant frame times: the intervals decide (pure rule and a generated file)."""
+
+    def test_the_rule_reads_intervals(self):
+        self.assertFalse(media.frame_times_vary([i / 25 for i in range(50)]))
+        self.assertTrue(media.frame_times_vary([(i + 0.3 * (i % 2)) / 25 for i in range(50)]))   # intervals alternate 52 and 28 ms
+        late = [i / 25 for i in range(50)]
+        late[30] += 0.02                                                                          # one late frame is not a variable rate
+        self.assertFalse(media.frame_times_vary(late))
+        self.assertIsNone(media.frame_times_vary([0.0, 0.04, 0.08]))
+
+    def test_analysis_clock_flags_irregular_frames_with_a_nominal_average(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Raw frames keep their own times in Matroska; an MPEG-4 bitstream would count frames and hide the jitter.
+            steady, irregular = root / "steady.mkv", root / "irregular.mkv"
+            ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=64x36:r=25:d=2", "-c:v", "rawvideo", "-fps_mode", "passthrough", str(steady))
+            # 20 frames a second, then 30: 50 frames in 2 s (a nominal 25 average) with intervals of 50 and 33 ms
+            ffmpeg("-f", "lavfi", "-i", "color=c=gray:s=64x36:r=20:d=1", "-f", "lavfi", "-i", "color=c=gray:s=64x36:r=30:d=1", "-filter_complex",
+                   "[0:v]settb=1/1000[a];[1:v]settb=1/1000[b];[a][b]concat=n=2:v=1:a=0", "-c:v", "rawvideo", "-fps_mode", "passthrough", str(irregular))
+            self.assertFalse(analysis.clock(steady, root / "cache")["video"]["variable"])
+            flagged = analysis.clock(irregular, root / "cache")
+            self.assertTrue(flagged["video"]["variable"])
+            self.assertTrue(any("frame times vary" in note for note in flagged["notes"]))
+
+
+@unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)
+class TransientBandTests(unittest.TestCase):
+    """Band separation of transients: a kick's skirt and a hat's leak must not read as mid hits (measured on generated drum patterns)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temp.name)
+        cls.truth = _drum_wav(cls.root / "mix.wav", 12.0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_each_band_matches_its_own_attacks(self):
+        result = media.transients(self.root / "mix.wav", self.root / "cache")
+        hits = {band: [h["time"] for h in result["hits"][band]] for band in ("low", "mid", "high")}
+        low = _precision_recall(hits["low"], self.truth["kick"])
+        mid = _precision_recall(hits["mid"], self.truth["snare"])
+        high = _precision_recall(hits["high"], self.truth["snare"] + self.truth["hat"])
+        self.assertGreaterEqual(min(low), 0.95)
+        self.assertGreaterEqual(mid[0], 0.95)
+        self.assertGreaterEqual(mid[1], 0.95)
+        self.assertGreaterEqual(high[0], 0.95)   # measured 1.0 on this pattern
+        self.assertGreaterEqual(high[1], 0.7)    # hats under the 10 % threshold are not kept (measured 0.81)
+
+    def test_a_hat_or_a_kick_alone_makes_no_mid_hit(self):
+        for name, flags in (("hat", dict(kicks=False, snares=False)), ("kick", dict(snares=False, hats=False))):
+            with self.subTest(name=name):
+                path = self.root / f"{name}.wav"
+                _drum_wav(path, 6.0, **flags)
+                self.assertEqual(media.transients(path, self.root / "cache")["hit_count"]["mid"], 0)
 
 
 @unittest.skipUnless(HAVE_MEDIA_TOOLS, SKIP_REASON)

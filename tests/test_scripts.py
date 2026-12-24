@@ -461,7 +461,7 @@ class ScriptHarness(unittest.TestCase):
         done = self.ps("Test-Vegas.ps1", "-OfflineOnly", timeout=600)
         self.assertEqual(done.returncode, 0, done.text)
         self.assertIn("SKIPPED: mailbox checks", done.text)
-        self.assertRegex(done.text, r"RESULT: Protocol PASS, Session PASS, Rules PASS, Forecast PASS, Mailbox SKIPPED")
+        self.assertRegex(done.text, r"RESULT: Protocol PASS, Session PASS, Rules PASS, Forecast PASS, Protection PASS, Mailbox SKIPPED")
 
     @unittest.skipUnless(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe").exists(), "csc.exe required")
     def test_test_vegas_skips_windowsapps_python_alias_and_fails_without_usable_python(self):

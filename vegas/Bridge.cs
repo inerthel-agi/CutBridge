@@ -33,15 +33,52 @@ namespace CutBridge.VegasConnector
         internal int Interpolation;                  // frame-rate multiplier the panel asks agents to apply to finished renders: 0 = Off, else 2, 3, 4 or 6
         // Grid signatures of the previous snapshot batch, to detect non-flat stale preview frames (reset on ProjectChanged).
         internal string LastSnapshotRevision;
+        // The timeline's revision as a job (or the review panel) last read it. HandChanged: VEGAS reported a change since, outside a CutBridge job.
+        internal string LastReadRevision { get { return lastReadRevision; } set { lastReadRevision = value; HandChanged = false; } }
+        private string lastReadRevision;
+        internal bool HandChanged;
+        internal long HandChangedMs;
         internal readonly Dictionary<string, double> LastSnapshotFrames = new Dictionary<string, double>(StringComparer.Ordinal);
         // Take media paths by event id, with the take signature they were read under (Actions.Revision). Stale after a
         // VEGAS media pool change, a project change, or while host changes were not watched.
         internal Dictionary<long, string[]> TakePaths = new Dictionary<long, string[]>();
         internal volatile bool TakePathsStale = true;
+        // Protected ranges of the open project (Protection.cs). Stale: another project may be open, so the binding is read again before use.
+        internal ProtectionBinding Protection = new ProtectionBinding();
+        internal volatile bool ProtectionStale = true;
+        internal bool Restarted;                     // the connector was started again; the project may be the same one
+        internal string Home;
+
+        // The saved protection of the project at this path. An unsaved project has none, except after a restart of the connector: nothing
+        // tells whether it is still the project that was protected, so its protection is kept and must be verified.
+        internal void LoadProtection(string path)
+        {
+            ProtectionBinding held = Protection;
+            if (!String.IsNullOrEmpty(path)) held = ProtectionStore.Load(Home, path);
+            else if (Restarted && held.Rules.Count > 0 && held.ProjectPath == null) { held.State = ProtectionBinding.Unverified; held.Detail = "the connector was started again on an unsaved project"; }
+            else held = new ProtectionBinding();
+            Protection = held; ProtectionStale = false; Restarted = false;
+        }
+
+        internal Dictionary<string, object> ProtectionBeat()
+        {
+            if (!ProtectionStale) return Protection.Beat();
+            return new Dictionary<string, object> { { "state", "unverified" }, { "generation", null }, { "rules", null }, { "detail", "the open project changed; its protection has not been read yet" }, { "project", null } };
+        }
+
+        // The open project was saved under another name: by an agent, or by the person in VEGAS, which tells nobody. Its protection goes
+        // with it. A record that cannot be written is tried again at the next call.
+        internal void FollowSavedProject(string path)
+        {
+            if (ProtectionStale || Protection.Rules.Count == 0 || String.IsNullOrEmpty(path)) return;
+            if (Protection.ProjectPath != null && OutputRules.SamePath(Protection.ProjectPath, path)) return;
+            try { ProtectionStore.Save(Home, Protection, path); Protection.ProjectPath = path; } catch (Exception) { }
+        }
 
         internal void ProjectChanged()
         {
             ProjectToken = Guid.NewGuid().ToString("N"); ProjectChangedUtc = DateTime.UtcNow;
+            ProtectionStale = true; Restarted = false; LastReadRevision = null;
             TakePathsStale = true;
             LastJobId = LastAction = LastRevisionBefore = LastRevisionAfter = null;
             LastSnapshotRevision = null; LastSnapshotFrames.Clear();
@@ -60,7 +97,7 @@ namespace CutBridge.VegasConnector
     // One finished job, for the window's job track.
     internal sealed class JobRecord
     {
-        internal string Action;
+        internal string Id, Action, Error;
         internal DateTime Started, Ended;
         internal bool Ok;
         // A render that ended at the approval step without running: refused, cancelled, timed out or stopped. Not a failure.
@@ -312,6 +349,7 @@ namespace CutBridge.VegasConnector
                 {
                     isRunning = true;
                     session.ProjectChanged(); startedUtc = session.ProjectChangedUtc; pending = null;
+                    session.Home = home; session.Restarted = true;
                     recoveredInterrupted.Clear(); recoveredDetail.Clear();
                     externalKind = null; externalPercent = -1; externalTitle = null;
                     modalDialogs = new string[0];
@@ -429,7 +467,8 @@ namespace CutBridge.VegasConnector
         {
             try
             {
-                if ((IsBusy && session.Action != null && Actions.Changes(session.Action)) || mutationJustEnded) return;
+                if ((IsBusy && session.Action != null && Actions.Changes(session.Action)) || mutationJustEnded || panelReading) return;
+                session.HandChanged = true; session.HandChangedMs = clock.ElapsedMilliseconds;
                 string job = session.LastJobId;
                 if (job == null || session.UndoRevoked) return;
                 session.UndoRevoked = true;
@@ -785,6 +824,9 @@ namespace CutBridge.VegasConnector
             return buildSha.Length == 0 ? null : buildSha;
         }
 
+        // What a client may rely on beyond the action list: protected ranges, and the 1.5 fields of a detailed get_project.
+        private static readonly string[] Capabilities = { "protection", "detail2" };
+
         private Dictionary<string, object> BuildHeartbeat(bool force, bool fromHandler)
         {
             if (force && !fromHandler && homeFromSidecar)
@@ -811,6 +853,7 @@ namespace CutBridge.VegasConnector
                     { "export_mode", session.AutoExport ? "auto" : "approval" }, { "encoder_preference", session.EncoderPreference },
                     { "interpolation", session.Interpolation == 0 ? (object)"off" : session.Interpolation },
                     { "close_media_on_focus_loss", closeMedia }, { "keep_media_open", keepMediaAlwaysOpen }, { "actions", Actions.Supported },
+                    { "capabilities", Capabilities }, { "protection", session.ProtectionBeat() }, { "panel_answers", panelAnswers.ToArray() },
                     { "approval", awaiting == null ? null : awaiting.Summary },
                     { "job_id", busyNow ? session.JobId : null }, { "action", action },
                     { "external_title", external ? externalTitle : null },
@@ -1028,6 +1071,16 @@ namespace CutBridge.VegasConnector
             // REL-16: VEGAS busy outside CutBridge (UI render or project load): claim nothing, requests stay queued.
             bool externalChanged = PollExternalBusy();
             if (externalKind != null || externalChanged) { Heartbeat(externalChanged); if (externalKind != null) return; }
+            if (session.ProtectionStale && vegas != null)
+            {
+                try { session.LoadProtection(vegas.Project.FilePath); Heartbeat(true); }
+                catch (Exception error) { Contain("protection of the open project", error); }
+            }
+            else if (vegas != null && session.Protection.Rules.Count > 0)
+            {
+                try { session.FollowSavedProject(vegas.Project.FilePath); }
+                catch (Exception error) { Contain("protection of the saved project", error); }
+            }
             string claimedId = null, claimedPath = null;
             try
             {
@@ -1128,6 +1181,35 @@ namespace CutBridge.VegasConnector
             if (lastClaimError != detail) log(detail);
             lock (stateLock) lastClaimError = detail;
         }
+
+        // The review gate's live values: the open project's token and the timeline's revision. A change made by hand makes the last read
+        // old: the next look reads the timeline once, when VEGAS is idle and the changes have been quiet for a second. Until then no
+        // revision is claimed, so nothing shown for the old one can be answered.
+        internal string PanelToken { get { return session.ProjectToken; } }
+        internal string PanelRevision
+        {
+            get
+            {
+                string last = session.LastReadRevision;
+                if (last == null || !session.HandChanged) return last;
+                if (IsBusy || ExternalBusy || clock.ElapsedMilliseconds - session.HandChangedMs < 1000) return null;
+                session.LastReadRevision = null;   // a read that fails leaves none, never the old one
+                panelReading = true;
+                try { session.LastReadRevision = ReadRevision(); } finally { panelReading = false; }
+                return session.LastReadRevision;
+            }
+        }
+        private bool panelReading;
+
+        // The answers this window wrote, by the SHA-256 of their file: the server takes a file as the person's only when it is in this list,
+        // so a file written by something else is not read as a click. Kept for this VEGAS session only.
+        private readonly List<string> panelAnswers = new List<string>();
+        internal void PanelAnswerWritten(string digest)
+        {
+            lock (stateLock) { panelAnswers.Add(digest); if (panelAnswers.Count > 32) panelAnswers.RemoveAt(0); }
+            if (IsRunning) Heartbeat(true);
+        }
+        internal Dictionary<string, object> PanelProtection { get { return session.ProtectionBeat(); } }
 
         private string ReadRevision()
         {
@@ -1338,7 +1420,7 @@ namespace CutBridge.VegasConnector
             byte[] encoded = EncodeReply(id, state, result, error, action);
             bool finalOk = state == "completed" && !EncodingFailed(encoded);
             if (finalOk) CompletedJobs++; else if (declined != null) DeclinedJobs++; else FailedJobs++;
-            History.Add(new JobRecord { Action = action, Started = jobStartedUtc, Ended = DateTime.UtcNow, Ok = finalOk, Declined = declined });
+            History.Add(new JobRecord { Id = id, Error = error, Action = action, Started = jobStartedUtc, Ended = DateTime.UtcNow, Ok = finalOk, Declined = declined });
             if (History.Count > 80) History.RemoveAt(0);
             PendingReply reply = new PendingReply { Id = id, Path = path, State = finalOk ? "completed" : "failed", Result = result, Error = error, Action = action, Bytes = encoded };
             if (!TryDeliver(reply))

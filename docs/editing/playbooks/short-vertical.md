@@ -24,6 +24,11 @@ and [AUDIO-AND-FX.md](../AUDIO-AND-FX.md).
   607.5 × 1080 (about 608 × 1080) for 1920 × 1080 and 1215 × 2160 for
   3840 × 2160. Keyframe the crop's left edge in source pixels to track the
   subject (**Eye-Trace**). Check framing with `vegas_snapshot`.
+- **Computed reframing**. `cutbridge_reframe` `propose` finds one steady crop
+  path per shot around the regions you declare (subject, face camera, HUD) and
+  `compile` writes its keyframes into a plan. When two required regions do not
+  fit, it names both and the alternatives (bars, a wider frame, a split at a
+  cut). Show them to the user. It never drops a required region by itself.
 - **Platform UI safe zones**: keep subtitles, faces, and key action out of:
   - top ~12% (status bar / tabs),
   - bottom ~20–25% (caption, username, audio ticker),

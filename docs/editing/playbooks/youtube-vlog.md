@@ -26,6 +26,11 @@ and [AUDIO-AND-FX.md](../AUDIO-AND-FX.md).
 4. Cut dead air and retakes while keeping **80–120 ms** before and after each
    phrase so consonant attacks and natural breaths stay intact.
 
+5. Store the transcript with `cutbridge_index` `transcript`: cuts in a plan
+   can then be checked against phrases. Mark phrases that must stay as
+   `mandatory` items. A pause you mean to keep belongs in the plan's `gaps` or
+   in a `breathing` sequence.
+
 ## 3. Pacing and visual variety
 
 - **Rollercoaster pacing**: cut tightly through setup and explanations, but let
@@ -46,6 +51,9 @@ and [AUDIO-AND-FX.md](../AUDIO-AND-FX.md).
   tone continuous, and music on its own track ducked to about -18 dB under
   speech with `vegas_set_audio` envelopes that rise naturally in pauses and
   outros. Use a **Beat of Silence** (0.3–0.5 s) before major punchlines.
+- In a plan, `ducks` lower the music under the phrases and bring it back in
+  pauses. To know whether the voice is clear, export the voice and the music
+  as two stems and pass them to `cutbridge_quality_check`.
 - After `vegas_add_clips`, reset only video fades introduced by audio
   de-clicking. Keep intentional picture fades and transitions.
 - Add burned-in subtitles with `vegas_add_subtitles` (`shift` = event start -

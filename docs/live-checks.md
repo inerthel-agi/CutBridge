@@ -34,7 +34,7 @@ Fixtures (in `live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
 |---|---|---|---|
 | 1 | Install and reinstall (VEGAS closed) | Run `Install-Vegas.ps1`, then again. Open the DLL in an exclusive handle (a second VEGAS, or `Install` while VEGAS runs) and run it a third time. | Second run: "Already installed", no new backup. Third: "CutBridge.Vegas.dll is in use", no backup, hash unchanged. |
 | 2 | Start paths | Menu entry, then `Start-Vegas.ps1`; rename `CutBridge.home` and open the window; start a second window/VEGAS. | One window. A renamed sidecar shows its cause in the hero text. A second start names the other process id. |
-| 3 | Status and token | `python -m cutbridge --status` (exit code), Stop then Start, read `project_token` before/after; submit a request written before the start. | Exit 0 when ready; token changes; the old request is refused as stale. |
+| 3 | Status and token | `python -m cutbridge --status` (exit code), Disconnect then Start, read `project_token` before/after; submit a request written before the start. | Exit 0 when ready; token changes; the old request is refused as stale. |
 | 4 | Render over an existing file (REL-01) | Copy `existing_render.mp4` to `live-out`, note its SHA-256 (`Get-FileHash`). Render onto it with `overwrite=true` and `vegas_cancel_render` at about 50 %; list the folder. Repeat with a complete render. Repeat onto `readonly_render.mp4`. | Cancelled: hash unchanged, no `.partial` file. Complete: file replaced, `replaced_existing: true`. Read-only: failed reply, no `.partial`. |
 | 5 | Cancel probe (REL-15) | Start a long render, cancel. Repeat with another window that has a Cancel button open (File > Open). Read the probe lines. | Render stops. The log lists window class, title and control ID of each Cancel button found: copy them into the record. The other window is not pressed. |
 | 6 | Rollback (REL-09/10/11) | Measure `UndoBlock.Cancel` on an empty project (revision and Undo entry before/after). `add_effect` with an unknown parameter; `undo_last` of the previous job after a failure; `set_event_motion replace=true` with a rejected keyframe. | `revision_after == revision_before` after the failed effect and the chain count is unchanged. Record whether `Cancel` really rolls back. |
@@ -53,6 +53,23 @@ Fixtures (in `live-fixtures`): `clip_a.mp4`, `clip_b.mp4` (5 s, 30 fps),
 | 19 | GPU encoder (REL-22) | Render the same project with an NVENC template and a CPU one. | NVENC is clearly faster; record both durations and the real-time factor. |
 | 20 | Forecast (1.4.0) | `python scripts/verify-preview.py --edit-empty-project` on an empty project (about 4 minutes). | Every case passes: the forecast changes nothing, and VEGAS holds the values it gave. The JSON record names the connector build. |
 | 21 | Audit (1.4.0) | Preflight, render a region that holds a planned hole, then `cutbridge_quality_check` with both job ids and `expect.allowed_black: []`. | `scope: linked`; the black and the `gap` finding give the same frame and the same project time. Replace the file and audit again: the receipt is `stale`. |
+
+## Checks for connector 1.5.0
+
+The scripts use generated footage: `python scripts/make-editorial-fixtures.py "%USERPROFILE%\CutBridge\checks\v150-fixtures"` once (add
+`--hours 3` for the long recording, about 345 MB). Each needs an empty, unsaved project and replaces it.
+
+| Check | How | Expected |
+|---|---|---|
+| Protected ranges | `python scripts/verify-protection.py --edit-empty-project` (80 s) | Every edit that reaches a protected range is refused from any path; exceptions serve once; save, reopen, manual change, save over another protected project. |
+| Edit plans | `python scripts/verify-plans.py --edit-empty-project` (130 s) | Eight frame rates to one tick; every kind of item; save and reopen; two batches; a caller that leaves; a project changed by hand; 1 537 events. |
+| Editorial scenarios | `python scripts/verify-editorial.py --edit-empty-project` (about 140 s); with `--render` and Auto export on, every cut is exported and audited (about 280 s) | Trailer, portrait, vlog, gaming, corrections: the timeline, its pictures and the exports match the known facts. |
+| The same with exports | Turn on Auto export in the window, or stay there: `--render` (4 min) | Each export passes its audit. A corrected export confirms each correction. Flashes on their frame; the sound of NVENC exports 21 ms early (see `vegas-api-notes.md`). |
+| Three hours | `--only gaming_long` (8 min, then VEGAS builds peaks for 4 to 5 min) | The shortlist holds known events; the 90 s cut is on the timeline. |
+| An old client | From a 1.4.0 checkout, `scripts/verify-preview.py` with `CUTBRIDGE_HOME` set to this mailbox | 66 of 66. |
+| Editing window | Open CutBridge with a shared edit. Visit Home, Media, Brief, Timeline, Checks and History. Toggle Technical details. Try the arrow keys, answer a question and page the shortlist. | The original details remain available. A project mismatch disables answers. The report opens from its own row. |
+| Stopped while a job runs (a person) | Start a long export of a throwaway project, close VEGAS from the task bar, start it again. | The job is reported `interrupted`, never replayed; the plan's unit is `interrupted` and `reconcile` says what to read. |
+| Screen reader (a person) | Narrator on the window and the review sheet. | Each control has a name and a state; rows are read in order. |
 
 ## Re-check session (after the Lot 3b fixes)
 
@@ -90,7 +107,7 @@ projects A and B (each with a clip, a fade, an event effect and pan/crop).
 | Merge two projects | File > New; `merge_project` A, poll; `get_project`; `merge_project` B, poll; `get_project`. Note the SHA-256 of A.veg and B.veg before. | B's events start at A's end on the same typed tracks; every clip is a separate event with its effect, fade and pan/crop; video and audio stay grouped; warnings list what was not copied. |
 | Merge undo and save | One Ctrl+Z in VEGAS; then merge again and `save_project` to a new path; `save_project` onto A.veg and B.veg with `overwrite=true`. | Ctrl+Z removes the whole merge. The new file is written; A.veg and B.veg are refused and their SHA-256 is unchanged. |
 | Merge refusals | `merge_project` on a copy of B whose media file was renamed; on the open project's own file. | Clean refusals, nothing changed, no dialog left open, VEGAS responsive. |
-| Window look | Open the window with Windows "Transparency effects" off, then on; switch on high contrast; turn "Animation effects" off during a render; Tab through the window. | Opaque graphite header, then a blurred (Acrylic) header; the log says which. High contrast uses the system colours. No stripe or arc motion with animations off; the timecode still advances. A blue focus ring on each control. |
+| Window appearance | Switch on high contrast, then disable animation effects. | The display follows the system colours. The sky, hover arrows and section transitions stop. Elapsed time continues to update. |
 
 ## Checks for connector 0.7.0 (subtitles, transcription)
 
@@ -169,11 +186,11 @@ mismatch.
 
 | Check | How | Expected |
 |---|---|---|
-| Band states | Open the window; press Stop, then Start; let an agent connect; run a 20 s render with Auto export off, then approve it. | Grey "Stopped" with a faded rail and "not linked"; green "Ready" with a dashed rail and "No agent", then a solid rail with the agent's name and model; an amber band with the file, four facts, Export and Refuse; a blue band that fills as the render advances, with the clock running. |
-| VEGAS dialog | Open File > Open in VEGAS and leave the dialog open. | An amber band that names the dialog on the rail; green again once it is closed. |
-| Jobs tape and log | Run one job that fails and one refused render; hover a long log line; double-click it. | A full-height red tick, a hollow orange tick; counts under the tape match. The tooltip shows the whole line; double-click copies it. |
-| Settings | The user switches Auto export, Encoder, Frame rate and Keep media open, each once and back. | The heartbeat carries each change; the note under Renders follows (RIFE, media closing). |
-| Keyboard and scaling | Tab through the window; Windows display scale 125 % and 150 %; high contrast on, then off. | Order: band button, Export, Refuse, log filters, render settings, agents, Open folder; a visible focus ring. No clipped text at either scale. System colours in high contrast. |
+| Connection and export | Choose Disconnect, then Start. Request a render with Auto export off and approve it. | The idle illustration gives way to the file and approval controls. Progress and the clock follow the render. |
+| VEGAS dialog | Leave a file dialog open. | The window asks for a response in VEGAS and returns to the idle state after the dialog closes. |
+| Jobs and log | Open Settings. Compare Summary and Details, then double-click a line. | Details includes diagnostics. Double-click copies the original line. |
+| Settings | Change Auto export, Encoder, Frame rate and Keep media open, then restore them. | The heartbeat reflects the choices. Back to edit restores the last section. |
+| Keyboard and scaling | Try Ctrl+Tab, Ctrl+Shift+Tab and Tab at 100%, 150% and 200%. | Sections wrap across the top in compact windows. The decision area remains reachable. |
 
 ## After the session
 

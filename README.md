@@ -62,10 +62,16 @@ List tools and inspect their arguments offline from the checkout.
 ```powershell
 python -m cutbridge --list-tools
 python -m cutbridge --describe vegas_batch cutbridge_quality_check
+python -m cutbridge --describe cutbridge_edit_plan.preview
 ```
 
+Fifteen tools take an `action`: brief, media index, search, highlights, story,
+edit plan, music map, reframe, variants, comparison, protection, repair,
+references, assets and project context. The third command describes one action.
+[Editorial tools](docs/editorial-tools.md) explains when to use each.
+
 Open VEGAS and select **Tools > Extensions > CutBridge**. The window starts
-accepting local jobs. Stop it with **Stop** or by closing it. To start VEGAS and
+accepting local jobs. Stop it with **Disconnect** or by closing it. To start VEGAS and
 the connector together:
 
 ```powershell
@@ -73,9 +79,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start-Vegas.ps1
 ```
 
 Steam may need to be running for the Steam edition. Restart the agent session
-after registration or an update. The window lists active MCP sessions and
-declared model names; see [agent connections](docs/agent-connections.md) for
-model labels, Claude Desktop and Antigravity.
+after registration or an update. CutBridge opens on **Home**. Describe the edit
+in your assistant's chat. Follow the [editing window guide](docs/editing-window.md)
+to review footage, check the sequence and answer questions. **Settings** shows
+export preferences and [connected assistants](docs/agent-connections.md).
 
 Give the agent a brief with input and output paths. Example, after replacing the
 folders with existing ones:
@@ -102,7 +109,8 @@ See [agent instructions](docs/agent-usage.md),
 [troubleshooting, upgrade and removal](docs/troubleshooting.md),
 [the effects engine](docs/effects.md),
 [the command line](docs/command-line.md),
-[the quality check](docs/quality-check.md) and
+[the quality check](docs/quality-check.md),
+[the editorial tools](docs/editorial-tools.md) and
 [the local protocol](docs/protocol.md). Contributors: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Run the automated checks and compile against the installed VEGAS API:
@@ -156,7 +164,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
   connection with `python -m cutbridge --call vegas_get_project --summary --wait`.
   You can audit a finished file with VEGAS closed.
 - A partial forecast lists checks that require VEGAS or a plug-in. Preview
-  guards compare media size and modification time. A technical audit cannot
+  guards compare media size and modification time. Editorial plans also
+  verify recorded SHA-256 digests up to 1 GiB total, smallest files first.
+  A technical audit cannot
   establish lip sync or replace watching and listening to the export.
 - Supports timing, cuts, audio gain and envelopes, fades, speed, pan/crop
   keyframes, video effects with parameters and keyframes, transitions, video
@@ -164,8 +174,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Vegas.ps1
   Burned-in subtitles (`vegas_add_subtitles`, from cues or an `.srt`) and
   transcription (`cutbridge_transcribe`, FFmpeg's `whisper` filter) need a
   ggml whisper model file that you supply; transcripts are machine output to
-  proofread. Neither is checked inside VEGAS yet. No automatic highlight
-  recognition.
+  proofread.
+- `cutbridge_highlights` ranks moments by measured picture, sound and speech. It
+  does not understand what happens in them. `cutbridge_reframe` follows regions
+  you or the agent declare, or motion; it recognises no face and no object.
+- Protected ranges are enforced by connector 1.5.0 or later. With an older one,
+  CutBridge refuses every edit while a protected range is recorded.
 - Render cancellation (`vegas_cancel_render`) presses Cancel in the VEGAS
   render dialog during render progress; see `docs/verification.md`.
 - A render is written to a temporary `<name>.cutbridge-<job>.partial.<ext>`

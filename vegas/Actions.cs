@@ -73,7 +73,7 @@ namespace CutBridge.VegasConnector
             "split_event", "delete_event", "set_audio", "set_event_speed", "set_event_motion", "add_effect", "remove_effect", "set_effect",
             "set_markers", "add_generated", "snapshot", "preflight", "preview_effect", "new_project", "open_project", "replace_media",
             "set_event_velocity", "set_track_motion", "add_adjustment_track", "set_captions", "add_subtitles", "generate_proxies",
-            "set_transition", "undo_last", "save_project", "render", "batch", "ripple", "preview_batch"
+            "set_transition", "undo_last", "save_project", "render", "batch", "ripple", "preview_batch", "bind_protection", "protection_status"
         };
 
         private static double Linear(double db) { return OutputRules.Linear(db); }
@@ -127,9 +127,9 @@ namespace CutBridge.VegasConnector
         {
             Protocol.EnsureFresh(expires);
             string token = Protocol.TakeOptional(p, "project_token");
-            string expected = Protocol.TakeOptional(p, "expected_revision");
-            if (action == "preview_batch" && (token == null || expected == null))
-                throw new ArgumentException("preview_batch needs project_token and expected_revision: a forecast names the project it was made for. Nothing was changed.");
+            string expected = Protocol.TakeOptional(p, "expected_revision"), exception = Protocol.TakeOptional(p, "protection_exception");
+            if ((action == "preview_batch" || action == "bind_protection") && (token == null || expected == null))
+                throw new ArgumentException(action + " needs project_token and expected_revision: it names the project it was made for. Nothing was changed.");
             if (token != null && token != session.ProjectToken)
                 throw new ArgumentException("The open project changed since this command was prepared (project_token mismatch). Nothing was changed; inspect get_project again.");
             if (Writes(action) && session.RequestCreatedUtc < session.ProjectChangedUtc)
@@ -137,8 +137,19 @@ namespace CutBridge.VegasConnector
             if (expected != null && expected != (checkedRevision = session.RevisionBefore ?? Revision()))
                 throw new ArgumentException("The timeline changed since expected_revision. Nothing was changed; inspect get_project again.");
             object result;
+            if ((action == "batch" || action == "preview_batch") && p.ContainsKey("expected_protection"))
+            {
+                string generation = Protocol.String(p, "expected_protection");
+                ProtectionBinding active = Checked();
+                if (active.State != ProtectionBinding.Enforced || active.Generation != generation)
+                    throw new ArgumentException("The required protection is missing or changed. Nothing was changed. Check protection status and preview again.");
+                p.Remove("expected_protection");
+            }
+            guard = Protect(action, p, exception, token != null && expected != null);
             switch (action)
             {
+                case "bind_protection": return BindProtection(p);
+                case "protection_status": return ProtectionStatus(p);
                 case "get_project": return GetProject(p);
                 case "list_renderers": Protocol.Keys(p); return ListRenderers();
                 case "list_effects": return ListEffects(p);
@@ -159,7 +170,7 @@ namespace CutBridge.VegasConnector
                 case "add_generated": result = AddGenerated(p, expires); break;
                 case "snapshot": return Snapshot(p, expires);
                 case "preflight": return Preflight(p);
-                case "preview_batch": return PreviewBatch(p);
+                case "preview_batch": return PreviewBatch(p, exception);
                 case "preview_effect": return PreviewEffect(p, expires);
                 case "new_project": return NewProject(p, expires);
                 case "open_project": return OpenProject(p, expires);
@@ -174,14 +185,18 @@ namespace CutBridge.VegasConnector
                 case "ripple": result = Ripple(p, expires); break;
                 case "batch": result = Batch(p, expires); break;
                 case "undo_last": return UndoLast(p);
-                case "save_project": return Receipt(SaveProject(p, expires), null);
+                case "save_project": result = SaveProject(p, expires); FollowProject(Protocol.String(p, "path")); return Receipt(result, null);
                 case "render": return Receipt(Render(p, expires), null);
                 default: throw new ArgumentException("Unsupported action: " + action);
             }
+            if (action != "batch") CheckAfterEdit();     // a batch checks before it closes its undo entry
             string after = Revision();
+            session.LastReadRevision = after;
             session.LastJobId = session.JobId; session.LastAction = action;
             session.LastRevisionBefore = session.RevisionBefore; session.LastRevisionAfter = after; session.UndoRevoked = false;
-            return Receipt(result, after);
+            Dictionary<string, object> receipt = Receipt(result, after);
+            if (guard != null) receipt["protection"] = guard.Told();
+            return receipt;
         }
 
         // Adds identity fields to an action result without changing its existing keys.
@@ -383,6 +398,7 @@ namespace CutBridge.VegasConnector
             double from = Protocol.Seconds(p, "start", 0);
             double to = p.ContainsKey("end") ? Protocol.Number(p, "end", 0, 2592000) : Double.MaxValue;
             if (to <= from) throw new ArgumentException("end must be greater than start.");
+            Dictionary<long, long> groups = detail ? GroupNumbers() : null;
             List<object> tracks = new List<object>();
             int matched = 0, returned = 0, total = 0;
             bool tracksTruncated = false;
@@ -418,8 +434,15 @@ namespace CutBridge.VegasConnector
                         { "playback_rate", ev.PlaybackRate }
                     };
                     VideoEvent videoEvent = ev as VideoEvent;
+                    if (detail)
+                    {
+                        long group; groups.TryGetValue(ev.EventID, out group);     // valid at this revision only: VEGAS has no group identity
+                        item["locked"] = ev.Locked; item["group"] = group;
+                        item["fade_in_curve"] = ev.FadeIn.Curve.ToString().ToLowerInvariant(); item["fade_out_curve"] = ev.FadeOut.Curve.ToString().ToLowerInvariant();
+                    }
                     if (detail && videoEvent != null)
                     {
+                        item["resample_mode"] = ResampleName(videoEvent.ResampleMode);
                         item["motion"] = MotionInfo(videoEvent);
                         item["effects"] = EffectsInfo(videoEvent.Effects, false);
                         item["transition_in"] = TransitionInfo(ev.FadeIn);
@@ -427,10 +450,14 @@ namespace CutBridge.VegasConnector
                         item["velocity"] = VelocityInfo(videoEvent);
                         Media generated = take == null || !take.IsGenerator ? null : take.Media;   // Take.Media costs about 1.4 ms
                         if (generated != null && generated.Generator != null)
-                            item["generator"] = new Dictionary<string, object> { { "plugin", generated.Generator.PlugIn == null ? null : generated.Generator.PlugIn.Name }, { "preset", PresetOf(generated.Generator) } };
+                            item["generator"] = new Dictionary<string, object> { { "plugin", generated.Generator.PlugIn == null ? null : generated.Generator.PlugIn.Name }, { "preset", PresetOf(generated.Generator) }, { "fingerprint", EffectFingerprint(generated.Generator) } };
                     }
                     AudioEvent audioDetail = ev as AudioEvent;
-                    if (detail && audioDetail != null) item["effects"] = EffectsInfo(audioDetail.Effects, false);
+                    if (detail && audioDetail != null)
+                    {
+                        item["effects"] = EffectsInfo(audioDetail.Effects, false);
+                        item["gain_db"] = Db(ev.FadeIn.Gain); item["normalize"] = audioDetail.Normalize;
+                    }
                     events.Add(item);
                 }
                 Dictionary<string, object> trackItem = new Dictionary<string, object>
@@ -453,10 +480,11 @@ namespace CutBridge.VegasConnector
                     trackItem["effects"] = EffectsInfo(audioTrack.Effects, false);
                 }
                 VideoTrack videoTrack = track as VideoTrack;
+                if (videoTrack != null) trackItem["adjustment"] = videoTrack.IsAdjustmentTrack;
                 if (detail && videoTrack != null)
                 {
                     trackItem["composite_mode"] = videoTrack.CompositeMode.ToString(); trackItem["composite_level"] = videoTrack.CompositeLevel;
-                    trackItem["effects"] = EffectsInfo(videoTrack.Effects, false); trackItem["adjustment"] = videoTrack.IsAdjustmentTrack;
+                    trackItem["effects"] = EffectsInfo(videoTrack.Effects, false);
                     trackItem["track_motion"] = TrackMotionInfo(videoTrack);
                 }
                 tracks.Add(trackItem);
@@ -472,7 +500,7 @@ namespace CutBridge.VegasConnector
                 { "track_count", project.Tracks.Count }, { "event_count", total }, { "matched_events", matched },
                 { "returned_events", returned }, { "offset", offset }, { "limit", limit }, { "next_offset", next },
                 { "truncated", next != null || tracksTruncated }, { "tracks_truncated", tracksTruncated },
-                { "project_token", session.ProjectToken }, { "revision", checkedRevision ?? Revision() }
+                { "project_token", session.ProjectToken }, { "revision", session.LastReadRevision = checkedRevision ?? Revision() }
             };
             if (summary) reply["summary"] = true;
             if (wanted != null && matched < wanted.Count) reply["events_not_found"] = wanted.Count - matched;
@@ -834,12 +862,40 @@ namespace CutBridge.VegasConnector
             {
                 Dictionary<string, object> item = new Dictionary<string, object>
                 {
-                    { "index", fx.Index }, { "plugin", fx.PlugIn == null ? null : fx.PlugIn.Name }, { "preset", PresetOf(fx) }, { "bypass", fx.Bypass }
+                    { "index", fx.Index }, { "plugin", fx.PlugIn == null ? null : fx.PlugIn.Name }, { "preset", PresetOf(fx) }, { "bypass", fx.Bypass },
+                    { "fingerprint", EffectFingerprint(fx) }
                 };
+                string lut = LutPath(fx);
+                if (lut != null) item["lut_path"] = lut;
                 if (parameters) { item["ofx"] = fx.IsOFX; item["parameters"] = ParametersInfo(fx); }
                 list.Add(item);
             }
             return list;
+        }
+
+        // The table file an effect reads, or null: its content can change under the same name, which no fingerprint of the settings shows.
+        private static string LutPath(Effect fx)
+        {
+            try
+            {
+                if (!fx.IsOFX) return null;
+                foreach (OFXParameter parameter in fx.OFXEffect.Parameters)
+                {
+                    OFXStringParameter text = parameter as OFXStringParameter;
+                    if (text != null && parameter.Name.IndexOf("lut", StringComparison.OrdinalIgnoreCase) >= 0 && parameter.Name.IndexOf("file", StringComparison.OrdinalIgnoreCase) >= 0
+                        && !String.IsNullOrEmpty(text.Value)) return text.Value;
+                }
+            }
+            catch (Exception) { }     // unreadable parameters: the fingerprint already says so
+            return null;
+        }
+
+        // Two effects with one fingerprint have the same plug-in, bypass, settings and keyframes, as far as VEGAS lets them be read.
+        private static string EffectFingerprint(Effect fx)
+        {
+            System.Text.StringBuilder text = new System.Text.StringBuilder();
+            AppendEffect(text, fx);
+            return Protocol.Fingerprint(text.ToString());
         }
 
         private static object TransitionInfo(Fade fade)
@@ -848,7 +904,8 @@ namespace CutBridge.VegasConnector
             if (transition == null) return null;
             return new Dictionary<string, object>
             {
-                { "plugin", transition.PlugIn == null ? null : transition.PlugIn.Name }, { "preset", PresetOf(transition) }, { "duration", Seconds(fade.Length) }
+                { "plugin", transition.PlugIn == null ? null : transition.PlugIn.Name }, { "preset", PresetOf(transition) }, { "duration", Seconds(fade.Length) },
+                { "fingerprint", EffectFingerprint(transition) }
             };
         }
 
@@ -1563,7 +1620,7 @@ namespace CutBridge.VegasConnector
         // Project.Undo() hung VEGAS), so the reply takes no revision_after and Bridge skips its own read (SkipRevisionRead).
         private object Batch(Dictionary<string, object> p, DateTime expires)
         {
-            Protocol.Keys(p, "steps", "file_guards");
+            Protocol.Keys(p, "steps", "file_guards");     // media, which only the protection check reads, was taken by Protect
             List<string> actions; List<Dictionary<string, object>> parameters;
             ReadSteps(p, out actions, out parameters);
             Protocol.EnsureFresh(expires);
@@ -1587,6 +1644,8 @@ namespace CutBridge.VegasConnector
                     finally { produced = null; }
                     receipts.Add(StepReceipt(current, actions[current], result, events));
                 }
+                ProtectionViolation touched = Recheck();
+                if (touched != null) { current = actions.Count - 1; throw new ProtectedRangeException(touched); }
             }
             catch (Exception error)
             {
@@ -1620,6 +1679,9 @@ namespace CutBridge.VegasConnector
                 };
                 if (rollback == "not_needed") details["revision_after"] = timeline;
                 if (undoError != null) details["undo_error"] = undoError;
+                ProtectedRangeException reached = error as ProtectedRangeException;
+                if (reached != null) details["protection"] = reached.Violation.ToDictionary();
+                if (guard != null) guard.Binding.Restore(guard.Bound);
                 ActionFailureException failure = new ActionFailureException(
                     BatchRules.FailureMessage(current, failedAction, error.Message, rollback, undoError, receipts.Count), details, error);
                 failure.SkipRevisionRead = rollback != "not_needed";   // unknown: an equal revision would read as proof that nothing changed
@@ -1845,16 +1907,36 @@ namespace CutBridge.VegasConnector
         // preview_batch: what the batch would do, from a copy of the timeline (Preview.cs). It reads, and nothing else: no undo entry, no
         // media opened (MediaPool.Find only looks), no UpdateUI, no selection or cursor. The copy is read inside one cancelled undo block,
         // because VEGAS gives track motion only there; the revision is read again at the end, so every forecast proves that nothing moved.
-        private object PreviewBatch(Dictionary<string, object> p)
+        private object PreviewBatch(Dictionary<string, object> p, string exception)
         {
             Protocol.Keys(p, "steps", "media", "preview_id", "file_guards");
+            string sha = exception == null ? null : StepsSha(p);
             Protocol.CheckPreviewFiles(p);
             List<string> actions; List<Dictionary<string, object>> parameters;
             ReadSteps(p, out actions, out parameters);
             Stopwatch clock = Stopwatch.StartNew();
             PreviewProject copy = InUndoBlock<PreviewProject>(ReadPreview);
             long read = clock.ElapsedMilliseconds;
-            Dictionary<string, object> result = new Projection(copy, new LiveFacts(this, p.ContainsKey("media") ? p["media"] as object[] : null)).Run(actions, parameters);
+            LiveFacts facts = new LiveFacts(this, p.ContainsKey("media") ? p["media"] as object[] : null);
+            ProtectionBinding binding = Checked();
+            Dictionary<string, object> result, policy = new Dictionary<string, object> { { "state", binding.State }, { "eligible", binding.State == ProtectionBinding.None } };
+            if (binding.State != ProtectionBinding.Enforced)
+            {
+                result = new Projection(copy, facts).Run(actions, parameters);
+                if (binding.State != ProtectionBinding.None) policy["detail"] = binding.Detail;
+            }
+            else
+            {
+                ProtectionReport report = ProtectionPolicy.Evaluate(copy, facts, actions, parameters, binding.Rules, binding.Bound());
+                result = report.Forecast; policy = report.ToDictionary(binding.State);
+                if (exception != null)
+                {
+                    ProtectionException item = binding.Find(exception);
+                    string refusal = report.Count == 0 ? null : item == null ? "exception " + exception + " is not known here" : item.Refusal(report, sha);
+                    policy["exception"] = new Dictionary<string, object> { { "id", exception }, { "covers", report.Count > 0 && refusal == null }, { "detail", report.Count == 0 ? "no protected range is reached: not needed" : refusal } };
+                }
+            }
+            result["policy"] = policy;
             long forecast = clock.ElapsedMilliseconds - read;
             string revision = Revision();
             result["project_token"] = session.ProjectToken; result["revision"] = checkedRevision;
@@ -1866,6 +1948,14 @@ namespace CutBridge.VegasConnector
             return result;
         }
 
+        // The number of each event's group, by event ID. Each group once: asking every event for its group walks a large group as often as it has members.
+        private Dictionary<long, long> GroupNumbers()
+        {
+            Dictionary<long, long> groups = new Dictionary<long, long>(); long number = 0;
+            foreach (TrackEventGroup group in project.TrackEventGroups) { number++; foreach (TrackEvent ev in group) groups[ev.EventID] = number; }
+            return groups;
+        }
+
         private PreviewProject ReadPreview()
         {
             PreviewProject copy = new PreviewProject
@@ -1875,9 +1965,7 @@ namespace CutBridge.VegasConnector
                 QuickFade = vegas.GetPreference(TPreferenceBOOLType.TPT_fQuickfadeAudio) ? vegas.GetPreference(TPreferenceLongLongType.TPT_ntQuickfadeAudioSize) : 0,
                 NewPointCurve = vegas.GetPreference(TPreferenceIntType.TPT_eDefaultAudioEnvelopeFadeType)
             };
-            // Each group once: asking every event for its group walks a large group as often as it has members.
-            Dictionary<long, long> groups = new Dictionary<long, long>(); long number = 0;
-            foreach (TrackEventGroup group in project.TrackEventGroups) { number++; foreach (TrackEvent ev in group) groups[ev.EventID] = number; }
+            Dictionary<long, long> groups = GroupNumbers();
             foreach (Track track in project.Tracks)
             {
                 VideoTrack video = track as VideoTrack; AudioTrack audio = track as AudioTrack;
@@ -2060,6 +2148,346 @@ namespace CutBridge.VegasConnector
                     return true;
                 });
             return item;
+        }
+
+        // ---- Protected ranges (Protection.cs, docs/safety-model.md) ------------------------------------------------------------------
+
+        // Found in VEGAS after an edit whose forecast had shown nothing.
+        private sealed class ProtectedRangeException : InvalidOperationException
+        {
+            internal readonly ProtectionViolation Violation;
+            internal ProtectedRangeException(ProtectionViolation violation) : base(violation.Message + " The forecast had not shown it.") { Violation = violation; }
+        }
+
+        // One edit of a project with protected ranges: the rules an exception lets it touch, and the content that was bound before it.
+        private sealed class EditGuard
+        {
+            internal ProtectionBinding Binding; internal Dictionary<string, HashSet<string>> Bound;
+            internal readonly HashSet<string> Allowed = new HashSet<string>(); internal HashSet<string> Foreseen; internal string Exception, Warning;
+            internal Dictionary<string, object> Told()
+            {
+                Dictionary<string, object> told = new Dictionary<string, object> { { "state", Binding.State }, { "generation", Binding.Generation } };
+                if (Allowed.Count > 0) told["exception_used"] = Exception;
+                if (Warning != null) told["warning"] = Warning;
+                return told;
+            }
+        }
+        private EditGuard guard;
+
+        // The open project's protection, compared with the timeline as it is now.
+        private ProtectionBinding Checked()
+        {
+            if (session.ProtectionStale) session.LoadProtection(project.FilePath);
+            ProtectionBinding binding = session.Protection;
+            if (binding.State != ProtectionBinding.Enforced && binding.State != ProtectionBinding.Violated) return binding;
+            FollowProject();
+            binding.Check(binding.See(ReadScene()));
+            return binding;
+        }
+
+        // Before an edit: nothing runs when the timeline is no longer what was bound, when the forecast is blocked, or when a step reaches a
+        // protected axis without a matching exception. The rules are read again here, so a forecast made under older ones allows nothing.
+        private EditGuard Protect(string action, Dictionary<string, object> p, string exception, bool named)
+        {
+            string kind = ProtectionActions.Class(action);
+            object media = null;
+            // Facts of files VEGAS has not opened, sent beside the edits that may bring one in; another action refuses the field as unknown.
+            if ((action == "batch" || action == "add_clips" || action == "replace_media") && p.TryGetValue("media", out media)) p.Remove("media");
+            if (exception != null && action != "batch" && action != "preview_batch")
+                throw new ArgumentException("protection_exception goes with a batch: send this change as a vegas_batch of one step. Nothing was changed.");
+            if (kind == null || kind == ProtectionActions.Read) return null;
+            ProtectionBinding binding = Checked();
+            if (binding.State == ProtectionBinding.None)
+            {
+                if (exception != null) throw new ArgumentException("This project has no protected range, so exception " + exception + " means nothing here. Nothing was changed.");
+                return null;
+            }
+            string refusal = binding.Refusal(action, p, action == "save_project" && !OutputRules.SamePath(Protocol.AbsolutePath(Protocol.String(p, "path")), project.FilePath), named);
+            if (refusal != null) throw Protected(refusal, binding, null);
+            if (kind != ProtectionActions.Enforce) return null;
+            string sha = action == "batch" && exception != null ? StepsSha(p) : null;
+            List<string> actions; List<Dictionary<string, object>> parameters;
+            if (action == "batch") ReadSteps(p, out actions, out parameters);
+            else { actions = new List<string> { action == "preview_effect" ? "add_effect" : action }; parameters = new List<Dictionary<string, object>> { AsStep(action, p) }; }
+            ProtectionReport report = ProtectionPolicy.Evaluate(InUndoBlock<PreviewProject>(ReadPreview), new LiveFacts(this, media as object[]), actions, parameters, binding.Rules, binding.Bound());
+            if (report.Blocked)
+            {
+                Dictionary<string, object> step = report.Forecast["blocked_step"] as Dictionary<string, object>;
+                throw Protected("VEGAS would refuse this edit" + (step == null ? "" : ": " + Convert.ToString(step["reason"]).TrimEnd('.', ' ')) + ". This project has protected ranges, so it was not tried. Nothing was changed.", binding, null);
+            }
+            EditGuard found = new EditGuard { Binding = binding, Bound = binding.Bound() };
+            if (report.Count == 0) return found;
+            ProtectionViolation first = report.Violations[0];
+            string more = report.Count > 1 ? " (" + report.Count + " such changes in all)" : "";
+            if (exception == null)
+                throw Protected(first.Message + more + " Nothing was changed. " + (report.Unknown ? "Open the file in VEGAS first (vegas_probe_media), or leave that step out."
+                    : "Leave the range out, or ask the user for a one-use exception for exactly these steps."), binding, report);
+            ProtectionException item = binding.Find(exception);
+            string why = item == null ? "exception " + exception + " is not known here" : item.Refusal(report, sha);
+            if (why != null) throw Protected(first.Message + more + " It is refused because " + why + ". Nothing was changed.", binding, report);
+            // Used from here on, whatever becomes of the batch: an exception never allows a second try.
+            item.Used = true;
+            string unsaved = SaveBinding(binding);
+            if (unsaved != null) throw Protected("The use of exception " + exception + " could not be recorded (" + unsaved + "). Nothing was changed.", binding, report);
+            found.Exception = exception; found.Allowed.UnionWith(report.Rules); found.Foreseen = report.Foreseen;
+            return found;
+        }
+
+        private static string StepsSha(Dictionary<string, object> p)
+        {
+            List<Dictionary<string, object>> steps = new List<Dictionary<string, object>>();
+            foreach (object raw in Protocol.Array(p, "steps", 64)) steps.Add(Protocol.Object(raw, "step"));
+            return ProtectionDigest.Steps(steps);
+        }
+
+        // A single edit in the form a batch step has: its event by ID.
+        private Dictionary<string, object> AsStep(string action, Dictionary<string, object> p)
+        {
+            Dictionary<string, object> step = new Dictionary<string, object>(p);
+            if (step.ContainsKey("event_id") || step.ContainsKey("event_index"))
+            {
+                step["event_id"] = Id(Event(p));
+                step.Remove("track_index"); step.Remove("event_index");
+            }
+            if (action == "preview_effect") foreach (string name in new[] { "presets", "times", "paths" }) step.Remove(name);
+            return step;
+        }
+
+        private static ActionFailureException Protected(string message, ProtectionBinding binding, ProtectionReport report)
+        {
+            Dictionary<string, object> told = report == null || report.Violations.Count == 0 ? new Dictionary<string, object>() : report.Violations[0].ToDictionary();
+            told["state"] = binding.State; told["generation"] = binding.Generation;
+            if (report != null)
+            {
+                told["count"] = report.Count; List<object> listed = new List<object>();
+                foreach (ProtectionViolation item in report.Violations) if (listed.Count < 10) listed.Add(item.ToDictionary());
+                told["violations"] = listed;
+            }
+            return new ActionFailureException(message, new Dictionary<string, object> { { "protection", told } }, null);
+        }
+
+        // After an edit, before it is final: what VEGAS now shows in each protected range is compared with what it showed. Null when all of
+        // it is as it was, except where an exception allowed the change; that state is then the accepted one.
+        private ProtectionViolation Recheck()
+        {
+            if (guard == null) return null;
+            ProtectionBinding binding = guard.Binding;
+            List<SceneTrack> scene = ReadScene();
+            if (guard.Allowed.Count > 0) binding.Rebind(scene, guard.Allowed);
+            Dictionary<string, List<ViewItem>> views = binding.See(scene);
+            foreach (ProtectionRule rule in binding.Rules)
+            {
+                if (guard.Allowed.Contains(rule.Id))
+                {
+                    // An exception covers what the forecast showed, not whatever else the edit did to that range.
+                    ProtectionViolation beyond = ProtectionBinding.Beyond(rule, binding.Views[rule.Id], views[rule.Id], guard.Foreseen);
+                    if (beyond != null) return beyond;
+                    continue;
+                }
+                List<ProtectionViolation> found = ProtectionBinding.Differences(rule, binding.Views[rule.Id], views[rule.Id]);
+                if (found.Count > 0) return found[0];
+            }
+            if (binding.Accept(views, guard.Allowed.Count > 0)) guard.Warning = SaveBinding(binding);
+            return null;
+        }
+
+        // A single edit that touched a protected range against its forecast is undone at once: Project.Undo() is the last VEGAS call, as in Batch.
+        private void CheckAfterEdit()
+        {
+            ProtectionViolation touched = Recheck();
+            if (touched == null) return;
+            string rollback = "failed", undoError = null;
+            try { vegas.UpdateUI(); } catch (Exception) { }
+            try { project.Undo(); rollback = "requested"; } catch (Exception error) { undoError = error.Message; }
+            try { vegas.UpdateUI(); } catch (Exception) { }
+            guard.Binding.Restore(guard.Bound);
+            session.LastJobId = null; session.LastAction = null;
+            Dictionary<string, object> details = new Dictionary<string, object> { { "protection", touched.ToDictionary() }, { "rollback", rollback }, { "expected_revision", session.RevisionBefore } };
+            if (undoError != null) details["undo_error"] = undoError;
+            throw new ActionFailureException(touched.Message + " The forecast had not shown it. " + (undoError == null ? "VEGAS was asked to undo the edit: confirm with get_project that the revision is expected_revision."
+                : "Undoing it failed (" + undoError + "): undo it in VEGAS, then read get_project."), details, null) { SkipRevisionRead = true };
+        }
+
+        // Null, or why the binding could not be saved. An unsaved project has no path to save it under: its protection lasts as long as the session.
+        private string SaveBinding(ProtectionBinding binding)
+        {
+            if (binding.ProjectPath == null) return null;
+            try { ProtectionStore.Save(session.Home, binding, binding.ProjectPath); return null; }
+            catch (Exception error) { return error.Message; }
+        }
+
+        // The protection goes with the project: under the path VEGAS now gives it, and under a copy save_project just wrote.
+        private void FollowProject(string copy = null)
+        {
+            ProtectionBinding binding = session.Protection;
+            if (session.ProtectionStale) return;
+            session.FollowSavedProject(project.FilePath);
+            if (copy != null && (binding.ProjectPath == null || !OutputRules.SamePath(binding.ProjectPath, copy)))
+                try { ProtectionStore.Save(session.Home, binding, copy); } catch (Exception) { }
+        }
+
+        // An array that may be empty: no rule releases the protection.
+        private static object[] Listed(Dictionary<string, object> p, string name, int max)
+        {
+            object[] items = p[name] as object[];
+            return items != null && items.Length == 0 ? items : Protocol.Array(p, name, max);
+        }
+
+        private object BindProtection(Dictionary<string, object> p)
+        {
+            Protocol.Keys(p, "generation", "workspace", "rules", "exceptions", "digests", "replace", "release");
+            List<ProtectionException> exceptions = new List<ProtectionException>();
+            if (p.ContainsKey("exceptions")) foreach (object raw in Listed(p, "exceptions", ProtectionException.Max)) exceptions.Add(ProtectionException.Parse(Protocol.Object(raw, "exception")));
+            Dictionary<string, string> digests = null;
+            if (p.ContainsKey("digests"))
+            {
+                digests = new Dictionary<string, string>();
+                foreach (KeyValuePair<string, object> item in Protocol.Object(p["digests"], "digests")) digests[item.Key] = item.Value as string;
+            }
+            string generation = Protocol.String(p, "generation"), workspace = Protocol.String(p, "workspace");
+            if (workspace.Length > 64) throw new ArgumentException("workspace is longer than 64 characters.");
+            ProtectionBinding binding = Checked();
+            string path = String.IsNullOrEmpty(project.FilePath) ? null : project.FilePath;
+            if (p.ContainsKey("rules"))
+            {
+                if (p.ContainsKey("release")) throw new ArgumentException("Send rules (the whole new list) or release (rule IDs), not both. Nothing was changed.");
+                if (binding.Rules.Count > 0 && !Protocol.Boolean(p, "replace", false))
+                    throw new ArgumentException("This project already has " + binding.Rules.Count + " protected range(s); pass replace: true with the whole new list. Nothing was changed.");
+                binding.Bind(generation, workspace, path, ProtectionRule.ParseAll(Listed(p, "rules", ProtectionRule.MaxRules)), exceptions, digests, ReadScene());
+            }
+            else
+            {
+                // The rules stay as they are: one exception more, or some rules less.
+                List<string> released = new List<string>();
+                if (p.ContainsKey("release")) foreach (object raw in Protocol.Array(p, "release", ProtectionRule.MaxRules)) released.Add(raw as string);
+                binding.Amend(generation, exceptions, released);
+            }
+            List<ProtectionRule> rules = binding.Rules;
+            string unsaved = SaveBinding(binding);
+            // undo_last of an earlier edit would change what was just bound.
+            if (rules.Count > 0) { session.LastJobId = null; session.LastAction = null; }
+            Dictionary<string, object> reply = new Dictionary<string, object>
+            {
+                { "state", binding.State }, { "generation", binding.Generation }, { "rules", binding.Describe(null) }, { "persisted", path != null && unsaved == null && rules.Count > 0 },
+                { "project_token", session.ProjectToken }, { "revision", checkedRevision }
+            };
+            if (rules.Count > 0 && path == null) reply["warning"] = "The project was never saved: its protection ends with this VEGAS session. Save it to keep the protection.";
+            if (unsaved != null) reply["warning"] = "The protection holds in this session but was not saved: " + unsaved;
+            return reply;
+        }
+
+        private object ProtectionStatus(Dictionary<string, object> p)
+        {
+            Protocol.Keys(p);
+            ProtectionBinding binding = Checked();
+            List<object> exceptions = new List<object>();
+            foreach (ProtectionException item in binding.Exceptions) exceptions.Add(new Dictionary<string, object> { { "id", item.Id }, { "used", item.Used } });
+            return new Dictionary<string, object>
+            {
+                { "state", binding.State }, { "detail", binding.Detail }, { "generation", binding.Generation }, { "workspace", binding.Workspace },
+                { "rules", binding.Describe(binding.Rules.Count == 0 ? null : ReadScene()) }, { "exceptions", exceptions }, { "project_path", String.IsNullOrEmpty(project.FilePath) ? null : project.FilePath },
+                { "project_token", session.ProjectToken }, { "revision", session.LastReadRevision = checkedRevision ?? Revision() }
+            };
+        }
+
+        // The timeline as protection compares it. Texts that take many reads are made only for the events a rule looks at.
+        private List<SceneTrack> ReadScene()
+        {
+            Dictionary<long, long> groups = GroupNumbers();
+            bool soloPicture = false, soloSound = false;
+            foreach (Track track in project.Tracks) if (track.Solo) { if (track.IsVideo()) soloPicture = true; else soloSound = true; }
+            List<SceneTrack> scene = new List<SceneTrack>();
+            foreach (Track track in project.Tracks)
+            {
+                Track live = track; VideoTrack video = track as VideoTrack; AudioTrack audio = track as AudioTrack;
+                bool shown = !track.Mute && (track.Solo || !(video != null ? soloPicture : soloSound));
+                SceneTrack item = new SceneTrack
+                {
+                    Name = track.Name, Video = video != null, Adjustment = video != null && video.IsAdjustmentTrack,
+                    Look = (shown ? "1" : "0") + "|" + (video != null ? video.CompositeMode + "|" + ProtectedView.R(video.CompositeLevel) : ProtectedView.R(audio.Volume) + (audio.InvertPhase ? "i" : "")),
+                    Read = delegate
+                    {
+                        System.Text.StringBuilder text = new System.Text.StringBuilder("|");
+                        AppendEffects(text, live.Effects);
+                        if (audio != null) try { text.Append("|bus ").Append(audio.BusTrack == null ? "" : audio.BusTrack.Name).Append('|').Append(ProtectedView.R(audio.PanX)); } catch (Exception) { }
+                        return text.ToString();
+                    }
+                };
+                item.Acts = item.Adjustment && track.Effects.Count > 0;
+                foreach (Envelope envelope in track.Envelopes)
+                {
+                    SceneCurve curve = new SceneCurve { Name = envelope.Type.ToString(), Neutral = envelope.Type == EnvelopeType.Volume ? ProtectedView.R(envelope.Neutral) : null };
+                    foreach (EnvelopePoint point in envelope.Points) curve.Keys.Add(new SceneKey { X = point.X.Nanos, Value = ProtectedView.R(point.Y), Curve = ((int)point.Curve).ToString(System.Globalization.CultureInfo.InvariantCulture) });
+                    item.Curves.Add(curve);
+                }
+                if (video != null)
+                {
+                    SceneCurve motion = new SceneCurve { Name = "motion" };
+                    try
+                    {
+                        InUndoBlock(delegate
+                        {
+                            foreach (TrackMotionKeyframe key in video.TrackMotion.MotionKeyframes)
+                                motion.Keys.Add(new SceneKey { X = key.Position.Nanos, Curve = key.Type.ToString(),
+                                    Value = ProtectedView.R(key.PositionX) + "," + ProtectedView.R(key.PositionY) + "," + ProtectedView.R(key.Width) + "," + ProtectedView.R(key.Height) + "," + ProtectedView.R(key.RotationZ) });
+                            return true;
+                        });
+                    }
+                    catch (Exception) { motion.Keys.Clear(); item.Look += "|motion?"; }
+                    item.Curves.Add(motion);
+                }
+                foreach (TrackEvent ev in track.Events)
+                {
+                    TrackEvent now = ev; Take take = ev.ActiveTake; long group, start = ev.Start.Nanos;
+                    item.Events.Add(new SceneEvent
+                    {
+                        Key = Id(ev), Video = video != null, Mute = ev.Mute, Start = start, End = start + ev.Length.Nanos, Anchor = start - (take == null ? 0 : take.Offset.Nanos), Rate = ev.PlaybackRate,
+                        Group = groups.TryGetValue(ev.EventID, out group) ? group : 0, FadeIn = ev.FadeIn.Length.Nanos, FadeOut = ev.FadeOut.Length.Nanos, Read = delegate { return MoreOf(now); }
+                    });
+                }
+                scene.Add(item);
+            }
+            return scene;
+        }
+
+        private SceneMore MoreOf(TrackEvent ev)
+        {
+            SceneMore more = new SceneMore();
+            System.Text.StringBuilder content = new System.Text.StringBuilder(), look = new System.Text.StringBuilder();
+            Take take = ev.ActiveTake; VideoEvent video = ev as VideoEvent; AudioEvent audio = ev as AudioEvent;
+            if (take != null)
+            {
+                bool generated = take.IsGenerator;
+                content.Append(generated ? "generated" : OutputRules.TakePath(session.TakePaths, ev.EventID, OutputRules.TakeSignature(take.Name, take.StreamIndex, false), delegate { return take.MediaPath; })[1]);
+                content.Append('|').Append(take.StreamIndex).Append(ev.Loop ? "l" : "");
+                Media media = generated ? take.Media : null;
+                if (media != null && media.Generator != null) AppendEffect(content, media.Generator);
+            }
+            if (video != null)
+            {
+                Envelope velocity = null;
+                try { velocity = Velocity(video); } catch (Exception) { content.Append("W?"); }
+                if (velocity != null) foreach (EnvelopePoint point in velocity.Points) content.Append('W').Append(point.X.Nanos).Append(':').Append(ProtectedView.R(point.Y)).Append(point.Curve);
+                foreach (VideoMotionKeyframe key in video.VideoMotion.Keyframes)
+                    look.Append(OutputRules.MotionKey(key.Position.Nanos, key.TopLeft.X, key.TopLeft.Y, key.BottomRight.X, key.BottomRight.Y, key.Rotation, key.Type.ToString(), key.Smoothness));
+                look.Append(video.ResampleMode).Append(video.MaintainAspectRatio ? "a" : "");
+                AppendEffects(look, video.Effects);
+                more.Anchored = velocity != null || video.VideoMotion.Keyframes.Count > 1 || video.Effects.Count > 0;
+            }
+            else if (audio != null)
+            {
+                look.Append(ProtectedView.R(ev.FadeIn.Gain)).Append(audio.Normalize ? "n" + ProtectedView.R(audio.NormalizeGain) : "").Append(audio.InvertPhase ? "i" : "").Append('p').Append(ProtectedView.R(audio.PitchSemis));
+                AppendEffects(look, audio.Effects);
+                more.Anchored = audio.Effects.Count > 0;
+            }
+            Effect before = ev.FadeIn.Transition as Effect, after = ev.FadeOut.Transition as Effect;
+            System.Text.StringBuilder fade = new System.Text.StringBuilder(ev.FadeIn.Curve.ToString());
+            if (before != null) AppendEffect(fade, before);
+            more.FadeIn = fade.ToString();
+            fade = new System.Text.StringBuilder(ev.FadeOut.Curve.ToString());
+            if (after != null) AppendEffect(fade, after);
+            more.FadeOut = fade.ToString(); more.Content = content.ToString(); more.Look = look.ToString();
+            return more;
         }
 
         private object UndoLast(Dictionary<string, object> p)
@@ -4128,6 +4556,13 @@ namespace CutBridge.VegasConnector
         {
             Protocol.Keys(p, "path", "overwrite"); Protocol.Boolean(p, "overwrite", false);
             string path = OutputPath(p, true); Protocol.EnsureFresh(expires);
+            // Another project's file with protected ranges: overwriting it removes what the person asked to keep, whatever this project holds.
+            if (File.Exists(path) && (String.IsNullOrEmpty(project.FilePath) || !OutputRules.SamePath(project.FilePath, path)))
+            {
+                ProtectionBinding there = ProtectionStore.Load(session.Home, path);
+                if (there.State != ProtectionBinding.None)
+                    throw new ArgumentException("The project saved at " + path + " has protected ranges (" + there.Detail + "): it is not overwritten. Save under another name, or open that project and release its protection with the user's agreement. Nothing was changed.");
+            }
             if (!project.SaveProject(path) || !File.Exists(path)) throw new IOException("VEGAS did not save the project.");
             return new { path = path };
         }
@@ -4287,8 +4722,9 @@ namespace CutBridge.VegasConnector
             foreach (string sidecar in OutputRules.RenderSidecars(temp))
             {
                 string target = OutputRules.SidecarFinalPath(sidecar, temp, path);
-                try { if (overwrite && File.Exists(target)) File.Delete(target); File.Move(sidecar, target); }
-                catch (Exception error) { warnings.Add("The template's side file " + sidecar + " could not be renamed to " + target + ": " + error.Message); }
+                bool sideReplaced;      // replaced in one step: a file that was there is never deleted before the new one has its name
+                string sideError = OutputRules.Promote(sidecar, target, 5, overwrite, out sideReplaced);
+                if (sideError != null) warnings.Add("The template's side file " + sidecar + " could not be renamed to " + target + ": " + sideError);
             }
             return new Dictionary<string, object>
             {

@@ -144,8 +144,10 @@ def clip(path, cache, start_frame, frames, width=480, audio=False, crop=None, fp
                 "labels": ("each side" if beside else "each frame") + " shows its source frame number at the bottom left"}
     # seek=2: the sound of a clip from frame 0 of a picture starting after its sound now starts with the picture.
     # sync=2 (clips with sound only): a sound that starts after the picture keeps its delay.
+    start = float(video["lead"] + start_frame / rate)
     return media._cached(cache, media._key(path, "evidence_clip", start=start_frame, frames=frames, width=width, audio=with_audio, crop=crop, seek=2,
-                                           **({"sync": 2} if with_audio else {}), **({"fps": fps} if fps is not None else {}), **key_options), build)
+                                           **({"sync": 2} if with_audio else {}), **({"fps": fps} if fps is not None else {}), **key_options), build,
+                         evidence=(path, "clip", start, start + float(frames / review_rate)))
 
 
 def _cut_measures(data, index):

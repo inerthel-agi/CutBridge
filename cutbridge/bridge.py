@@ -20,10 +20,10 @@ else:
     import fcntl
 
 from . import __version__
-from .schemas import AUTHORED_TOOLS, MEDIA_EXTENSIONS, MEDIA_TOOLS, SERVER_ROOT, ToolError, absolute_path, create_project_folder, inside_dir, validate_tool
+from .schemas import AUTHORED_TOOLS, EDITORIAL, MEDIA_EXTENSIONS, MEDIA_TOOLS, SERVER_ROOT, ToolError, absolute_path, create_project_folder, inside_dir, validate_tool
 
 # Must equal Protocol.Version in vegas/Protocol.cs (a test enforces it).
-EXPECTED_CONNECTOR = "1.4.0"
+EXPECTED_CONNECTOR = "1.5.0"
 # Oldest connector allowed to run mutations, saves and renders. Not an equality check: a documentation
 # bump of EXPECTED_CONNECTOR must not lock everyone out. One place for every action (cancel_render too).
 MIN_CONNECTOR = (0, 5, 0)
@@ -298,6 +298,7 @@ class Bridge:
         self._checks = {}
         self._profiles = {}
         self._audits = {}
+        self._analyses = {}
         self._progress = {}      # job id -> latest {stage, fraction} of a running interpolation or bake (in this process only)
 
     def _ensure_dirs(self):
@@ -699,16 +700,19 @@ class Bridge:
                         raise ToolError(f"VEGAS is busy with its own render or operation{extra} (not a CutBridge job) and has an open dialog: "
                                         f"{', '.join(dialogs)}. Ask the user to answer it in VEGAS, then submit again. Nothing was queued.")
                     raise ToolError(f"VEGAS is busy with its own render or operation{extra} (not a CutBridge job). Wait for it to finish, then submit again. Nothing was queued.")
-                raise ToolError("VEGAS connector is busy. Poll the current job before submitting another.")
+                raise ToolError("VEGAS connector is busy. Nothing was queued. Poll the current job before submitting another.")
             active = self._active_vegas_job()
             if active:
-                raise ToolError(f"VEGAS job {active} is still active. Poll it before submitting another.")
+                raise ToolError(f"VEGAS job {active} is still active. Nothing was queued. Poll it before submitting another.")
             if action in ("batch", "preview_batch") and "file_guards" in params:
                 files = params["file_guards"]
                 if files != self._file_guards([item["path"] for item in files]):
                     raise ToolError("A preview media file changed while waiting for VEGAS. Nothing was queued. Inspect the files and preview again.")
             if busy_wait > 0 and time.monotonic() >= deadline:
                 raise ToolError("VEGAS became free only as the wait for it ended. Nothing was queued; submit again.")
+            from .protection import guard, unclaim   # lot J: refuses a protected write this connector cannot enforce, before anything is queued
+            exception = params.get("protection_exception")   # guard marks a one-use exception used before the request exists
+            params = guard(self, action, params, status)
             if action in ("save_project", "render"):
                 create_project_folder(f"vegas_{action}", params)
             job_id = uuid.uuid4().hex
@@ -716,8 +720,13 @@ class Bridge:
             request = {"id": job_id, "created_utc": timestamp(now),
                        "expires_utc": timestamp(now + timedelta(seconds=120)),
                        "action": action, "params": params}
-            write_json(self.home / "requests" / f"{job_id}.json", request, replace=False,
-                       max_bytes=MAX_JSON_BYTES)
+            target = self.home / "requests" / f"{job_id}.json"
+            try:
+                write_json(target, request, replace=False, max_bytes=MAX_JSON_BYTES)
+            except (OSError, ToolError):
+                if exception is not None and not target.exists():   # nothing was queued: the person's exception is still unused
+                    unclaim(self.home, exception)
+                raise
             receipt = {"job_id": job_id, "state": "pending", "action": action,
                        "expires_utc": request["expires_utc"],
                        "next": "Poll cutbridge_job_status. Do not submit another VEGAS job until this one finishes."}
@@ -843,7 +852,7 @@ class Bridge:
         return response
 
     def _thread(self, job_id):
-        for jobs in (self._downloads, self._interpolations, self._bakes, self._checks, self._profiles, self._audits):
+        for jobs in (self._downloads, self._interpolations, self._bakes, self._checks, self._profiles, self._audits, self._analyses):
             if job_id in jobs:
                 return jobs[job_id]
         return None
@@ -1035,6 +1044,75 @@ class Bridge:
         thread.start()
         return {"job_id": job_id, "state": "running", "next": f"Poll cutbridge_job_status (wait_seconds up to 50) for the {label.lower()}."}
 
+    MAX_ANALYSES = 2
+
+    def analysis_job(self, label, work, seconds, key=None):
+        """A read-only local analysis as a job of this process: work(progress, cancelled) returns the result.
+
+        progress(stage, done, total=None, **facts) is kept in the running reply, so any process sees it; total stays None while the
+        amount of work is not known. cancelled() is true once cancel_analysis was asked: work then stops between two units and what
+        it had completed stays where work put it. One job per key at a time, at most MAX_ANALYSES in this process.
+        """
+        from .assets import _store, _terminal, _current, finish_download
+        self._analyses = {job: thread for job, thread in self._analyses.items() if thread.is_alive()}
+        for job, thread in self._analyses.items():
+            if key is not None and thread.name == f"cutbridge-analysis-{key}":
+                raise ToolError(f"This analysis is already running as job {job}. Poll it, or cancel it, before starting it again.")
+        if len(self._analyses) >= self.MAX_ANALYSES:
+            raise ToolError(f"{self.MAX_ANALYSES} analyses are already running ({', '.join(self._analyses)}). Poll them before starting another.")
+        self._ensure_dirs()
+        job_id = uuid.uuid4().hex
+        response, marker = self.home / "responses" / f"{job_id}.json", self._cancel_marker(job_id)
+        started = utc_now()
+        running = {"id": job_id, "state": "running", "kind": "analysis", "task": label, "owner_pid": os.getpid(), "started_utc": timestamp(started),
+                   "expires_utc": timestamp(started + timedelta(seconds=seconds))}
+        write_json(response, running, replace=False)
+        written = [0.0]
+
+        def progress(stage, done=None, total=None, **facts):
+            state = {"stage": stage, **({} if done is None else {"done": done, "total": total}), **facts}
+            self._progress[job_id] = state
+            if time.monotonic() - written[0] < 1.0:
+                return
+            written[0] = time.monotonic()
+            try:
+                with file_lock(response.parent / "download.lock", timeout=1):
+                    if not _terminal(_current(response)):
+                        _store(response, {**running, "progress": state})
+            except OSError:
+                pass   # another process sees the progress a little later
+
+        def run():
+            try:
+                result = work(progress, marker.exists)
+                if marker.exists():
+                    reply = {"id": job_id, "state": "failed", "kind": "analysis", "task": label, "cancelled": True, "result": result,
+                             "error": "Cancelled on request. The units it had completed are kept; the same request continues from them."}
+                else:
+                    reply = {"id": job_id, "state": "completed", "kind": "analysis", "task": label, "result": result}
+            except Exception as error:
+                reply = {"id": job_id, "state": "failed", "kind": "analysis", "task": label,
+                         "error": str(error) if isinstance(error, ToolError) else f"{label} failed ({type(error).__name__})."}
+            finish_download(response, reply)
+            self._progress.pop(job_id, None)
+            marker.unlink(missing_ok=True)
+
+        thread = threading.Thread(target=run, name=f"cutbridge-analysis-{key or job_id}", daemon=False)
+        self._analyses[job_id] = thread
+        thread.start()
+        return {"job_id": job_id, "state": "running", "task": label, "next": "Poll cutbridge_job_status (wait_seconds up to 50) for the result."}
+
+    def _cancel_marker(self, job_id):
+        return self.home / "responses" / f"{job_id}.cancel"
+
+    def cancel_analysis(self, job_id):
+        """Ask a running analysis, of any process, to stop at its next unit."""
+        status = self.job_status(job_id)
+        if status.get("kind") != "analysis" or status.get("state") != "running":
+            raise ToolError("Only a running analysis can be cancelled this way. Nothing was requested.")
+        self._cancel_marker(job_id).touch()
+        return {"job_id": job_id, "state": "cancel_requested", "next": "Poll cutbridge_job_status: the job ends failed with cancelled true; completed units are kept."}
+
     def render_check_job(self, arguments):
         """cutbridge_check_render as a job of this process, so a long decode does not hold the MCP session."""
         from . import media
@@ -1127,6 +1205,9 @@ class Bridge:
         if name == "cutbridge_quality_check":
             from . import quality  # FFmpeg and receipts only: no VEGAS job, no image
             return quality.call(self, arguments, author)
+        if name in EDITORIAL:
+            from . import editorial
+            return editorial.call(self, name, arguments, author, default_wait)
         if name in AUTHORED_TOOLS:
             from . import direction  # documents and measurements only: no VEGAS job, no image
             return direction.call(self, name, arguments, author)
@@ -1208,7 +1289,7 @@ class Bridge:
             warnings.extend(notes.get("warnings", []))
             if notes:
                 noted.append({"step": index, **notes})
-        guards = {key: arguments[key] for key in ("expected_revision", "project_token") if key in arguments}
+        guards = {key: arguments[key] for key in ("expected_revision", "project_token", "protection_exception", "expected_protection") if key in arguments}
         paths = self._step_paths(steps) if arguments.get("dry_run") or "preview_id" in arguments else []
         files = self._file_guards(paths)
         if files:
@@ -1249,7 +1330,9 @@ class Bridge:
 
     @staticmethod
     def _preview_id(steps, guards):
-        """Bind the normalized steps to the project, revision and file metadata sent to the connector."""
+        """Bind the normalized steps to the project, revision and file metadata sent to the connector. The exception is left out: a person
+        gives it after the forecast that shows why it is needed, for the same steps; the connector checks it on its own."""
+        guards = {key: value for key, value in guards.items() if key != "protection_exception"}
         blob = json.dumps([2, guards, steps], sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         return hashlib.sha256(blob.encode("ascii")).hexdigest()[:32]
 

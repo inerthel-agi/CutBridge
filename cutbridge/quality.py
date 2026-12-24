@@ -12,7 +12,7 @@ import math
 import os
 from pathlib import Path
 
-from . import detectors, direction, media, profiles
+from . import analysis, clocks, detectors, direction, media, profiles
 from .schemas import ToolError, absolute_path
 
 CHECKS_VERSION = 4          # bump when a check, a threshold or a code changes what an audit says: it is part of audit_key
@@ -439,7 +439,8 @@ def _stems(audit, stems, length, at, asked):
         "audio", "music_over_speech", "warning", "measured", f"From {round(item[0], 1)} to {round(item[1], 1)} s the music is only {item[2]} dB under the speech.", "level of the stems over 0.4 s",
         "Lower or duck the music there (vegas_set_audio duck).", start=round(item[0], 3), end=round(item[1], 3), value=item[2], limit=detectors.MASKED, unit="dB"),
         lambda more, item: audit.add("audio", "music_over_speech", "warning", "measured", f"{more} more places, the next at {round(item[0], 1)} s.", "level of the stems over 0.4 s",
-                                     "Duck the music under the speech.", start=round(item[0], 3), count=more))
+                                     "Duck the music under the speech.", start=round(item[0], 3), count=more, value=min(row[2] for row in result["masked"][LISTED:]),
+                                     limit=detectors.MASKED, unit="dB"))
 
 
 def _timeline(audit, link, preflight, region, lead=0.0):
@@ -735,6 +736,32 @@ def _reply(audit, arguments, audit_id=None):
 def _seconds(arguments):
     """How long a background audit may run: its passes one after the other, though most run together."""
     return PASS_SECONDS * (4 + len(arguments.get("stems", [])) + ("music" in arguments) + (2 if "workspace" in arguments else 0)) + 120
+
+
+def recheck(path, cache, changes, context=2.0, window=None):
+    """Measure again only the analysis units whose read window touches a changed span, widened by `context` seconds. The reply
+    labels its coverage. Whole-file measures (decoding errors, integrated loudness, true peak) and the shots assembled from all
+    picture units are not recomputed here: not_recomputed says so. window is (core, overlap) seconds as analysis.windows takes it."""
+    from .index import recheck_spans
+    clock = analysis.clock(path, cache)
+    if clock.get("duration") is None:
+        raise ToolError("The file has no known duration, so its analysis windows cannot be laid out: run the full audit.")
+    exact = clocks.exact(clock["duration"])
+    plan = recheck_spans(changes, float(exact), context)
+    spans = [(float(start), float(end)) for start, end in plan["spans"]]
+    core, overlap = window or (analysis.CORE, analysis.OVERLAP)
+    kinds = ([("picture", 0)] if clock.get("video") and clock["video"].get("rate") else []) + [("sound", n) for n in range(len(clock.get("audio", [])))]
+    windows = analysis.windows(exact, core, overlap)
+    results = []
+    for item in windows:
+        read = (float(clocks.exact(item["read"][0])), float(clocks.exact(item["read"][1])))
+        if not any(read[0] < end and start < read[1] for start, end in spans):
+            continue
+        for kind, stream in kinds:
+            results.append(analysis.analyse(Path(path), Path(cache), clock, {"kind": kind, "stream": stream, "core": item["core"], "read": item["read"]}))
+    return {"coverage": plan["coverage"], "labelled": plan.get("labelled", "whole file: every unit is measured again"), "spans": plan["spans"],
+            "context_seconds": context, "units_rechecked": len(results), "units_total": len(windows) * len(kinds), "results": results,
+            "not_recomputed": [*plan["whole_file"], "shots (assembled from all picture units)", "sound assembly"]}
 
 
 def call(bridge, arguments, author=None):

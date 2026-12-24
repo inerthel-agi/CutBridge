@@ -1,5 +1,63 @@
 # Changelog
 
+## 1.5.0 (2026-12-24)
+
+To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`
+and restart the CutBridge MCP connection. The server expects connector 1.5.0.
+With connector 1.4.0 the 1.4.0 tools keep working, but nothing in VEGAS checks a
+protected range: as long as one is recorded, CutBridge refuses every edit, because
+that connector does not say which project is open. Release the ranges or update.
+Workspaces, memory and caches of 1.4.0 open unchanged. A 1.4.0 client reads the
+new documents as unknown types and does not change them.
+
+- Fifteen editorial tools take an `action` and a `request`: brief, project
+  context, media index, search, highlights, story, edit plan, music map, reframe,
+  variants, revision comparison, protection, repair, references and assets. `help`
+  and `--describe TOOL.action` give the exact fields of each action. See
+  `docs/editorial-tools.md`.
+- The media index keeps what was measured of each source in a local SQLite file
+  (shots, motion, sound, transcripts) and measures only what changed. Search
+  results name their evidence and what was not looked at. Audio-only files
+  receive sound suggestions. Viewed labels require an original cached frame,
+  sheet or clip covering the requested interval.
+- An edit plan is a stored document on exact project frames. It compiles to
+  batches of at most 64 steps, each one forecast, authorized, run once and read
+  back. An interrupted caller finds its job again; a finished batch is never sent
+  twice. After a manual change, inspect the timeline and use `after_change`
+  for a fresh preview. Reopening a project requires a new plan for the
+  remaining edits.
+- Preview and apply verify recorded source digests up to a combined 1 GiB,
+  smallest files first. The remaining files use size and modification time.
+  A changed protection binding invalidates the preview.
+- Ranges of a project can be protected: whole, or their timing, picture, sound or
+  content. The connector checks every edit against them before and after it runs,
+  whichever client sends it, and undoes one that reached a range the forecast had
+  missed. An exception names the exact steps and serves once.
+- An edit of a project with protected ranges must carry `project_token` and
+  `expected_revision`, also from an older client.
+- Corrections start from the findings of an audit: holes, missing transition
+  overlaps, sound clicks, levels, music over speech, titles outside the safe zone.
+  Preview a proposed fix before applying it. Check the result on a new export.
+- Two versions of a project are compared by what changed: moves, trims, fades,
+  levels, effects, titles, transitions. The comparison names what it could not
+  compare.
+- The CutBridge window opens on the edit: Home, Media, Brief, Timeline, Checks and
+  History, with the pending questions below. Answers given there reach the agent as
+  the person's own. **Technical details** shows the original records. Export
+  preferences and connected assistants moved to **Settings**. See
+  [the editing window guide](docs/editing-window.md). The animated sky pauses
+  in the background. Windows animation preferences control motion.
+- `vegas_get_project` with `detail` also reports locks, groups, fade curves,
+  resampling, event gain, generator and effect fingerprints, and the table file of
+  a LUT effect.
+- Export and Refuse answer only after the request has been on screen for two quiet
+  seconds. A click meant for a button that the request had just moved could approve
+  an export.
+- `Start-Vegas.ps1` opens the window without a VEGAS command line, so Steam no
+  longer asks for a confirmation at each start.
+- A render that replaces its side files (subtitles, peaks) keeps the old ones when
+  the replacement fails.
+
 ## 1.4.0 (2026-12-23)
 
 To update the VEGAS connector, close VEGAS, run `scripts/Install-Vegas.ps1`

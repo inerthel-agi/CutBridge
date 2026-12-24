@@ -270,6 +270,10 @@ items after it (each run of shader items keeps its own pass count).
   scalers use `accurate_rnd+full_chroma_int`: without them, 8-bit RGB turned
   super-white (above 235 in limited range) to black at the edge (measured).
 
+- Since 1.5.0, comparing two versions of an edit (`cutbridge_revision_compare`) reads the same identity: a LUT is compared by the SHA-256 of its content.
+  This holds for a baked clip (through the receipt beside it) and for a VEGAS effect that names its LUT file. A LUT that cannot be read is
+  `unverified`, never "unchanged".
+
 ## Bake
 
 `cutbridge_fx_bake {output_dir, bakes: [{source, start, frames, chain}]}` writes

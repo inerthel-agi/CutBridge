@@ -156,11 +156,51 @@ python -m cutbridge --call cutbridge_job_status --arguments-file poll.json --wai
 
 With `--wait` the command polls until the job ends, is held, is interrupted or the timeout passes. It never submits the job again.
 
+## Editorial tools
+
+The [editorial tools](editorial-tools.md) take one envelope: `action`, `workspace`, `request`. Describe one action instead of the whole tool:
+
+```bash
+python -m cutbridge --describe cutbridge_edit_plan.apply
+```
+
+Everything up to the forecast works with VEGAS closed. The workspace lies beside the edit, never inside the CutBridge folder.
+
+## Continue in another session
+
+Nothing is kept in the memory of a process: another terminal, another client or another model reads the same workspace.
+
+First session, any client. Each reply gives the id that the next call needs:
+
+```powershell
+$ws = 'D:\\Edits\\trailer\\direction'
+Set-Content -Encoding UTF8 a.json "{`"action`": `"init`", `"workspace`": `"$ws`"}"
+python -m cutbridge --call cutbridge_direction --arguments-file a.json
+Set-Content -Encoding UTF8 a.json "{`"action`": `"draft`", `"workspace`": `"$ws`", `"request`": {`"text`": `"A 45-second trailer in 16:9.`", `"genre`": `"trailer`"}}"
+python -m cutbridge --call cutbridge_brief --arguments-file a.json
+```
+
+Send the `draft` of that reply back with `action: store` and `request: {"document": ...}`, then `action: seal` with the id it returns.
+
+Second session, with no transcript of the first:
+
+```powershell
+$ws = 'D:\\Edits\\trailer\\direction'
+Set-Content -Encoding UTF8 b.json "{`"action`": `"handoff`", `"workspace`": `"$ws`"}"
+python -m cutbridge --call cutbridge_project_context --arguments-file b.json
+Set-Content -Encoding UTF8 b.json "{`"action`": `"live`", `"workspace`": `"$ws`"}"
+python -m cutbridge --call cutbridge_project_context --arguments-file b.json --wait
+```
+
+`handoff` and `summary` read the workspace only. `live` sends one read to VEGAS and says whether the recorded edit can continue. After a restart of
+VEGAS it answers `changed_session`: read the project again, and never use the old event ids. A job that was running keeps its `job_id`: poll it, or use
+`reconcile` for a plan. For a long list, repeat the call with the `cursor` of the reply.
+
 ## Compact replies: --summary
 
 `--summary` (with `--call`) prints a compact JSON reply on one line. For the reference sizes it stays under 4 KiB. It is available for:
 `vegas_get_project`, `vegas_batch` (dry run and applied), every single edit tool, `vegas_preflight`, `vegas_render`,
-`cutbridge_check_render`, `cutbridge_quality_check`, `cutbridge_status`, `cutbridge_job_status`, `cutbridge_profile`.
+`cutbridge_check_render`, `cutbridge_quality_check`, `cutbridge_status`, `cutbridge_job_status`, `cutbridge_profile`, and the editorial tools.
 
 It keeps the ids, `state`, `connector_state`, `error`, `detail`, approval, guards and revisions, rollback and `failed_step`, the
 preview verdict, `preview_id`, `blocked_step`, every reason and unverified aspect, issue totals, durations, counts,
@@ -180,18 +220,18 @@ the MCP connection for the commands above.
 
 ## Measured sizes and times
 
-Measured on the development machine, Python 3.14, median of 10 runs, cold process. Bytes are bytes; no token count is claimed.
+1.5.0, on the development machine with Python 3.14: bytes of the final sources; times are medians of repeated cold processes on 2026-12-23. No token
+count is claimed.
 
 | Item | Bytes | Time (median) |
 |---|---|---|
-| `--list-tools split` (stdout) | 57 | 126 ms |
-| All 63 names (`--list-tools`, stdout) | 1 391 | not separately timed |
-| Names only, as a JSON list | 1 369 | not separately timed |
-| `tools/list` catalogue (MCP reply, all schemas) | 67 866 | 141 ms with initialize, fresh process |
-| `--describe` of the five entries: `vegas_get_project`, `vegas_batch`, `vegas_preflight`, `cutbridge_quality_check`, `cutbridge_job_status` | 13 106 | 131 ms |
-| Largest entry: `cutbridge_quality_check` | 5 988 | |
-| `--status` (no VEGAS: disconnected, exit 2) | 1 120 | 139 ms |
-| One `--call vegas_get_project --wait` against a simulated ready connector | 239 | 459 ms |
+| `--list-tools` (all 78 names) | 1 710 | 119 ms |
+| `--list-tools split` | 57 | not timed apart |
+| `--describe vegas_batch` | 3 578 | 124 ms |
+| `--describe` of `vegas_get_project`, `vegas_batch`, `vegas_preflight`, `cutbridge_quality_check` and `cutbridge_job_status` | 13 293 | not timed apart |
+| `--describe cutbridge_edit_plan`, then `.apply` alone | 2 981, 1 594 | not timed apart |
+| `--status` | 1 100 to 3 000 | 134 ms |
+| `tools/list` over MCP, 78 tools | 78 624 | not timed apart |
 
-Import cost (`python -X importtime`, one run): `cutbridge.discovery` 33 ms; `cutbridge.bridge` 66 ms, which hashes the package
-sources on import (the proxy for the earlier entry point, which imported it for every command); `cutbridge.summary` 37 ms.
+The MCP list gives a few large nested fields in a short form that names where the full one is. `--describe` prints them in full, and both ways of calling
+use the same validator.

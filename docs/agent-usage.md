@@ -343,6 +343,20 @@ measures again, in the foreground.
 model. Under `none` (the default), pictures stay files: do not open or send them
 without the user's consent, and journal any transfer you make.
 
+## Planning with the editorial tools
+
+Since 1.5.0. [Editorial tools](editorial-tools.md) describes the fifteen tools and the order to use them in. The rules that matter most:
+
+1. In a new session, call `cutbridge_project_context` `summary` before anything else, and follow its `next` step or say why not.
+2. Never fill an unknown with a guess. An unmeasured span, an unread clause and an unverified right are said, not hidden.
+3. A label from a file name proves nothing. Describe a picture only from evidence you were allowed to look at, and name that evidence.
+4. A plan is applied unit by unit, each after its own `preview` and with the person's authorization in their words. Never write an authorization,
+   an exception, a release, a review answer or an adoption that the person did not give.
+5. A unit or a repair is sent once. When the state is `submitted`, use `reconcile`. A failed edit is read back, never replayed.
+6. `advisory` protection is not a lock. Say which one it is.
+7. A forecast is not a picture of the result, and a snapshot or a sketch is not the finished film: check the export.
+8. No tool here judges taste. Give measures, name the alternative and its cost, and let the person choose.
+
 ## What the agent can and cannot observe
 
 CutBridge lists files and probes media metadata. It also measures media with

@@ -30,6 +30,39 @@ namespace CutBridge.VegasConnector
             catch (Exception error) { Console.Error.WriteLine(error.GetType().Name + ": " + error.Message); return 1; }
         }
 
+        // Which protection a session holds as projects are opened, saved and closed, and as the connector is stopped and started.
+        private static void SessionProtection()
+        {
+            string home = Path.Combine(Path.GetTempPath(), "CutBridge-session-tests-" + Guid.NewGuid().ToString("N")), veg = Path.Combine(home, "show.veg");
+            Directory.CreateDirectory(home);
+            try
+            {
+                Func<ProtectionBinding> bound = delegate
+                {
+                    ProtectionBinding binding = new ProtectionBinding();
+                    ProtectionRule rule = ProtectionRule.Parse(new Dictionary<string, object> { { "id", "r" }, { "mode", "locked" }, { "start", 0 }, { "end", 3 } });
+                    binding.Bind("0123456789abcdef", "ws", null, new List<ProtectionRule> { rule }, new List<ProtectionException>(), null, new List<SceneTrack>());
+                    return binding;
+                };
+                Session session = new Session { Home = home };
+                Assert(session.ProtectionStale && Protocol.String(session.ProtectionBeat(), "state") == "unverified", "nothing is claimed before the project is read");
+                session.LoadProtection(null); Assert(session.Protection.State == ProtectionBinding.None, "an unsaved project has no protection");
+                session.Protection = bound(); session.ProjectChanged(); session.LoadProtection(null);
+                Assert(session.Protection.State == ProtectionBinding.None, "a new project does not inherit the protection of the one before");
+                session.Protection = bound(); session.ProjectChanged(); session.Restarted = true; session.LoadProtection(null);
+                Assert(session.Protection.State == ProtectionBinding.Unverified && session.Protection.Rules.Count == 1, "after a restart of the connector, an unsaved project's protection is kept and must be verified");
+                ProtectionBinding saved = bound(); saved.ProjectPath = veg; ProtectionStore.Save(home, saved, veg);
+                session.ProjectChanged(); session.LoadProtection(veg); Assert(session.Protection.State == ProtectionBinding.Unverified, "a saved project's protection comes back with it");
+                session.ProjectChanged(); session.LoadProtection(Path.Combine(home, "other.veg")); Assert(session.Protection.State == ProtectionBinding.None, "and does not follow to another project");
+                // Saved for the first time, or under another name, from the VEGAS menu: no event says so.
+                string renamed = Path.Combine(home, "renamed.veg");
+                session.Protection = bound(); session.FollowSavedProject(null); Assert(session.Protection.ProjectPath == null, "an unsaved project has nowhere to follow to");
+                session.FollowSavedProject(renamed); Assert(session.Protection.ProjectPath == renamed && ProtectionStore.Load(home, renamed).Rules.Count == 1, "the protection follows a save made in VEGAS");
+                Assert(ProtectionStore.Load(home, veg).Rules.Count == 1, "and the older file keeps its own");
+            }
+            finally { Directory.Delete(home, true); }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void Run(string fixture)
         {
@@ -39,6 +72,12 @@ namespace CutBridge.VegasConnector
             Assert(Actions.Changes("merge_project") && Actions.Writes("merge_project"), "merge_project is a recorded, guarded mutation");
             Assert(Array.IndexOf(Actions.Supported, "preview_batch") >= 0 && !Actions.Changes("preview_batch") && !Actions.Writes("preview_batch"),
                 "a forecast is published, and is neither an edit nor a write");
+            foreach (string action in new[] { "bind_protection", "protection_status" })
+                Assert(Array.IndexOf(Actions.Supported, action) >= 0 && !Actions.Changes(action) && !Actions.Writes(action), action + " is published and edits nothing");
+            foreach (string action in Actions.Supported) Assert(ProtectionActions.Class(action) != null, "every action says how protection treats it: " + action);
+            foreach (string action in Actions.Supported)
+                Assert(!Actions.Changes(action) || ProtectionActions.Class(action) != ProtectionActions.Read, "no edit is classified as a read: " + action);
+            SessionProtection();
             Session merged = new Session(); merged.MergedSources.Add("D:\\Out\\b.veg"); merged.ProjectChanged();
             Assert(merged.MergedSources.Count == 0, "opening another project forgets the merged sources");
             Bridge first = new Bridge(null, delegate { });
@@ -131,6 +170,9 @@ namespace CutBridge.VegasConnector
                     "deferred request claimed on the next tick");
 
                 Assert(Protocol.String(diagnostics, "state") == "ready" && Protocol.String(diagnostics, "project_token").Length == 32, "heartbeat reports idle state and project identity");
+                Dictionary<string, object> beat = diagnostics["protection"] as Dictionary<string, object>;
+                Assert(beat != null && Protocol.String(beat, "state") == "unverified", "without a project read, the heartbeat claims no protection state");
+                Assert(Array.IndexOf((object[])diagnostics["capabilities"], "protection") >= 0, "the heartbeat names the protection capability");
 
                 string interrupted = "1123456789abcdef0123456789abcdef";
                 File.WriteAllText(Path.Combine(home, "processing", interrupted + ".json"), "unreadable request from interrupted process");
@@ -629,6 +671,27 @@ namespace CutBridge.VegasConnector
                 bridge.OnHostChange(null, EventArgs.Empty);
                 Assert(bridge.State.UndoRevoked, "a notification right after a read job is not a mutation's own: it revokes");
                 bridge.State.LastJobId = null;
+
+                // The review panel: the heartbeat lists the answers this window wrote, at most the last 32.
+                for (int written = 0; written < 40; written++) bridge.PanelAnswerWritten("digest" + written);
+                System.Collections.ICollection listed = (System.Collections.ICollection)Protocol.ReadObject(Path.Combine(home, "heartbeat.json"))["panel_answers"];
+                List<string> names = new List<string>(); foreach (object name in listed) names.Add((string)name);
+                Assert(names.Count == 32 && names.Contains("digest39") && !names.Contains("digest7"), "the heartbeat lists the last 32 answers the window wrote");
+
+                // The review panel: a change by hand makes the last read revision old. No revision is claimed until the timeline is read again.
+                int panelReads = 0;
+                bridge.RevisionReader = delegate { panelReads++; bridge.OnHostChange(null, EventArgs.Empty); return "2222222222222222"; };
+                bridge.State.LastReadRevision = "1111111111111111";
+                Assert(bridge.PanelRevision == "1111111111111111" && panelReads == 0, "an untouched project costs the panel no read");
+                bridge.OnHostChange(null, EventArgs.Empty);
+                Assert(bridge.PanelRevision == null && panelReads == 0, "while VEGAS is being edited by hand no revision is claimed and nothing is read");
+                bridge.State.HandChangedMs -= 1500;
+                Assert(bridge.PanelRevision == "2222222222222222" && bridge.PanelRevision == "2222222222222222" && panelReads == 1, "once quiet, the timeline is read once, and that read is not taken for another change");
+                bridge.OnHostChange(null, EventArgs.Empty); bridge.State.HandChangedMs -= 1500;
+                bridge.RevisionReader = delegate { throw new InvalidOperationException("no project"); };
+                bool failedRead = false;
+                try { string ignored = bridge.PanelRevision; } catch (InvalidOperationException) { failedRead = true; }
+                Assert(failedRead && bridge.PanelRevision == null, "a read that fails leaves no revision, never the old one");
 
                 // REL-01 recovery (simulated): an interrupted render reports its output and drops the orphan partial.
                 bridge.Stop();

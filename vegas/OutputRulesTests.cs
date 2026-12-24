@@ -797,6 +797,10 @@ namespace CutBridge.VegasConnector
             Assert(OutputRules.ApprovalAttentionChange(false, true, true) == 0 && OutputRules.ApprovalAttentionChange(true, false, true) == 0,
                 "S1: preview window never flashes or chimes");
 
+            // A card that has just appeared takes no answer: a click meant for the control it moved would approve an export.
+            Assert(!OutputRules.ApprovalArmed(0) && !OutputRules.ApprovalArmed(1999), "a press right after the approval card appears answers nothing");
+            Assert(OutputRules.ApprovalArmed(2000), "the approval card answers after two quiet seconds");
+
             // S2: Keep media open chip refreshes when KeepMediaAlwaysOpen changes even if CloseMediaOnFocusLoss stays null.
             Assert(OutputRules.ShouldRefreshMediaChip(null, null, true, false),
                 "S2: saved Keep media open loaded on Start refreshes chip even when VEGAS preference is unreadable (null -> null)");

@@ -16,7 +16,13 @@
 | `add_clips` says a clip "extends beyond source duration" by a fraction of a millisecond | Older connector: it refused rounding of whole-millisecond times. | Install connector 0.7.0 or later (half a millisecond is accepted), or end the clip a millisecond early. |
 | `set_audio` says `track_index must designate an audio track` | `track_index` is the absolute project index and video tracks count first (a project with 10 video tracks has its first audio track at 10). | Use an index from the message (newer connector) or from `get_project`. |
 | A render fails with "Complete with an unreadable file", or reports Complete but the file has no picture | The "Default Template" of several renderers (AVC wrote an mp4 without its `moov` atom; Sony AVC/MVC and Video for Windows wrote audio only), a broken/truncated `.mp4`/`.m4v`/`.mov`/`.avi`/`.mkv`/`.webm`/`.mxf` container. | Pick a template that names a size and rate; run `cutbridge_check_render`. There is no 1080x1920 60 fps template: render `Internet UHD 2160p 59.94 fps (NVENC)` (VEGAS centres a 9:16 project at 1215x2160) and crop with FFmpeg. |
-| `version_mismatch` | The installed connector is older than the server expects. | Close VEGAS, run `scripts/Install-Vegas.ps1`, reopen VEGAS, restart the agent session. Edits are refused until then. |
+| `version_mismatch` | The installed connector is older than the server expects. | Close VEGAS, run `scripts/Install-Vegas.ps1`, reopen VEGAS, restart the agent session. Until then what the older connector knows keeps working; the rest is refused with its reason. |
+| "This project has protected ranges: an edit must name the state it was made for" | An older or hand-written client sent an edit without `project_token` and `expected_revision`. | Read `vegas_get_project` and send both. |
+| Protection `unverified` after opening a project | The ranges were bound in an earlier session: nothing proves yet that they are intact. | `cutbridge_protect` `status`, then `bind` with the digests it gives. |
+| Protection `violated` | A protected range was changed by hand in VEGAS. | Undo the change in VEGAS, or accept it: `bind` again with the new digests and your words. |
+| A batch ended but the plan says `submitted` | VEGAS is busy with its own work after the edit, for example the audio peaks of a long file (minutes for hours of sound, once per file). | `cutbridge_edit_plan` `reconcile` later. Never apply the unit again. |
+| `cutbridge_index` says a source `changed` | The file's content is not what was measured. | `scan`, then `analyze`: only that file is measured again. |
+| `cutbridge_index` says the index is damaged | The database could not be read; it was set aside. | `rebuild`. Labels and transcripts come back from the workspace's documents, measures are taken again. |
 | `restart_needed` | The package changed on disk after this MCP process started. | Restart the MCP connection in your agent client. |
 | `home_mismatch` | `CutBridge.home` points to another mailbox or is unreadable, or a stale `heartbeat.json` in this folder came from a moved/copied home (`heartbeat_home`). While running, the CutBridge panel footer also highlights a sidecar mismatch in orange; a sidecar pointing to a leftover `work\bridge` with no sibling `cutbridge` folder is refused on start. | Compare `python -m cutbridge --status` (`home` and `home_mismatch`) with the window footer. Run `scripts/Install-Vegas.ps1` from the current folder (pass `-Force` if another clone still exists on disk). |
 | "VEGAS cannot read media" for a file that exists | VEGAS's preference "Close media files when not the active application" is on: media goes offline while another window is active. `cutbridge_status` shows `media_warning`. | Turn on **Keep media open** in the CutBridge panel: it stays on across VEGAS restarts (or untick the preference in Options > Preferences > General each time), click into VEGAS once, then retry. |
@@ -49,6 +55,10 @@ placeholders. Paste that into an issue, not `--status` output or mailbox files.
   user feedback cases recorded by `cutbridge_memory`. Set `CUTBRIDGE_MEMORY` to
   keep one folder across moves or clones.
 - `work/connector-backup-<UTC time>.dll`: the five latest previous connectors.
+- `work/bridge/protection.json`: the protected ranges of each saved project. Deleting it removes every protection.
+- `work/bridge/panel`: the digest the window's review sheet shows, and the answers given there.
+- `index` in an art-direction workspace: what `cutbridge_index` measured (a SQLite file and one compressed file per ten minutes of picture).
+  `purge` removes what belongs to sources that are gone; the folder can be deleted and rebuilt.
 
 `python -m cutbridge --storage` prints the size of each, the largest entries of
 `work/` and the free space, and changes nothing. A killed interpolation can
@@ -105,9 +115,15 @@ FFmpeg returns, so a long render can pass a short tool timeout in your client.
    previous folder no longer exists (moved or renamed), it updates
    `CutBridge.home` with a note.
 3. Reopen VEGAS and the CutBridge window.
+   From 1.5.0, `scripts/Start-Vegas.ps1` opens both without a Steam confirmation. With an older connector installed, add `-ViaScript`.
 4. Restart your agent sessions, then run `python -m cutbridge --status`.
 
 Jobs queued before an update are not migrated.
+
+Going back to 1.4.0: its server and connector open the same projects, memory and workspaces, and leave the documents of 1.5.0 alone. The
+protection record stays in the mailbox, but neither the 1.4.0 server nor its connector reads it: nothing protects those ranges until 1.5.0 is
+installed again. With the 1.5.0 server and a 1.4.0 connector, every edit is refused while a protection is recorded: release it with
+`cutbridge_protect` `release`, or install the 1.5.0 connector.
 
 ## Uninstall
 
